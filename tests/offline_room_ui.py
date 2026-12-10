@@ -403,8 +403,9 @@ with sync_playwright() as playwright:
             d.state.offers.get('peer-1:received').files.find(f => f.id === job.fileId).status = 'failed';
             d.renderRoomFiles();
         }''')
-        assert page.locator('#incoming-requests .job-row button').inner_text() == '重试'
-        page.locator('#incoming-requests .job-row button').click()
+        retry = page.locator('#incoming-requests').get_by_role('button', name='重试', exact=True)
+        assert retry.count() == 1
+        retry.click()
         assert page.evaluate('window.__demo.state.jobs.length') == 2
         assert page.locator('#incoming-requests .job-row').count() == 2
 

@@ -195,7 +195,7 @@ function roomJobKey(job) {
 }
 // Share browser-local File/Blob handles separately from frequent status
 // snapshots. No bytes or credentials go to the signalling server.
-function broadcastRoomHandoff() {
+function broadcastRoomHandoff(releasedJobKey = null) {
   if (!ownerRoomChannel || mirroredRoom || state.code !== ownerRoomChannel.code) return;
   ownerRoomChannel.channel.postMessage({
     type: 'handoff',
@@ -212,6 +212,7 @@ function broadcastRoomHandoff() {
       offerId: offer.offerId, ownerTabId: offer.ownerTabId,
       files: offer.files.map(file => ({ ...file })),
     })),
+    releasedJobKey,
     saved: state.jobs.filter(job => job.blob && job.url).map(job => ({
       key: roomJobKey(job), blob: job.blob,
     })),
@@ -256,6 +257,39 @@ function updateMirrorResources(mirror, message) {
       offerId: offer.offerId, ownerTabId: offer.ownerTabId,
       files: offer.files.map(file => ({ ...file })),
     }));
+  }
+  // The saved list is a complete inventory, not an append-only stream.
+  // Revoke local object URLs for downloads the owning tab has released.
+  if (Array.isArray(message.saved)) {
+    const retained = new Set(message.saved.map(item => item.key));
+    for (const [key, url] of mirror.savedUrls) {
+      if (!retained.has(key)) {
+        URL.revokeObjectURL(url);
+        mirror.savedUrls.delete(key);
+        mirror.savedBlobs.delete(key);
+      }
+    }
+  }
+  if (typeof message.releasedJobKey === 'string') {
+    const key = message.releasedJobKey;
+    const url = mirror.savedUrls.get(key);
+    if (url) URL.revokeObjectURL(url);
+    mirror.savedUrls.delete(key);
+    mirror.savedBlobs.delete(key);
+    // Apply the release before the next coalesced UI snapshot. In particular,
+    // taking over immediately must not restore the cleared download.
+    const releaseFrom = (jobs, offers) => {
+      const released = jobs.find(job => roomJobKey(job) === key && job.url);
+      if (!released) return jobs;
+      const offer = offers.find(item => item.peerId === released.peerId &&
+        item.offerId === released.offerId);
+      const file = offer?.files.find(item => item.id === released.fileId &&
+        item.name === released.name && item.size === released.size);
+      if (file) file.status = 'pending';
+      return jobs.filter(job => job !== released);
+    };
+    if (mirror.view) mirror.view.jobs = releaseFrom(mirror.view.jobs, mirror.view.offers || []);
+    state.jobs = releaseFrom(state.jobs, [...state.offers.values()]);
   }
   for (const item of message.saved || []) {
     if (!(item.blob instanceof Blob)) continue;
@@ -489,6 +523,7 @@ function handleMirroredAction(action, tabId) {
     case 'accept': if (offer && file && state.peers.get(offer.peerId)?.ready) acceptFile(offer, file); break;
     case 'cancel': if (job) cancelJob(job); break;
     case 'retry': if (job) retryJob(job); break;
+    case 'release-download': if (job) releaseDownloadCache(job); break;
   }
 }
 async function startOwnerRoomChannel(code) {
@@ -1876,6 +1911,30 @@ function cancelJob(job) {
     renderRoomFiles();
   }
 }
+// Only a completed download may be discarded, on explicit user request.
+// Never infer that clicking a browser download link successfully saved it.
+function releaseDownloadCache(job) {
+  if (!state.jobs.includes(job) || !job.url ||
+      state.active === job || state.queue.includes(job) || job.recovering) return;
+  if (mirroredRoom) {
+    sendMirrorAction({ kind: 'release-download', peerId: job.peerId,
+      offerId: job.offerId, fileId: job.fileId });
+    return;
+  }
+  URL.revokeObjectURL(job.url);
+  job.url = null;
+  job.blob = null;
+  job.chunks = [];
+  state.jobs = state.jobs.filter(item => item !== job);
+  const offer = state.offers.get(`${job.peerId}:${job.offerId}`);
+  const file = offer?.files.find(item => item.id === job.fileId &&
+    item.name === job.name && item.size === job.size);
+  if (file) file.status = 'pending';
+  feedback('已释放下载缓存');
+  broadcastRoomHandoff(roomJobKey(job));
+  broadcastRoomView();
+  renderRoomFiles();
+}
 function retryJob(job) {
   if (mirroredRoom) {
     sendMirrorAction({ kind: 'retry', peerId: job.peerId, offerId: job.offerId, fileId: job.fileId });
@@ -2532,6 +2591,12 @@ function renderRoomFiles() {
       link.href = job.url;
       link.download = job.name;
       actions.append(link);
+      const release = addButton(actions, '清理缓存', () => {
+        if (confirm('清理此文件的接收缓存？不会删除已保存到设备的文件；未保存的文件需要重新接收。')) {
+          releaseDownloadCache(job);
+        }
+      }, 'secondary small-button');
+      release.disabled = mirrorActionsUnavailable();
     } else if (job && (job.recovering || state.active === job || state.queue.includes(job))) {
       if (!job.cancelled) {
         const button = addButton(actions, '取消', () => cancelJob(job), 'secondary small-button');

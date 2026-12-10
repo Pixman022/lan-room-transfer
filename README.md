@@ -179,3 +179,7 @@ docs/test-matrix.md        manual field test plan
 - One active inbound file at a time per receiving browser, with progress, cancellation and retry.
 
 See `docs/test-matrix.md` for the practical validation order before V1 development, and `docs/limitations.md` for the prioritized remaining-work backlog and the deferred Chrome–Firefox reliability issue.
+
+### Explicit download cache cleanup
+
+After a file is verified, its **清理缓存** action asks for confirmation and releases the browser-local download Blob/object URL and receipt row, including same-device mirror tabs. The saved file on disk is not touched; clicking Save alone never implies success and does not automatically clear the cache. If the sender still offers that file, it can be explicitly received again. Active/queued transfers and other downloads are unaffected. This is explicit resource cleanup, not a guarantee of immediate OS memory reclamation or support for arbitrarily large files.
