@@ -731,6 +731,12 @@ class SignallingTests(AioHTTPTestCase):
         self.assertIn("MIT License", await license_response.text())
         self.assertEqual((await self.client.get(prefix + "not-allowed.js")).status, 404)
 
+    async def test_stream_protocol_helpers_served_but_writer_prototype_not_exposed(self):
+        response = await self.client.get("/static/stream-protocol.js")
+        self.assertEqual(response.status, 200)
+        self.assertIn("createStreamSendWindow", await response.text())
+        self.assertEqual((await self.client.get("/static/stream-receive.js")).status, 404)
+
     async def test_device_name_module_is_served(self):
         response = await self.client.get("/static/device-name.js")
         self.assertEqual(response.status, 200)

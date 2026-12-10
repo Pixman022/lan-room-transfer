@@ -3,8 +3,8 @@
 // (keepExistingData:false) and negotiate receiver credit before accepting bytes.
 import { createIncrementalSha256, isSha256Hex } from './checksum.js';
 
-export const STREAM_CHUNK_BYTES = 16 * 1024;
-export const STREAM_WINDOW_BYTES = 512 * 1024;
+import { STREAM_CHUNK_BYTES, STREAM_WINDOW_BYTES } from './stream-protocol.js';
+export { STREAM_CHUNK_BYTES, STREAM_WINDOW_BYTES };
 
 // One sequential writer, bounded application-level pending data, independent
 // checksum. No file picker, wire protocol, automatic disk fallback or handoff.
