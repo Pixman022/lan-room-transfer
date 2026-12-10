@@ -1,5 +1,6 @@
 import { inspectSelectedPath, isHostCandidateLine } from './route-policy.js';
 import { sha256Hex, isSha256Hex, verifySha256, WEBCRYPTO_BLOB_LIMIT, createIncrementalSha256 } from './checksum.js';
+import { STREAM_VERSION, STREAM_CHUNK_BYTES, STREAM_WINDOW_BYTES, STREAM_HEADER_BYTES, validStreamAttempt, sameStreamAttempt, encodeStreamFrame, createStreamSendWindow } from './stream-protocol.js';
 import { DEVICE_NAME_KEY, deviceAvatar, generateDeviceName, getOrCreateDeviceName } from './device-name.js';
 import { generateRandomRoomCode, normalizeRoomCode } from './room-code.js';
 
@@ -634,7 +635,8 @@ function sendSignal(to, signal) {
 // names, room codes, candidate addresses or packet payloads.
 const TRANSFER_CONTROLS = new Set(['request-file', 'file-request-ack', 'file-start', 'file-end', 'file-error',
   'cancel-file', 'file-canceled', 'route-proof-request', 'route-proof',
-  'file-list', 'file-list-request']);
+  'file-list', 'file-list-request', 'stream-hello', 'stream-capability', 'stream-request',
+  'stream-request-ack', 'stream-start', 'stream-credit', 'stream-cancel', 'stream-canceled', 'stream-end', 'stream-error']);
 function countTransfer(peer, event) {
   if (!peer) return;
   peer.transferEvents ??= {};
@@ -1366,11 +1368,22 @@ async function reannounceVerifiedReady(peer, requestReciprocal) {
   }
 }
 function attachChannel(peer, channel) {
+  // Each peer connection has exactly one ordered file channel. A second
+  // remote channel must not inherit the verified route or stream sequence.
+  if (peer.channel) {
+    if (peer.channel !== channel) {
+      try { channel.close(); } catch { /* Reject the extra channel. */ }
+    }
+    return;
+  }
   peer.channel = channel;
+  // Capability and attempt sequence are scoped to this channel.
+  peer.streamVersion = 0;
+  peer.lastStreamAttempt = 0;
   channel.binaryType = 'arraybuffer';
   channel.bufferedAmountLowThreshold = 128 * 1024;
   channel.onmessage = event => {
-    if (state.peers.get(peer.id) === peer) receiveChannel(peer, event.data);
+    if (state.peers.get(peer.id) === peer && peer.channel === channel) receiveChannel(peer, event.data);
   };
   tracePeer(peer, 'datachannel.attached', { label: channel.label, ordered: channel.ordered });
   channel.onclose = () => {
@@ -1502,6 +1515,28 @@ async function receiveChannel(peer, data) {
     if (typeof msg.offerId === 'string' && typeof msg.fileId === 'string') {
       withdrawPeerFile(peer.id, msg.offerId, msg.fileId);
     }
+  } else if (msg.kind === 'stream-hello') {
+    // Only explicit QA-mode negotiation enables this sender experiment.
+    // Legacy clients never receive unsolicited capability or framed bytes.
+    if (QA_MODE && peer.verified && state.peers.get(peer.id) === peer &&
+        peer.channel?.ordered === true && msg.version === STREAM_VERSION && !peer.streamVersion) {
+      if (sendPeer(peer, { kind: 'stream-capability', version: STREAM_VERSION,
+          chunkBytes: STREAM_CHUNK_BYTES, windowBytes: STREAM_WINDOW_BYTES,
+          headerBytes: STREAM_HEADER_BYTES })) peer.streamVersion = STREAM_VERSION;
+    }
+  } else if (msg.kind === 'stream-request') {
+    if (!QA_MODE || !peer.verified || peer.streamVersion !== STREAM_VERSION ||
+        msg.version !== STREAM_VERSION || !validStreamAttempt(msg.attempt) ||
+        msg.attempt <= peer.lastStreamAttempt || typeof msg.offerId !== 'string' ||
+        typeof msg.fileId !== 'string') return;
+    peer.lastStreamAttempt = msg.attempt;
+    void startSendingFile(peer, msg);
+  } else if (msg.kind === 'stream-credit' || msg.kind === 'stream-cancel') {
+    const sending = peer.sending.get(msg.fileId);
+    if (sending?.stream && sending.channel === peer.channel && sameStreamAttempt(msg, sending.stream)) {
+      if (msg.kind === 'stream-cancel') sending.cancel();
+      else if (!sending.stream.window.acknowledge(msg.written)) countTransfer(peer, 'stream-credit-rejected');
+    }
   } else if (msg.kind === 'request-file') {
     void startSendingFile(peer, msg);
   } else if (msg.kind === 'file-request-ack') {
@@ -1514,6 +1549,8 @@ async function receiveChannel(peer, data) {
     }
   } else if (msg.kind === 'cancel-file') {
     const sending = peer.sending.get(msg.fileId);
+    // A delayed legacy cancel must not stop a different streamed attempt.
+    if (sending?.stream) return;
     if (sending) sending.cancel();
     else sendPeer(peer, { kind: 'file-canceled', fileId: msg.fileId });
   } else if (msg.kind === 'file-start') {
@@ -1689,28 +1726,54 @@ async function requireTransferPath(peer, token, phase) {
 async function startSendingFile(peer, request) {
   const offer = state.outbound.get(request.offerId);
   const file = offer?.get(request.fileId);
+  const stream = request.kind === 'stream-request';
+  const channel = peer.channel;
+  const scope = { offerId: request.offerId, fileId: request.fileId, attempt: request.attempt };
+  const sendControl = (kind, fields) => {
+    if (stream && (state.peers.get(peer.id) !== peer || peer.channel !== channel)) return false;
+    return sendPeer(peer, stream ? { kind: kind.replace('file-', 'stream-'),
+      version: STREAM_VERSION, ...scope, ...fields } : { kind, ...fields });
+  };
   tracePeer(peer, 'file.send.request', { request, fileName: file?.name,
     fileSize: file?.size });
   if (!file || !peer.ready) {
     countTransfer(peer, !file ? 'source-unavailable' : 'sender-not-ready');
-    sendPeer(peer, { kind: 'file-error', fileId: request.fileId, message: '原文件已不可用，请重新选择发送' });
+    sendControl('file-error', { fileId: request.fileId, message: '原文件已不可用，请重新选择发送' });
     return;
   }
-  if (peer.sending.has(request.fileId)) {
+  // Stream frames are isolated from ordinary raw frames on this channel.
+  // A streamed transfer and any other outgoing file may not overlap.
+  if (peer.sending.has(request.fileId) || (stream && peer.sending.size) ||
+      [...peer.sending.values()].some(sending => sending.stream)) {
     countTransfer(peer, 'duplicate-request-ignored');
-    sendPeer(peer, { kind: 'file-error', fileId: request.fileId,
+    sendControl('file-error', { fileId: request.fileId,
       message: '上一笔传输尚未结束，请稍后重试' });
     return;
   }
-  const token = { cancelled: false, cancel() { this.cancelled = true; } };
+  const token = { cancelled: false, cancel() { this.cancelled = true; }, channel,
+    stream: stream ? { ...scope, window: createStreamSendWindow(file.size) } : null };
   peer.sending.set(request.fileId, token);
   const isCurrentSend = () => !token.cancelled && state.peers.get(peer.id) === peer &&
-    peer.ready && peer.channel?.readyState === 'open' &&
+    peer.ready && peer.channel === channel && channel?.readyState === 'open' &&
     peer.pc.connectionState === 'connected' &&
     ['connected', 'completed'].includes(peer.pc.iceConnectionState);
+  // A slow receiver cannot cause unbounded reads or network buffering.
+  // Poll only while blocked, with the existing no-progress deadline.
+  async function waitForStreamCapacity(bytes) {
+    const started = Date.now();
+    let waited = false;
+    while (!token.cancelled && (token.stream.window.credit < bytes ||
+        channel.bufferedAmount + bytes + STREAM_HEADER_BYTES > STREAM_WINDOW_BYTES)) {
+      if (!isCurrentSend()) throw Error('设备直连状态已改变，已停止发送');
+      if (Date.now() - started >= TRANSFER_IDLE_MS) throw Error('等待接收端写入额度超时');
+      waited = true;
+      await new Promise(resolve => setTimeout(resolve, 45));
+    }
+    return waited;
+  }
   // Confirm that the sender received the request before checking browser
   // stats or reading the file; this separates signaling from sender stalls.
-  if (!sendPeer(peer, { kind: 'file-request-ack', offerId: request.offerId, fileId: request.fileId })) {
+  if (!sendControl('file-request-ack', { offerId: request.offerId, fileId: request.fileId })) {
     peer.sending.delete(request.fileId);
     return;
   }
@@ -1718,18 +1781,26 @@ async function startSendingFile(peer, request) {
     // For large files hash exactly the same chunks that are sent, rather
     // than rereading the entire source after the last chunk. Small files
     // keep the fast native WebCrypto path.
-    const incremental = file.size > WEBCRYPTO_BLOB_LIMIT ? createIncrementalSha256() : null;
+    const incremental = stream || file.size > WEBCRYPTO_BLOB_LIMIT ? createIncrementalSha256() : null;
     if (state.peers.get(peer.id) !== peer) return;
     if (!await requireTransferPath(peer, token, '文件启动前')) {
-      sendPeer(peer, { kind: 'file-canceled', fileId: request.fileId });
+      sendControl('file-canceled', { fileId: request.fileId });
       return;
     }
-    if (!sendPeer(peer, { kind: 'file-start', offerId: request.offerId, fileId: request.fileId, size: file.size })) throw new Error('设备连接断开');
+    if (!sendControl('file-start', { offerId: request.offerId, fileId: request.fileId, size: file.size })) throw new Error('设备连接断开');
     for (let offset = 0, block = 0; offset < file.size; offset += CHUNK_SIZE, block += 1) {
       if (token.cancelled) break;
-      if (block % 16 === 0 && !await requireTransferPath(peer, token, '传输途中')) break;
+      const length = Math.min(CHUNK_SIZE, file.size - offset);
+      const waited = stream && await waitForStreamCapacity(length);
+      if (token.cancelled) break;
+      if ((block % 16 === 0 || waited) && !await requireTransferPath(peer, token, '传输途中')) break;
+      if (stream && !isCurrentSend()) throw Error('设备直连状态已改变，已停止发送');
       const chunk = await file.slice(offset, offset + CHUNK_SIZE).arrayBuffer();
-      while (peer.channel.bufferedAmount > 512 * 1024 && !token.cancelled) {
+      if (stream) {
+        // Other control packets may have used buffer space while reading.
+        if (await waitForStreamCapacity(length) && !await requireTransferPath(peer, token, '传输途中')) break;
+      }
+      while (!stream && peer.channel.bufferedAmount > 512 * 1024 && !token.cancelled) {
         if (peer.channel.readyState !== 'open') throw new Error('连接断开');
         await new Promise(resolve => setTimeout(resolve, 45));
       }
@@ -1737,25 +1808,29 @@ async function startSendingFile(peer, request) {
       if (!isCurrentSend()) throw new Error('设备直连状态已改变，已停止发送');
       if (chunk.byteLength !== Math.min(CHUNK_SIZE, file.size - offset)) throw new Error('文件数据块大小不匹配');
       if (incremental) incremental.update(new Uint8Array(chunk));
-      peer.channel.send(chunk);
+      if (stream) {
+        const frame = encodeStreamFrame(request.attempt, chunk);
+        token.stream.window.recordSent(chunk.byteLength);
+        channel.send(frame);
+      } else peer.channel.send(chunk);
     }
     if (token.cancelled) {
-      sendPeer(peer, { kind: 'file-canceled', fileId: request.fileId });
+      sendControl('file-canceled', { fileId: request.fileId });
     } else {
       // The digest stays on the P2P channel; never sent to the public signalling server.
       const sha256 = incremental ? incremental.hex() : await sha256Hex(file, isCurrentSend);
-      if (token.cancelled) sendPeer(peer, { kind: 'file-canceled', fileId: request.fileId });
+      if (token.cancelled) sendControl('file-canceled', { fileId: request.fileId });
       else {
         if (!isCurrentSend()) throw new Error('设备直连状态已改变，已停止发送');
-        sendPeer(peer, { kind: 'file-end', offerId: request.offerId, fileId: request.fileId, sha256 });
+        sendControl('file-end', { offerId: request.offerId, fileId: request.fileId, sha256 });
       }
     }
   } catch (err) {
     if (state.peers.get(peer.id) !== peer) return;
-    if (token.cancelled) sendPeer(peer, { kind: 'file-canceled', fileId: request.fileId });
+    if (token.cancelled) sendControl('file-canceled', { fileId: request.fileId });
     else {
       countTransfer(peer, 'sender-failed');
-      sendPeer(peer, { kind: 'file-error', fileId: request.fileId, message: String(err.message).slice(0, 160) });
+      sendControl('file-error', { fileId: request.fileId, message: String(err.message).slice(0, 160) });
     }
   } finally {
     peer.sending.delete(request.fileId);

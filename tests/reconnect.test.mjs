@@ -7,6 +7,9 @@ import { readFileSync } from 'node:fs';
 import { isHostCandidateLine, inspectSelectedPath as inspectRealPath } from '../public/route-policy.js';
 import { sha256Hex as realSha256Hex, isSha256Hex as realIsSha256Hex, verifySha256 as realVerifySha256, WEBCRYPTO_BLOB_LIMIT, createIncrementalSha256 } from '../public/checksum.js';
 
+import * as streamProtocol from '../public/stream-protocol.js';
+import { createStreamReceiver } from '../public/stream-receive.js';
+
 const appSource = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
   .split('\n').filter(line => !line.startsWith('import ')).join('\n');
 
@@ -129,7 +132,7 @@ function harness({debug = false, realRoutePolicy = false, realChecksum = false, 
     navigator: {userAgent: 'TestBrowser'}, crypto: {randomUUID: () => 'test-uuid'},
     Blob, ArrayBuffer, Map, Set, Date, Promise, console: testConsole,
     URL: {createObjectURL: blob => { savedBlobs.push(blob); return 'blob:test-file'; }, revokeObjectURL(url) { revokedUrls.push(url); }},
-    WEBCRYPTO_BLOB_LIMIT, createIncrementalSha256, performance,
+    WEBCRYPTO_BLOB_LIMIT, createIncrementalSha256, performance, ...streamProtocol,
     sha256Hex: realChecksum ? realSha256Hex : async () => 'a'.repeat(64),
     isSha256Hex: realChecksum ? realIsSha256Hex : value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value),
     verifySha256: realChecksum ? realVerifySha256 : async (blob, hash) => blob.size === 5 && hash === 'a'.repeat(64),
@@ -157,8 +160,8 @@ const fireNextTimer = t => {
 // Link two VM peers through an ordered fake DataChannel. No network, but the
 // actual application controller and WebCrypto checksum code run unmodified.
 async function linkedFilePeers({tamperBinary = () => false, realRoutePolicy = false,
-  captureBinary = true, compactDom = false, observeFrame = () => {}} = {}) {
-  const sender=harness({realChecksum:true,realRoutePolicy,compactDom});
+  captureBinary = true, compactDom = false, observeFrame = () => {}, senderQa = false} = {}) {
+  const sender=harness({realChecksum:true,realRoutePolicy,compactDom,qa:senderQa});
   const receiver=harness({realChecksum:true,realRoutePolicy,compactDom});
   for (const t of [sender,receiver]) {
     t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
@@ -3370,4 +3373,163 @@ test('ordinary receive diagnostics distinguish SHA-256 failure from a successful
   assert.equal(redacted.failure,'other-failure');
   assert.ok(!JSON.stringify(redacted).includes('private sender text'));
   assert.ok(!JSON.stringify(redacted).includes('192.168.'));
+});
+
+
+// Exercise the production sending controller and the actual transactional
+// receiver prototype over the same ordered fake DataChannel. The test
+// adapter below is NOT a user-facing receiver or a physical network.
+const {STREAM_VERSION: SV, STREAM_CHUNK_BYTES: SC, STREAM_WINDOW_BYTES: SW,
+  STREAM_HEADER_BYTES: SH, decodeStreamFrame} = streamProtocol;
+const streamScope = (attempt=1) => ({version:SV,attempt,offerId:'stream-offer',fileId:'stream-file'});
+function sendStreamControl(t,kind,fields={}) {
+  t.b.channel.send(JSON.stringify({kind,...streamScope(),...fields}));
+}
+function pumpStreamWait(t) {
+  const found=[...t.sender.timers.entries()].find(([,timer])=>timer.ms===45);
+  if(found){t.sender.timers.delete(found[0]);found[1].cb();}
+}
+async function streamingSender({qa=true,size=SW+SC,adapter}={}) {
+  const t=await linkedFilePeers({senderQa:qa,captureBinary:false,compactDom:true});
+  t.a.channel.ordered=true;
+  const source=new Blob([new Uint8Array(size).fill(71)]);
+  let reads=0,readBytes=0;
+  t.sender.state.outbound.set('stream-offer',new Map([['stream-file',{
+    size, slice(start,end){reads++;const part=source.slice(start,end);readBytes+=part.size;return part;},
+    arrayBuffer(){throw Error('stream source may not be reread');}
+  }]]));
+  const controls=[];
+  let payloadBytes=0,frames=0;
+  t.a.channel.send=data=>{
+    if(typeof data==='string')controls.push(JSON.parse(data));
+    else {payloadBytes+=data.byteLength-SH;frames++;}
+    adapter?.(data,t);
+  };
+  sendStreamControl(t,'stream-hello');
+  if(qa)await flushUntil(()=>controls.some(x=>x.kind==='stream-capability'));
+  return {t,controls,source,get bytes(){return payloadBytes;},get frames(){return frames;},
+    get reads(){return reads;},get readBytes(){return readBytes;}};
+}
+
+test('QA stream transport negotiates, bounds source reads, writes exact large file and ignores stale controls',async()=>{
+  const size=33*1024*1024+19;
+  const independent=createHash('sha256');
+  const expected=createHash('sha256');
+  for(let offset=0;offset<size;offset+=SC)expected.update(Buffer.alloc(Math.min(SC,size-offset),71));
+  const digest=expected.digest('hex');
+  let receiver, release, closed=0, aborted=0, writes=0;
+  const held=new Promise(resolve=>{release=resolve;});
+  const sink={
+    async write(bytes){writes++;if(writes===1)await held;independent.update(bytes);},
+    async close(){closed++;},async abort(){aborted++;}
+  };
+  const s=await streamingSender({size,adapter(data,t){
+    if(typeof data==='string'){
+      const msg=JSON.parse(data);
+      if(msg.kind==='stream-start'){
+        assert.equal(msg.attempt,1);assert.equal(msg.size,size);
+        receiver=createStreamReceiver({size,writable:sink,onWritten:written=>{
+          sendStreamControl(t,'stream-credit',{written});
+        }});
+      } else if(msg.kind==='stream-end'){
+        assert.equal(msg.sha256,digest);void receiver.finish(msg.sha256);
+      } else if(msg.kind==='stream-error')void receiver?.cancel(msg.message);
+    } else {
+      const bytes=decodeStreamFrame(data,1);assert.ok(bytes);
+      assert.equal(receiver.push(bytes),true);
+    }
+  }});
+  assert.deepEqual(s.controls.find(x=>x.kind==='stream-capability'),{
+    kind:'stream-capability',version:SV,chunkBytes:SC,windowBytes:SW,headerBytes:SH});
+  sendStreamControl(s.t,'stream-request');
+  await flushUntil(()=>s.bytes===SW&&[...s.t.sender.timers.values()].some(x=>x.ms===45));
+  assert.equal(s.reads,SW/SC,'do not read beyond credit');
+  assert.equal(receiver.stats.pendingBytes,SW);
+  assert.equal(writes,1);
+  // None of these messages can grant credit or cancel the current attempt.
+  sendStreamControl(s.t,'stream-credit',{attempt:2,written:SW});
+  sendStreamControl(s.t,'stream-credit',{written:SW+SC});
+  sendStreamControl(s.t,'stream-credit',{written:1});
+  sendStreamControl(s.t,'stream-cancel',{attempt:2});
+  s.t.b.channel.send(JSON.stringify({kind:'cancel-file',fileId:'stream-file'}));
+  await new Promise(resolve=>setImmediate(resolve));
+  pumpStreamWait(s.t);
+  await flushUntil(()=>[...s.t.sender.timers.values()].some(x=>x.ms===45));
+  assert.equal(s.bytes,SW);assert.equal(s.reads,SW/SC);
+  assert.equal(s.t.a.sending.get('stream-file').cancelled,false);
+  release();
+  await flushUntil(()=>{pumpStreamWait(s.t);return receiver.phase==='saved';},30000);
+  const done=await receiver.result;
+  assert.equal(done.written,size);assert.equal(done.peakPending,SW);
+  assert.equal(s.bytes,size);assert.equal(s.readBytes,size);assert.equal(s.reads,Math.ceil(size/SC));
+  assert.equal(independent.digest('hex'),digest);assert.equal(closed,1);assert.equal(aborted,0);
+  assert.equal(s.t.receiver.savedBlobs.length,0,'no fallback Blob was created');
+  assert.ok(s.controls.some(x=>x.kind==='stream-end'));
+  console.log('STREAM_WIRE_BASELINE '+JSON.stringify({bytes:size,frames:s.frames,peakPending:done.peakPending,scope:'production QA sender and prototype receiver; fake DataChannel'}));
+});
+
+test('unnegotiated and normal-mode peers cannot request a stream',async()=>{
+  const s=await streamingSender({qa:false,size:5});
+  sendStreamControl(s.t,'stream-request');
+  await new Promise(resolve=>setImmediate(resolve));await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(s.t.a.sending.size,0);assert.equal(s.reads,0);assert.equal(s.bytes,0);
+  assert.equal(s.controls.some(x=>x.kind.startsWith('stream-')),false);
+  const t=await linkedFilePeers({senderQa:true});
+  t.a.channel.ordered=true;
+  t.sender.state.outbound.set('stream-offer',new Map([['stream-file',new Blob(['hello'])]]));
+  sendStreamControl(t,'stream-request'); // no handshake
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(t.a.sending.size,0);
+  // Regular legacy request remains byte-for-byte compatible.
+  t.receiver.state.offers.set('sender:stream-offer',{peerId:'sender',offerId:'stream-offer',
+    files:[{id:'stream-file',name:'hello.txt',size:5,status:'pending'}]});
+  t.receiver.run("acceptFile(state.offers.get('sender:stream-offer'),state.offers.get('sender:stream-offer').files[0])");
+  await flushUntil(()=>t.receiver.state.jobs[0]?.status==='校验通过，点击保存');
+  assert.equal(await t.receiver.savedBlobs[0].text(),'hello');
+});
+
+test('credit wait cancels and times out; stale attempt cannot resume or cancel retry',async()=>{
+  const s=await streamingSender();
+  sendStreamControl(s.t,'stream-request');
+  await flushUntil(()=>s.bytes===SW&&[...s.t.sender.timers.values()].some(x=>x.ms===45));
+  // Different outgoing legacy requests are refused while a stream is active.
+  s.t.b.channel.send(JSON.stringify({kind:'request-file',offerId:'stream-offer',fileId:'stream-file'}));
+  await flushUntil(()=>s.controls.some(x=>x.kind==='file-error'));
+  sendStreamControl(s.t,'stream-cancel');
+  await flushUntil(()=>{pumpStreamWait(s.t);return s.controls.some(x=>x.kind==='stream-canceled');});
+  assert.equal(s.bytes,SW);assert.equal(s.t.a.sending.size,0);
+  sendStreamControl(s.t,'stream-request'); // replay old attempt
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(s.t.a.sending.size,0);
+  // Virtual wall clock, without modifying the host Date object.
+  s.t.sender.run('window.streamNow=Date.now();Date=class extends Date {static now(){return window.streamNow;}}');
+  sendStreamControl(s.t,'stream-request',{attempt:2});
+  await flushUntil(()=>s.bytes===SW*2&&[...s.t.sender.timers.values()].some(x=>x.ms===45));
+  sendStreamControl(s.t,'stream-credit',{written:SW});
+  sendStreamControl(s.t,'stream-cancel');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(s.t.a.sending.get('stream-file').cancelled,false);
+  s.t.sender.run('window.streamNow+=31000');
+  await flushUntil(()=>{pumpStreamWait(s.t);return s.controls.some(x=>x.kind==='stream-error'&&x.attempt===2);});
+  assert.match(s.controls.find(x=>x.kind==='stream-error'&&x.attempt===2).message,/额度超时/);
+  assert.equal(s.bytes,SW*2);assert.equal(s.t.a.sending.size,0);
+});
+
+
+test('additional DataChannel cannot replace the verified stream-capable channel or reset its sequence',async()=>{
+  const s=await streamingSender();
+  const primary=s.t.a.channel;
+  sendStreamControl(s.t,'stream-request');
+  await flushUntil(()=>s.bytes===SW&&[...s.t.sender.timers.values()].some(x=>x.ms===45));
+  let closed=0;
+  const extra={ordered:true,label:'room-files',readyState:'open',close(){closed++;}};
+  s.t.a.pc.ondatachannel({channel:extra});
+  assert.equal(closed,1);
+  assert.equal(s.t.a.channel,primary);
+  assert.equal(extra.onmessage,undefined);
+  assert.equal(s.t.a.streamVersion,SV);
+  assert.equal(s.t.a.lastStreamAttempt,1);
+  sendStreamControl(s.t,'stream-cancel');
+  await flushUntil(()=>{pumpStreamWait(s.t);return s.controls.some(x=>x.kind==='stream-canceled');});
+  assert.equal(s.bytes,SW);
 });

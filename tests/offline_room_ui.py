@@ -5,7 +5,7 @@ import re
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
-modules = ['device-name.js', 'room-code.js', 'route-policy.js', 'checksum.js']
+modules = ['device-name.js', 'room-code.js', 'route-policy.js', 'checksum.js', 'stream-protocol.js']
 # Use the exact vendored implementation in the offline classic-script harness.
 vendor_dir = ROOT / 'public' / 'vendor' / 'js-sha256'
 vendor = (vendor_dir / 'shared.mjs').read_text() + '\n' + (vendor_dir / 'core.mjs').read_text()
