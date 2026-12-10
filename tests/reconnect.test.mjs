@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
+import { createHash } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { readFileSync } from 'node:fs';
 import { isHostCandidateLine, inspectSelectedPath as inspectRealPath } from '../public/route-policy.js';
 import { sha256Hex as realSha256Hex, isSha256Hex as realIsSha256Hex, verifySha256 as realVerifySha256 } from '../public/checksum.js';
@@ -9,7 +11,7 @@ const appSource = readFileSync(new URL('../public/app.js', import.meta.url), 'ut
   .split('\n').filter(line => !line.startsWith('import ')).join('\n');
 
 // Exercise the real room controller against DOM/WebSocket stubs, without network access.
-function harness({debug = false, realRoutePolicy = false, realChecksum = false, qa = false} = {}) {
+function harness({debug = false, realRoutePolicy = false, realChecksum = false, qa = false, compactDom = false} = {}) {
   const debugMessages = [];
   const savedBlobs = [];
   const revokedUrls = [];
@@ -19,9 +21,7 @@ function harness({debug = false, realRoutePolicy = false, realChecksum = false, 
     warn: (...args) => console.warn(...args),
   };
   const elements = new Map();
-  const element = id => {
-    if (!elements.has(id)) {
-      elements.set(id, {
+  const newElement = id => ({
         hidden: id === 'room-screen' || id === 'diagnostics-panel',
         textContent: '', value: '', className: '', dataset: {}, style: {}, handlers: {},
         classList: { add() {}, remove() {}, contains() { return false; } },
@@ -29,8 +29,10 @@ function harness({debug = false, realRoutePolicy = false, realChecksum = false, 
         addEventListener(type, callback) { (this.handlers[type] ??= []).push(callback); },
         emit(type, event = {}) { for (const handler of this.handlers[type] ?? []) handler(event); },
         setAttribute() {}, removeAttribute() {}, focus() {}, blur() {}, select() {},
-      });
-    }
+  });
+  const element = id => {
+    if (compactDom && typeof id === 'symbol') return newElement(id);
+    if (!elements.has(id)) elements.set(id, newElement(id));
     return elements.get(id);
   };
   const timers = new Map();
@@ -153,9 +155,10 @@ const fireNextTimer = t => {
 
 // Link two VM peers through an ordered fake DataChannel. No network, but the
 // actual application controller and WebCrypto checksum code run unmodified.
-async function linkedFilePeers({tamperBinary = () => false, realRoutePolicy = false} = {}) {
-  const sender=harness({realChecksum:true,realRoutePolicy});
-  const receiver=harness({realChecksum:true,realRoutePolicy});
+async function linkedFilePeers({tamperBinary = () => false, realRoutePolicy = false,
+  captureBinary = true, compactDom = false, observeFrame = () => {}} = {}) {
+  const sender=harness({realChecksum:true,realRoutePolicy,compactDom});
+  const receiver=harness({realChecksum:true,realRoutePolicy,compactDom});
   for (const t of [sender,receiver]) {
     t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
     await join(t,t.FakeWebSocket.sockets[0]);
@@ -175,7 +178,8 @@ async function linkedFilePeers({tamperBinary = () => false, realRoutePolicy = fa
   a.pc.iceConnectionState='connected'; b.pc.iceConnectionState='connected';
   const senderMessages=[],receiverMessages=[];
   a.channel.send=data=>{
-    senderMessages.push(data);
+    if (captureBinary || typeof data === 'string') senderMessages.push(data);
+    observeFrame(data);
     const transferred=tamperBinary(data) ? new Uint8Array(data.byteLength).fill(88).buffer : data;
     setImmediate(()=>receiverChannel.onmessage({data:transferred}));
   };
@@ -343,24 +347,93 @@ test('receive queue transfers multiple batches serially with real SHA-256, inclu
   assert.equal(t.receiver.run('diagnosticsSnapshot().peers[0].transfer.startsReceived'),3);
 });
 
-test('file shelf accepts a 33 MiB file, transfers it and verifies original SHA-256', async () => {
-  const t=await linkedFilePeers();
-  const source=new Blob([new Uint8Array(32*1024*1024+19).fill(83)]);
-  // The selected-file object is a stub; the sender's outbound data is replaced
-  // with the real Blob so WebCrypto and the actual chunk path run unmodified.
-  t.sender.run(`shareFiles([{name:'large.bin',size:${source.size},type:'application/octet-stream'}])`);
-  assert.equal(t.sender.state.ownOffers.length,1,'32 MiB must not be a hard sharing limit');
-  const offer=t.sender.state.ownOffers[0];
-  assert.equal(offer.files[0].size,source.size);
-  t.sender.state.outbound.get(offer.offerId).set(offer.files[0].id,source);
-  await flushUntil(()=>t.receiver.state.offers.has('sender:'+offer.offerId));
-  const received=t.receiver.state.offers.get('sender:'+offer.offerId);
-  assert.equal(received.files[0].size,source.size,'metadata above 32 MiB must be accepted');
-  t.receiver.run('acceptFile(state.offers.values().next().value, state.offers.values().next().value.files[0])');
-  await flushUntil(()=>t.receiver.state.jobs[0]?.status==='校验通过，点击保存',20000);
-  assert.equal(t.receiver.savedBlobs[0].size,source.size);
-  assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(source));
-});
+// Real application chunking and WebCrypto over ordered fake DataChannels.
+// Do not retain every binary frame or every discarded DOM stub in the harness.
+// Report sampled process metrics only; they include both simulated endpoints
+// and Node/test overhead, not browser/device RAM or actual LAN performance.
+for (const sizeMiB of [33, 64, 100]) {
+  test(`large-file baseline: ${sizeMiB} MiB transfers and verifies independent SHA-256`, async () => {
+    const MiB=1024*1024;
+    const baseline=process.memoryUsage();
+    const peak={rss:baseline.rss,arrayBuffers:baseline.arrayBuffers,heapUsed:baseline.heapUsed};
+    const sample=()=>{
+      const mem=process.memoryUsage();
+      for(const key of Object.keys(peak)) peak[key]=Math.max(peak[key],mem[key]);
+    };
+    let wireBytes=0, frames=0, maxFrame=0, firstByteAt=null, lastByteAt=null;
+    const t=await linkedFilePeers({captureBinary:false,compactDom:true,observeFrame(data){
+      if(!(data instanceof ArrayBuffer)) return;
+      const now=performance.now();
+      firstByteAt??=now; lastByteAt=now;
+      wireBytes+=data.byteLength; frames+=1; maxFrame=Math.max(maxFrame,data.byteLength);
+      if(frames%128===0)sample();
+    }});
+    const fixture=new Uint8Array(MiB);
+    for(let i=0;i<fixture.length;i++) fixture[i]=(i*31+Math.floor(i/251))%256;
+    const expected=createHash('sha256');
+    for(let i=0;i<sizeMiB;i++) expected.update(fixture);
+    const expectedHex=expected.digest('hex');
+    const source=new Blob(Array(sizeMiB).fill(fixture),{type:'application/octet-stream'});
+    sample();
+    t.sender.run(`shareFiles([{name:'large.bin',size:${source.size},type:'application/octet-stream'}])`);
+    assert.equal(t.sender.state.ownOffers.length,1,'32 MiB must not be a hard sharing limit');
+    const offer=t.sender.state.ownOffers[0];
+    assert.equal(offer.files[0].size,source.size);
+    t.sender.state.outbound.get(offer.offerId).set(offer.files[0].id,source);
+    await flushUntil(()=>t.receiver.state.offers.has('sender:'+offer.offerId));
+    const received=t.receiver.state.offers.get('sender:'+offer.offerId);
+    assert.equal(received.files[0].size,source.size);
+    // Time the existing production digest helpers without replacing their work.
+    t.sender.run(`{const digest=sha256Hex;
+      sha256Hex=async (...args)=>{const started=Date.now();try{return await digest(...args);}
+        finally{window.digestMs=Date.now()-started;}};}`);
+    t.receiver.run(`{const verify=verifySha256;
+      verifySha256=async (...args)=>{const started=Date.now();try{return await verify(...args);}
+        finally{window.verifyMs=Date.now()-started;}};}`);
+    const sampling=setInterval(sample,10);
+    const started=performance.now();
+    try {
+      t.receiver.run('acceptFile(state.offers.values().next().value, state.offers.values().next().value.files[0])');
+      await flushUntil(()=>t.receiver.state.jobs[0]?.status==='校验通过，点击保存',60000);
+      const elapsed=performance.now()-started;
+      sample();
+      assert.equal(wireBytes,source.size,'exact number of file bytes');
+      assert.equal(maxFrame,16*1024,'production chunk limit');
+      assert.equal(frames,Math.ceil(source.size/(16*1024)));
+      assert.equal(t.receiver.savedBlobs.length,1);
+      assert.equal(t.receiver.savedBlobs[0].size,source.size);
+      assert.equal(t.receiver.state.jobs[0].chunks.length,0,'completed job retains no original chunk array');
+      const end=t.senderMessages.filter(x=>typeof x==='string').map(x=>JSON.parse(x)).find(x=>x.kind==='file-end');
+      assert.equal(end?.sha256,expectedHex,'independent expected digest must match sender');
+      const actual=createHash('sha256');
+      for await (const chunk of t.receiver.savedBlobs[0].stream()) actual.update(chunk);
+      assert.equal(actual.digest('hex'),expectedHex,'independently hash the actual received Blob');
+      // The independent verification is outside the measured transfer phase.
+      const roundMiB=bytes=>Math.round(bytes/MiB*10)/10;
+      console.log('LARGE_FILE_BASELINE '+JSON.stringify({
+        sizeMiB,bytes:wireBytes,frames,maxFrameBytes:maxFrame,
+        requestToVerifiedMs:Math.round(elapsed),
+        firstToLastFrameMs:Math.round(lastByteAt-firstByteAt),
+        senderDigestMs:t.sender.run('window.digestMs'),
+        receiverVerifyMs:t.receiver.run('window.verifyMs'),
+        sampledProcessRssBaselineMiB:roundMiB(baseline.rss),
+        sampledProcessRssPeakMiB:roundMiB(peak.rss),
+        sampledArrayBuffersBaselineMiB:roundMiB(baseline.arrayBuffers),
+        sampledArrayBuffersPeakMiB:roundMiB(peak.arrayBuffers),
+        sha256:expectedHex,scope:'Node ordered fake DataChannel; not LAN or browser RAM'
+      }));
+      t.receiver.run('releaseDownloadCache(state.jobs[0])');
+      assert.equal(t.receiver.state.jobs.length,0);
+      assert.equal(received.files[0].status,'pending');
+      assert.deepEqual(t.receiver.revokedUrls,['blob:test-file']);
+      // The URL stub intentionally holds Blobs for assertions; drop that
+      // reference before the next test, just as a revoked real URL would.
+      t.receiver.savedBlobs.length=0;
+      t.sender.run('leaveRoomLocally()');
+      t.receiver.run('leaveRoomLocally()');
+    } finally {clearInterval(sampling);}
+  });
+}
 
 test('three peers: concurrent independent receivers and a second uploader never mix files', async () => {
   const clients={};
