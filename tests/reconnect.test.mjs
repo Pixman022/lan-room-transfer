@@ -882,6 +882,89 @@ test('cancel during checksum processing finishes immediately and permits retry',
   assert.equal(t.state.active?.status,'等待发送端');
 });
 
+// Use the actual receiver controller, while holding verification promises to
+// deterministically reproduce asynchronous completion after a retry.
+async function pendingChecksumHarness() {
+  const t=harness();
+  t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  await join(t,t.FakeWebSocket.sockets[0]);
+  await t.run('createPeer("sender","Desktop",true,"gen-sender")');
+  const peer=t.state.peers.get('sender');
+  peer.ready=true;
+  peer.channel.readyState='open';
+  t.state.offers.set('sender:verify-offer',{peerId:'sender',offerId:'verify-offer',
+    files:[{id:'f1',name:'verify.bin',size:5,status:'pending'}]});
+  t.run(`window.checks=[];
+    verifySha256=(blob,hash)=>new Promise((resolve,reject)=>window.checks.push({resolve,reject}));
+    acceptFile(state.offers.get('sender:verify-offer'),state.offers.get('sender:verify-offer').files[0])`);
+  const startCheck = async (value) => {
+    const p = t.run(`receiveChannel(state.peers.get('sender'),JSON.stringify({
+      kind:'file-start',offerId:'verify-offer',fileId:'f1',size:5}))`);
+    await p;
+    t.run(`{const bytes=new ArrayBuffer(5);new Uint8Array(bytes).fill(${value});
+      handleBinary(state.peers.get('sender'),bytes);}`);
+    // Returning the promise from an async helper would await the held digest.
+    return {completion:t.run(`receiveChannel(state.peers.get('sender'),JSON.stringify({
+      kind:'file-end',offerId:'verify-offer',fileId:'f1',sha256:'a'.repeat(64)}))`)};
+  };
+  return {t,startCheck};
+}
+
+for (const oldOutcome of ['success','error']) {
+  test(`old checksum ${oldOutcome} cannot complete or fail a retried receive`, async () => {
+    const {t,startCheck}=await pendingChecksumHarness();
+    const old=await startCheck(65);
+    const job=t.state.active;
+    assert.equal(job.status,'校验中');
+    t.run('cancelJob(state.active)');
+    assert.equal(job.status,'已取消');
+    t.run('retryJob(state.jobs[0])');
+    const next=await startCheck(66);
+    assert.equal(t.state.active,job,'retry intentionally reuses the same job object');
+    assert.equal(job.status,'校验中');
+    if(oldOutcome==='success') t.run('window.checks[0].resolve(true)');
+    else t.run("window.checks[0].reject(new Error('old digest error'))");
+    await old.completion;
+    assert.equal(t.state.active,job,'old verification cannot finish current attempt');
+    assert.equal(job.status,'校验中');
+    assert.equal(t.savedBlobs.length,0,'old bytes must never acquire a Save URL');
+    t.run('window.checks[1].resolve(true)');
+    await next.completion;
+    assert.equal(job.status,'校验通过，点击保存');
+    assert.equal(t.savedBlobs.length,1);
+    assert.equal(await t.savedBlobs[0].text(),'BBBBB');
+  });
+}
+
+test('checksum processing releases accumulated chunks and explicit Leave clears pending receive resources', async () => {
+  const {t,startCheck}=await pendingChecksumHarness();
+  const pending=await startCheck(65);
+  const active=t.state.active;
+  assert.equal(active.status,'校验中');
+  assert.equal(active.chunks.length,0,'once Blob exists, job must no longer retain the chunk list');
+  const watchdog=active.timer;
+  const waiting={status:'恢复传输受阻',recovering:true,
+    chunks:[new ArrayBuffer(4)],handoffRetryTimer:t.run('setTimeout(()=>{},1000)')};
+  const retryTimer=waiting.handoffRetryTimer;
+  const completed={status:'校验通过，点击保存',chunks:[],blob:new Blob(['saved']),
+    url:'blob:cached'};
+  t.state.jobs.push(waiting,completed);
+  t.run('leaveRoomLocally()');
+  assert.equal(t.state.jobs.length,0);
+  assert.equal(t.state.active,null);
+  assert.equal(t.timers.has(watchdog),false);
+  assert.equal(t.timers.has(retryTimer),false);
+  assert.equal(active.timer,null);
+  assert.equal(waiting.handoffRetryTimer,null);
+  assert.equal(waiting.chunks.length,0);
+  assert.equal(completed.blob,null);
+  assert.equal(completed.url,null);
+  assert.deepEqual(t.revokedUrls,['blob:cached']);
+  t.run('window.checks[0].resolve(true)');
+  await pending.completion;
+  assert.equal(t.savedBlobs.length,0,'leave must prevent a late Save link');
+});
+
 test('sender acknowledges cancellation even if its transfer already finished', async () => {
   const t=await linkedFilePeers();
   t.b.channel.send(JSON.stringify({kind:'cancel-file',fileId:'f1'}));
