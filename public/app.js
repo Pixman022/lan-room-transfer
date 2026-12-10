@@ -1,5 +1,5 @@
 import { inspectSelectedPath, isHostCandidateLine } from './route-policy.js';
-import { sha256Hex, isSha256Hex, verifySha256 } from './checksum.js';
+import { sha256Hex, isSha256Hex, verifySha256, WEBCRYPTO_BLOB_LIMIT, createIncrementalSha256 } from './checksum.js';
 import { DEVICE_NAME_KEY, deviceAvatar, generateDeviceName, getOrCreateDeviceName } from './device-name.js';
 import { generateRandomRoomCode, normalizeRoomCode } from './room-code.js';
 
@@ -1562,7 +1562,7 @@ async function receiveChannel(peer, data) {
       const blob = new Blob(job.chunks);
       // The Blob now owns the received contents; do not also retain chunks.
       job.chunks = [];
-      const verified = await verifySha256(blob, msg.sha256);
+      const verified = await verifySha256(blob, msg.sha256, isCurrentVerification);
       if (!isCurrentVerification()) return;
       if (!verified) {
         countTransfer(peer, 'end-checksum-mismatch');
@@ -1676,6 +1676,10 @@ async function startSendingFile(peer, request) {
   }
   const token = { cancelled: false, cancel() { this.cancelled = true; } };
   peer.sending.set(request.fileId, token);
+  const isCurrentSend = () => !token.cancelled && state.peers.get(peer.id) === peer &&
+    peer.ready && peer.channel?.readyState === 'open' &&
+    peer.pc.connectionState === 'connected' &&
+    ['connected', 'completed'].includes(peer.pc.iceConnectionState);
   // Confirm that the sender received the request before checking browser
   // stats or reading the file; this separates signaling from sender stalls.
   if (!sendPeer(peer, { kind: 'file-request-ack', offerId: request.offerId, fileId: request.fileId })) {
@@ -1683,6 +1687,11 @@ async function startSendingFile(peer, request) {
     return;
   }
   try {
+    // For large files hash exactly the same chunks that are sent, rather
+    // than rereading the entire source after the last chunk. Small files
+    // keep the fast native WebCrypto path.
+    const incremental = file.size > WEBCRYPTO_BLOB_LIMIT ? await createIncrementalSha256() : null;
+    if (state.peers.get(peer.id) !== peer) return;
     if (!await requireTransferPath(peer, token, '文件启动前')) {
       sendPeer(peer, { kind: 'file-canceled', fileId: request.fileId });
       return;
@@ -1696,19 +1705,30 @@ async function startSendingFile(peer, request) {
         if (peer.channel.readyState !== 'open') throw new Error('连接断开');
         await new Promise(resolve => setTimeout(resolve, 45));
       }
-      if (!token.cancelled) peer.channel.send(chunk);
+      if (token.cancelled) break;
+      if (!isCurrentSend()) throw new Error('设备直连状态已改变，已停止发送');
+      if (chunk.byteLength !== Math.min(CHUNK_SIZE, file.size - offset)) throw new Error('文件数据块大小不匹配');
+      if (incremental) incremental.update(new Uint8Array(chunk));
+      peer.channel.send(chunk);
     }
     if (token.cancelled) {
       sendPeer(peer, { kind: 'file-canceled', fileId: request.fileId });
     } else {
       // The digest stays on the P2P channel; never sent to the public signalling server.
-      const sha256 = await sha256Hex(file);
+      const sha256 = incremental ? incremental.hex() : await sha256Hex(file, isCurrentSend);
       if (token.cancelled) sendPeer(peer, { kind: 'file-canceled', fileId: request.fileId });
-      else sendPeer(peer, { kind: 'file-end', offerId: request.offerId, fileId: request.fileId, sha256 });
+      else {
+        if (!isCurrentSend()) throw new Error('设备直连状态已改变，已停止发送');
+        sendPeer(peer, { kind: 'file-end', offerId: request.offerId, fileId: request.fileId, sha256 });
+      }
     }
   } catch (err) {
-    countTransfer(peer, 'sender-failed');
-    sendPeer(peer, { kind: 'file-error', fileId: request.fileId, message: String(err.message).slice(0, 160) });
+    if (state.peers.get(peer.id) !== peer) return;
+    if (token.cancelled) sendPeer(peer, { kind: 'file-canceled', fileId: request.fileId });
+    else {
+      countTransfer(peer, 'sender-failed');
+      sendPeer(peer, { kind: 'file-error', fileId: request.fileId, message: String(err.message).slice(0, 160) });
+    }
   } finally {
     peer.sending.delete(request.fileId);
   }

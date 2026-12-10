@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { readFileSync } from 'node:fs';
 import { isHostCandidateLine, inspectSelectedPath as inspectRealPath } from '../public/route-policy.js';
-import { sha256Hex as realSha256Hex, isSha256Hex as realIsSha256Hex, verifySha256 as realVerifySha256 } from '../public/checksum.js';
+import { sha256Hex as realSha256Hex, isSha256Hex as realIsSha256Hex, verifySha256 as realVerifySha256, WEBCRYPTO_BLOB_LIMIT, createIncrementalSha256 } from '../public/checksum.js';
 
 const appSource = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
   .split('\n').filter(line => !line.startsWith('import ')).join('\n');
@@ -129,6 +129,7 @@ function harness({debug = false, realRoutePolicy = false, realChecksum = false, 
     navigator: {userAgent: 'TestBrowser'}, crypto: {randomUUID: () => 'test-uuid'},
     Blob, ArrayBuffer, Map, Set, Date, Promise, console: testConsole,
     URL: {createObjectURL: blob => { savedBlobs.push(blob); return 'blob:test-file'; }, revokeObjectURL(url) { revokedUrls.push(url); }},
+    WEBCRYPTO_BLOB_LIMIT, createIncrementalSha256, performance,
     sha256Hex: realChecksum ? realSha256Hex : async () => 'a'.repeat(64),
     isSha256Hex: realChecksum ? realIsSha256Hex : value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value),
     verifySha256: realChecksum ? realVerifySha256 : async (blob, hash) => blob.size === 5 && hash === 'a'.repeat(64),
@@ -379,14 +380,23 @@ for (const sizeMiB of [33, 64, 100]) {
     assert.equal(t.sender.state.ownOffers.length,1,'32 MiB must not be a hard sharing limit');
     const offer=t.sender.state.ownOffers[0];
     assert.equal(offer.files[0].size,source.size);
-    t.sender.state.outbound.get(offer.offerId).set(offer.files[0].id,source);
+    let sourceReads=0, sourceReadBytes=0;
+    const singlePassSource={size:source.size,
+      slice(start,end){sourceReads++; const part=source.slice(start,end);sourceReadBytes+=part.size;return part;},
+      arrayBuffer(){throw Error('large source must not be reread');}};
+    t.sender.state.outbound.get(offer.offerId).set(offer.files[0].id,singlePassSource);
     await flushUntil(()=>t.receiver.state.offers.has('sender:'+offer.offerId));
     const received=t.receiver.state.offers.get('sender:'+offer.offerId);
     assert.equal(received.files[0].size,source.size);
-    // Time the existing production digest helpers without replacing their work.
-    t.sender.run(`{const digest=sha256Hex;
-      sha256Hex=async (...args)=>{const started=Date.now();try{return await digest(...args);}
-        finally{window.digestMs=Date.now()-started;}};}`);
+    // Time actual incremental updates/finish, not the overlapping transfer.
+    t.sender.run(`{const create=createIncrementalSha256;window.digestMs=0;
+      createIncrementalSha256=async()=>{const hash=await create();return {
+        update(bytes){const start=performance.now();try{return hash.update(bytes);}
+          finally{window.digestMs+=performance.now()-start;}},
+        hex(){const start=performance.now();try{return hash.hex();}
+          finally{window.digestMs+=performance.now()-start;}}
+      };};
+      sha256Hex=async()=>{throw Error('large sender must not make a second checksum pass');};}`);
     t.receiver.run(`{const verify=verifySha256;
       verifySha256=async (...args)=>{const started=Date.now();try{return await verify(...args);}
         finally{window.verifyMs=Date.now()-started;}};}`);
@@ -400,6 +410,8 @@ for (const sizeMiB of [33, 64, 100]) {
       assert.equal(wireBytes,source.size,'exact number of file bytes');
       assert.equal(maxFrame,16*1024,'production chunk limit');
       assert.equal(frames,Math.ceil(source.size/(16*1024)));
+      assert.equal(sourceReads,frames,'one source read per transmitted chunk');
+      assert.equal(sourceReadBytes,source.size,'source bytes are read exactly once');
       assert.equal(t.receiver.savedBlobs.length,1);
       assert.equal(t.receiver.savedBlobs[0].size,source.size);
       assert.equal(t.receiver.state.jobs[0].chunks.length,0,'completed job retains no original chunk array');
@@ -414,7 +426,9 @@ for (const sizeMiB of [33, 64, 100]) {
         sizeMiB,bytes:wireBytes,frames,maxFrameBytes:maxFrame,
         requestToVerifiedMs:Math.round(elapsed),
         firstToLastFrameMs:Math.round(lastByteAt-firstByteAt),
-        senderDigestMs:t.sender.run('window.digestMs'),
+        senderHashMode:'incremental-during-send',sourceReads,sourceReadBytes,
+        senderDigestMs:Math.round(t.sender.run('window.digestMs')),
+        lastFrameToVerifiedMs:Math.round(started+elapsed-lastByteAt),
         receiverVerifyMs:t.receiver.run('window.verifyMs'),
         sampledProcessRssBaselineMiB:roundMiB(baseline.rss),
         sampledProcessRssPeakMiB:roundMiB(peak.rss),
@@ -968,7 +982,7 @@ async function pendingChecksumHarness() {
   t.state.offers.set('sender:verify-offer',{peerId:'sender',offerId:'verify-offer',
     files:[{id:'f1',name:'verify.bin',size:5,status:'pending'}]});
   t.run(`window.checks=[];
-    verifySha256=(blob,hash)=>new Promise((resolve,reject)=>window.checks.push({resolve,reject}));
+    verifySha256=(blob,hash,isCurrent)=>new Promise((resolve,reject)=>window.checks.push({resolve,reject,isCurrent}));
     acceptFile(state.offers.get('sender:verify-offer'),state.offers.get('sender:verify-offer').files[0])`);
   const startCheck = async (value) => {
     const p = t.run(`receiveChannel(state.peers.get('sender'),JSON.stringify({
@@ -989,11 +1003,15 @@ for (const oldOutcome of ['success','error']) {
     const old=await startCheck(65);
     const job=t.state.active;
     assert.equal(job.status,'校验中');
+    assert.equal(t.run('window.checks[0].isCurrent()'),true);
     t.run('cancelJob(state.active)');
+    assert.equal(t.run('window.checks[0].isCurrent()'),false);
     assert.equal(job.status,'已取消');
     t.run('retryJob(state.jobs[0])');
     const next=await startCheck(66);
     assert.equal(t.state.active,job,'retry intentionally reuses the same job object');
+    assert.equal(t.run('window.checks[0].isCurrent()'),false);
+    assert.equal(t.run('window.checks[1].isCurrent()'),true);
     assert.equal(job.status,'校验中');
     if(oldOutcome==='success') t.run('window.checks[0].resolve(true)');
     else t.run("window.checks[0].reject(new Error('old digest error'))");
@@ -1023,6 +1041,7 @@ test('checksum processing releases accumulated chunks and explicit Leave clears 
     url:'blob:cached'};
   t.state.jobs.push(waiting,completed);
   t.run('leaveRoomLocally()');
+  assert.equal(t.run('window.checks[0].isCurrent()'),false);
   assert.equal(t.state.jobs.length,0);
   assert.equal(t.state.active,null);
   assert.equal(t.timers.has(watchdog),false);

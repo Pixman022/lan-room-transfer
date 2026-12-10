@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { sha256Hex, isSha256Hex, verifySha256 } from '../public/checksum.js';
+import { sha256Hex, isSha256Hex, verifySha256, createIncrementalSha256 } from '../public/checksum.js';
 
 test('SHA-256 matches known bytes, Blob, and empty file', async () => {
   const hello = '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824';
@@ -77,4 +77,41 @@ test('8 MiB threshold retains native small-Blob path; already allocated buffers 
   const expected = createHash('sha256').update(bytes).digest('hex');
   assert.equal(await sha256Hex(nativeOnly), expected);
   assert.equal(await sha256Hex(bytes.buffer), expected);
+});
+
+test('incremental SHA-256 across transport-size chunks matches independent digest', async () => {
+  const bytes = new Uint8Array(16384 * 3 + 19);
+  for (let i=0;i<bytes.length;i++) bytes[i]=(i*13+Math.floor(i/251))%256;
+  const hash=await createIncrementalSha256();
+  for(let offset=0;offset<bytes.length;offset+=16384) hash.update(bytes.subarray(offset,offset+16384));
+  assert.equal(hash.hex(),createHash('sha256').update(bytes).digest('hex'));
+});
+
+test('obsolete large verification stops after its pending slice settles', async () => {
+  const MiB=1024*1024;
+  let current=true, release, reads=0;
+  const large={
+    size:9*MiB,
+    arrayBuffer(){throw Error('whole read forbidden');},
+    slice(){reads++;return {arrayBuffer:()=>new Promise(resolve=>{release=resolve;})};}
+  };
+  const pending=verifySha256(large,'a'.repeat(64),()=>current);
+  const rejection=assert.rejects(pending,/SHA-256 cancelled/);
+  while(!release) await new Promise(resolve=>setImmediate(resolve));
+  current=false;
+  release(new ArrayBuffer(MiB));
+  await rejection;
+  assert.equal(reads,1,'no second slice after cancellation');
+  await assert.rejects(sha256Hex(large,()=>false),/SHA-256 cancelled/);
+  assert.equal(reads,1,'already obsolete checks must not read at all');
+});
+
+test('obsolete native verification does not start a digest after its read settles', async () => {
+  let current=true, release;
+  const small={size:5,arrayBuffer:()=>new Promise(resolve=>{release=resolve;})};
+  const pending=sha256Hex(small,()=>current);
+  const rejected=assert.rejects(pending,/SHA-256 cancelled/);
+  current=false;
+  release(new ArrayBuffer(5));
+  await rejected;
 });
