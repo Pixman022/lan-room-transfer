@@ -6,8 +6,14 @@ from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 modules = ['device-name.js', 'room-code.js', 'route-policy.js', 'checksum.js']
-code = '\n'.join(re.sub(r'\bexport (?=(?:const|function|async function)\b)', '', (ROOT / 'public' / module).read_text())
-                 for module in modules)
+# Use the exact vendored implementation in the offline classic-script harness.
+vendor_dir = ROOT / 'public' / 'vendor' / 'js-sha256'
+vendor = (vendor_dir / 'shared.mjs').read_text() + '\n' + (vendor_dir / 'core.mjs').read_text()
+vendor = re.sub(r'(?m)^import .*;\n|^export (?:\{.*\}|default .*);\n?', '', vendor)
+vendor = re.sub(r'(?m)^export (?=var )', '', vendor)
+code = 'const sha256 = (() => {\n' + vendor + '\nreturn sha256;\n})();\n'
+code += '\n'.join(re.sub(r'(?m)^import .*;\n|\bexport (?=(?:const|function|async function)\b)', '',
+                        (ROOT / 'public' / module).read_text()) for module in modules)
 app = '\n'.join(line for line in (ROOT / 'public/app.js').read_text().splitlines()
                 if not line.startswith('import '))
 code += '\n' + app + '\nwindow.__demo = {state, showRoom, renderPeers, renderRoomFiles, '
