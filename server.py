@@ -32,6 +32,8 @@ MAX_MESSAGE_BYTES = 65536
 SUGGEST_RATE_LIMIT = 60  # per client IP per rolling minute; not an anti-guessing control
 WS_UPGRADE_RATE_LIMIT = 60  # per client IP per minute, before WebSocket upgrade
 WS_ENTRY_TIMEOUT_SECONDS = 20  # close idle sockets that never enter a room
+WS_MESSAGE_RATE_LIMIT = 120  # per connection per rolling minute
+IP_MESSAGE_RATE_LIMIT = WS_MESSAGE_RATE_LIMIT * MAX_ONLINE_MEMBERS  # shared NAT budget
 
 
 def client_rate_key(request):
@@ -245,22 +247,29 @@ async def ws_handler(request):
         lambda: asyncio.create_task(ws.close(code=1008, message=b"Room entry timeout")))
     room = None
     member = None
+    connection_traffic = deque()
 
     async for msg in ws:
-        if msg.type != WSMsgType.TEXT:
-            if msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
-                break
-            await send(ws, {"type": "error", "message": "仅支持 JSON 信令消息"})
-            continue
+        if msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
+            break
         now = time.monotonic()
         traffic = request.app["rate"][ip]
-        traffic.append(now)
-        while traffic and now - traffic[0] > 60:
-            traffic.popleft()
-        if len(traffic) > 120:
+        # One device cannot exhaust its neighbours' allowance by itself.
+        # Keep an aggregate per-IP ceiling as well, including rejected binary
+        # application frames, and never grow a counter beyond its limit.
+        for window in (connection_traffic, traffic):
+            while window and now - window[0] > 60:
+                window.popleft()
+        if (len(connection_traffic) >= WS_MESSAGE_RATE_LIMIT or
+                len(traffic) >= IP_MESSAGE_RATE_LIMIT):
             await send(ws, {"type": "error", "message": "请求过于频繁，请稍后重试"})
             await ws.close(code=1008)
             break
+        connection_traffic.append(now)
+        traffic.append(now)
+        if msg.type != WSMsgType.TEXT:
+            await send(ws, {"type": "error", "message": "仅支持 JSON 信令消息"})
+            continue
         try:
             data = json.loads(msg.data)
             if not isinstance(data, dict):

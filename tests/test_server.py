@@ -267,6 +267,32 @@ class WebSocketAdmissionTests(AioHTTPTestCase):
             await next_socket.close()
 
 
+    async def test_connection_budget_counts_binary_and_preserves_neighbour(self):
+        origin = {"Origin": str(self.server.make_url("/"))[:-1]}
+        a = await self.client.ws_connect("/ws", headers=origin)
+        b = await self.client.ws_connect("/ws", headers=origin)
+        try:
+            with patch("server.WS_MESSAGE_RATE_LIMIT", 3):
+                for ws, name in ((a, "A"), (b, "B")):
+                    await ws.send_json({"type": "enter", "code": "NATLIMIT", "name": name})
+                    self.assertEqual((await ws.receive_json(timeout=2))["type"], "welcome")
+                self.assertEqual((await a.receive_json(timeout=2))["type"], "peer-online")
+                for _ in range(2):
+                    await a.send_bytes(b"not a signal")
+                    self.assertIn("JSON", (await a.receive_json(timeout=2))["message"])
+                await a.send_bytes(b"over budget")
+                self.assertIn("过于频繁", (await a.receive_json(timeout=2))["message"])
+                self.assertIn((await a.receive(timeout=2)).type, (WSMsgType.CLOSE, WSMsgType.CLOSED))
+                self.assertEqual(a.close_code, 1008)
+                self.assertEqual((await b.receive_json(timeout=2))["type"], "peer-offline")
+                await b.send_json({"type": "keepalive", "seq": 1})
+                self.assertEqual(await b.receive_json(timeout=2),
+                                 {"type": "keepalive-ack", "seq": 1})
+                self.assertEqual(len(self.app["registry"].rooms["NATLIMIT"].online()), 1)
+        finally:
+            await a.close()
+            await b.close()
+
     async def test_ten_devices_on_one_ip_can_complete_signalling_mesh(self):
         origin = {"Origin": str(self.server.make_url("/"))[:-1]}
         sockets, infos = [], []
@@ -827,6 +853,42 @@ class RenderClientIpRateIntegrationTests(AioHTTPTestCase):
         self.assertEqual(len(self.app["join_rate"]["198.51.100.10"]), 16)
         self.assertEqual(len(self.app["join_rate"]["198.51.100.11"]), 1)
         self.assertNotIn("203.0.113.99", self.app["join_rate"])
+
+    async def test_render_aggregate_message_budget_is_bounded_and_per_ip(self):
+        origin = {"Origin": str(self.server.make_url("/"))[:-1]}
+        ip_a, ip_b = "198.51.100.10", "198.51.100.11"
+        sockets = []
+        try:
+            with patch("server.IP_MESSAGE_RATE_LIMIT", 4):
+                for ip, code in ((ip_a, "BUDGETA"), (ip_a, "BUDGETB"), (ip_b, "BUDGETC")):
+                    ws = await self.client.ws_connect("/ws", headers={**origin, "CF-Connecting-IP": ip})
+                    sockets.append(ws)
+                    await ws.send_json({"type": "enter", "code": code, "name": "Device"})
+                    self.assertEqual((await ws.receive_json(timeout=2))["type"], "welcome")
+                first, second, independent = sockets
+                for ws in (first, second):
+                    await ws.send_json({"type": "keepalive", "seq": 1})
+                    self.assertEqual(await ws.receive_json(timeout=2),
+                                     {"type": "keepalive-ack", "seq": 1})
+                for ws in (first, second):
+                    await ws.send_json({"type": "keepalive", "seq": 2})
+                    self.assertIn("过于频繁", (await ws.receive_json(timeout=2))["message"])
+                    self.assertIn((await ws.receive(timeout=2)).type,
+                                  (WSMsgType.CLOSE, WSMsgType.CLOSED))
+                self.assertEqual(len(self.app["rate"][ip_a]), 4)
+                await independent.send_json({"type": "keepalive", "seq": 1})
+                self.assertEqual(await independent.receive_json(timeout=2),
+                                 {"type": "keepalive-ack", "seq": 1})
+                # Old aggregate entries expire instead of permanently blocking the IP.
+                self.app["rate"][ip_a] = deque([time.monotonic() - 61])
+                recovered = await self.client.ws_connect("/ws", headers={**origin, "CF-Connecting-IP": ip_a})
+                sockets.append(recovered)
+                await recovered.send_json({"type": "enter", "code": "BUDGETD", "name": "Recovered"})
+                self.assertEqual((await recovered.receive_json(timeout=2))["type"], "welcome")
+                self.assertEqual(len(self.app["rate"][ip_a]), 1)
+        finally:
+            for ws in sockets:
+                await ws.close()
 
     async def test_render_websocket_upgrade_rate_is_per_visitor(self):
         origin = {"Origin": str(self.server.make_url("/"))[:-1]}
