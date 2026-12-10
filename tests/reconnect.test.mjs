@@ -390,16 +390,21 @@ for (const sizeMiB of [33, 64, 100]) {
     assert.equal(received.files[0].size,source.size);
     // Time actual incremental updates/finish, not the overlapping transfer.
     t.sender.run(`{const create=createIncrementalSha256;window.digestMs=0;
-      createIncrementalSha256=async()=>{const hash=await create();return {
+      createIncrementalSha256=()=>{const hash=create();return {
         update(bytes){const start=performance.now();try{return hash.update(bytes);}
           finally{window.digestMs+=performance.now()-start;}},
         hex(){const start=performance.now();try{return hash.hex();}
           finally{window.digestMs+=performance.now()-start;}}
       };};
       sha256Hex=async()=>{throw Error('large sender must not make a second checksum pass');};}`);
-    t.receiver.run(`{const verify=verifySha256;
-      verifySha256=async (...args)=>{const started=Date.now();try{return await verify(...args);}
-        finally{window.verifyMs=Date.now()-started;}};}`);
+    t.receiver.run(`{const create=createIncrementalSha256;window.verifyMs=0;window.hashedBytes=0;
+      createIncrementalSha256=()=>{const hash=create();return {
+        update(bytes){const start=performance.now();window.hashedBytes+=bytes.byteLength;
+          try{return hash.update(bytes);}finally{window.verifyMs+=performance.now()-start;}},
+        hex(){const start=performance.now();try{return hash.hex();}
+          finally{window.verifyMs+=performance.now()-start;}}
+      };};
+      verifySha256=async()=>{throw Error('large receiver must not make a second checksum pass');};}`);
     const sampling=setInterval(sample,10);
     const started=performance.now();
     try {
@@ -415,6 +420,8 @@ for (const sizeMiB of [33, 64, 100]) {
       assert.equal(t.receiver.savedBlobs.length,1);
       assert.equal(t.receiver.savedBlobs[0].size,source.size);
       assert.equal(t.receiver.state.jobs[0].chunks.length,0,'completed job retains no original chunk array');
+      assert.equal(t.receiver.state.jobs[0].receiveHash,null,'completed job releases incremental state');
+      assert.equal(t.receiver.run('window.hashedBytes'),source.size,'hash each accepted byte once');
       const end=t.senderMessages.filter(x=>typeof x==='string').map(x=>JSON.parse(x)).find(x=>x.kind==='file-end');
       assert.equal(end?.sha256,expectedHex,'independent expected digest must match sender');
       const actual=createHash('sha256');
@@ -429,7 +436,8 @@ for (const sizeMiB of [33, 64, 100]) {
         senderHashMode:'incremental-during-send',sourceReads,sourceReadBytes,
         senderDigestMs:Math.round(t.sender.run('window.digestMs')),
         lastFrameToVerifiedMs:Math.round(started+elapsed-lastByteAt),
-        receiverVerifyMs:t.receiver.run('window.verifyMs'),
+        receiverHashMode:'incremental-during-receive',receiverHashedBytes:t.receiver.run('window.hashedBytes'),
+        receiverVerifyMs:Math.round(t.receiver.run('window.verifyMs')),
         sampledProcessRssBaselineMiB:roundMiB(baseline.rss),
         sampledProcessRssPeakMiB:roundMiB(peak.rss),
         sampledArrayBuffersBaselineMiB:roundMiB(baseline.arrayBuffers),
@@ -1093,6 +1101,61 @@ test('checksum failure quarantines corrupted bytes, then retry succeeds with ori
   await flushUntil(()=>t.receiver.state.jobs[0].status==='校验通过，点击保存');
   assert.equal(t.receiver.savedBlobs.length,1);
   assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(source));
+});
+
+test('large receive rejects corrupted bytes, releases hash, then retries from byte zero', async () => {
+  let corrupt=true;
+  const t=await linkedFilePeers({captureBinary:false,compactDom:true,
+    tamperBinary:data=>corrupt && data instanceof ArrayBuffer});
+  const source=new Blob([new Uint8Array(WEBCRYPTO_BLOB_LIMIT+19).fill(83)]);
+  t.sender.state.outbound.set('offer-large',new Map([['f1',source]]));
+  t.receiver.state.offers.set('sender:offer-large',{peerId:'sender',offerId:'offer-large',
+    files:[{id:'f1',name:'large.bin',size:source.size,status:'pending'}]});
+  t.receiver.run("verifySha256=async()=>{throw Error('no second pass')}; acceptFile(state.offers.get('sender:offer-large'),state.offers.get('sender:offer-large').files[0])");
+  await flushUntil(()=>t.receiver.state.jobs[0]?.status.includes('SHA-256 校验失败'),20000);
+  const job=t.receiver.state.jobs[0];
+  assert.equal(job.url,null);
+  assert.equal(job.receiveHash,null);
+  assert.equal(job.chunks.length,0);
+  assert.equal(t.receiver.savedBlobs.length,0);
+  corrupt=false;
+  t.receiver.run('retryJob(state.jobs[0])');
+  await flushUntil(()=>job.status==='校验通过，点击保存',20000);
+  assert.equal(job.receiveHash,null);
+  assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(source));
+});
+
+test('large receive cancellation and signal recovery discard incremental state', async () => {
+  const t=harness({realChecksum:true});
+  t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  await join(t,t.FakeWebSocket.sockets[0]);
+  await t.run('createPeer("sender","Desktop",true,"gen-sender")');
+  const peer=t.state.peers.get('sender');peer.ready=true;peer.channel.readyState='open';
+  const size=WEBCRYPTO_BLOB_LIMIT+19;
+  t.state.offers.set('sender:offer-large',{peerId:'sender',offerId:'offer-large',
+    files:[{id:'f1',name:'large.bin',size,status:'pending'}]});
+  t.run("acceptFile(state.offers.get('sender:offer-large'),state.offers.get('sender:offer-large').files[0])");
+  const job=t.state.active;
+  const start=()=>t.run(`receiveChannel(state.peers.get('sender'),JSON.stringify({kind:'file-start',offerId:'offer-large',fileId:'f1',size:${size}}))`);
+  await start();
+  const firstHash=job.receiveHash;
+  assert.ok(firstHash);
+  t.run("handleBinary(state.peers.get('sender'),new ArrayBuffer(16384)); cancelJob(state.active)");
+  assert.equal(job.receiveHash,null);
+  assert.equal(job.chunks.length,0);
+  await t.run("receiveChannel(state.peers.get('sender'),JSON.stringify({kind:'file-canceled',fileId:'f1'}))");
+  assert.equal(job.status,'已取消');
+  t.run('retryJob(state.jobs[0])');
+  await start();
+  assert.ok(job.receiveHash);
+  assert.notEqual(job.receiveHash,firstHash);
+  assert.equal(job.received,0);
+  t.run("handleBinary(state.peers.get('sender'),new ArrayBuffer(16384)); suspendReceivesForSignalRecovery()");
+  assert.equal(job.receiveHash,null);
+  assert.equal(job.chunks.length,0);
+  assert.equal(job.received,0);
+  assert.equal(job.recovering,true);
+  assert.equal(t.state.active,null);
 });
 
 test('retry of a withdrawn file is rejected when its offer still has other files', async () => {

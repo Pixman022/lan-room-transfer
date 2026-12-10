@@ -79,6 +79,24 @@ window.__smokeReceiveJobs = () => state.jobs.map(job => ({
   recovering: job.recovering === true, cancelled: job.cancelled === true,
 }));
 window.__smokeSignalHistory = () => diagnosticsSnapshot().signalHistory;
+// Synthetic DataChannel frames through the actual receive controller.
+// Independent expected digest supplied by Python; no physical LAN claim.
+window.__smokeReceiveLarge = async (name, expected) => {
+  const size = 8 * 1024 * 1024 + 19;
+  const peer = {id:'synthetic-source',name:'Fixture',ready:true};
+  const job = {peerId:peer.id,offerId:'fixture-offer',fileId:crypto.randomUUID(),
+    name,size,received:0,chunks:[],status:'等待发送端',url:null,cancelled:false};
+  state.jobs.push(job);
+  state.active=job;
+  await receiveChannel(peer,JSON.stringify({kind:'file-start',offerId:job.offerId,fileId:job.fileId,size}));
+  for(let offset=0;offset<size;offset+=CHUNK_SIZE) {
+    const bytes=new Uint8Array(Math.min(CHUNK_SIZE,size-offset)).fill(83);
+    if(offset+bytes.length===size) bytes[bytes.length-1]=123;
+    handleBinary(peer,bytes.buffer);
+  }
+  await receiveChannel(peer,JSON.stringify({kind:'file-end',offerId:job.offerId,fileId:job.fileId,sha256:expected}));
+  return {status:job.status,size:job.blob?.size??null,hashReleased:job.receiveHash===null};
+};
 // Save-only test using the app's actual verified-Blob link. No LAN bytes.
 window.__smokeStageVerifiedDownload = async (name, bytes) => {
   const blob = new Blob([Uint8Array.from(bytes)], {type:'application/octet-stream'});
@@ -615,6 +633,25 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
         assert save_page.evaluate('(name) => !window.__smokeReceiveJobs().some(job => job.name === name)', name)
         assert save_page.evaluate('async url => { try { await fetch(url); return false; } catch { return true; } }', blob_url), 'released object URL must not resolve'
         assert Path(download.path()).read_bytes() == data, 'clearing browser cache must not affect saved file'
+    large_name = 'save-incremental-large.bin'
+    large_hash = hashlib.sha256(expected_large).hexdigest()
+    large_result = save_page.evaluate('([name, digest]) => window.__smokeReceiveLarge(name, digest)',
+                                      [large_name, large_hash])
+    assert large_result == {'status': '校验通过，点击保存', 'size': len(expected_large), 'hashReleased': True}
+    large_link = save_page.locator(f'#incoming-requests a.download-link[download="{large_name}"]')
+    with save_page.expect_download() as info:
+        large_link.click()
+    assert info.value.suggested_filename == large_name
+    assert hashlib.sha256(Path(info.value.path()).read_bytes()).hexdigest() == large_hash
+    large_row = large_link.locator('xpath=../..')
+    save_page.once('dialog', lambda dialog: dialog.accept())
+    large_row.get_by_role('button', name='清理缓存').click()
+    assert large_link.count() == 0
+    wrong = save_page.evaluate('([name, digest]) => window.__smokeReceiveLarge(name, digest)',
+                               ['corrupt-large.bin', '0' * 64])
+    assert 'SHA-256 校验失败' in wrong['status'] and wrong['size'] is None and wrong['hashReleased']
+    assert save_page.locator('#incoming-requests a.download-link[download="corrupt-large.bin"]').count() == 0
+    print('PASS: Chromium actual receiver synthetic frames, incremental digest, real large Save, corrupted digest rejection')
     outside.locator('#leave-room').click()
     for page in (group_a, group_b, group_c, outside):
         page.close()

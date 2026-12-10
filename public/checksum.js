@@ -1,11 +1,12 @@
+import { sha256 } from './vendor/js-sha256/core.mjs';
+
 // Small files use native WebCrypto. Large Blob/File inputs are hashed in
 // bounded slices with the vendored, pinned js-sha256 implementation.
 // The receiver still retains the complete verified Blob for manual Save.
 export const WEBCRYPTO_BLOB_LIMIT = 8 * 1024 * 1024;
 const DIGEST_SLICE_BYTES = 1024 * 1024;
 
-export async function createIncrementalSha256() {
-  const { sha256 } = await import('./vendor/js-sha256/core.mjs');
+export function createIncrementalSha256() {
   return sha256.create();
 }
 
@@ -15,7 +16,7 @@ export async function sha256Hex(blobOrBuffer, isCurrent = () => true) {
   const check = () => { if (!isCurrent()) throw new Error('SHA-256 cancelled'); };
   check();
   if (!(blobOrBuffer instanceof ArrayBuffer) && blobOrBuffer.size > WEBCRYPTO_BLOB_LIMIT) {
-    const hash = await createIncrementalSha256();
+    const hash = createIncrementalSha256();
     check();
     for (let offset = 0; offset < blobOrBuffer.size; offset += DIGEST_SLICE_BYTES) {
       const end = Math.min(offset + DIGEST_SLICE_BYTES, blobOrBuffer.size);

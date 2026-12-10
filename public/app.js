@@ -1525,6 +1525,13 @@ async function receiveChannel(peer, data) {
     // A file-start already in transit must not undo a user's cancellation.
     if (job.cancelled) return;
     job.verification = null;
+    // DataChannel messages are ordered. Initialize synchronously before
+    // accepting any file bytes so a following binary frame cannot race setup.
+    try {
+      job.receiveHash = job.size > WEBCRYPTO_BLOB_LIMIT ? createIncrementalSha256() : null;
+    } catch (err) {
+      failActive('文件校验初始化失败'); return;
+    }
     job.status = '传输中'; job.received = 0; job.chunks = [];
     armJobTimer(job, TRANSFER_IDLE_MS, '传输停滞超时'); renderRoomFiles();
   } else if (msg.kind === 'file-end') {
@@ -1559,10 +1566,21 @@ async function receiveChannel(peer, data) {
     armJobTimer(job, TRANSFER_IDLE_MS, '文件校验超时');
     renderRoomFiles();
     try {
+      // Large files hash exactly the accepted binary buffers in arrival
+      // order. Reject corrupt data before allocating the completed Blob.
+      const large = job.size > WEBCRYPTO_BLOB_LIMIT;
+      if (large && (!job.receiveHash || job.receiveHash.hex() !== msg.sha256)) {
+        countTransfer(peer, 'end-checksum-mismatch');
+        failActive('文件 SHA-256 校验失败，已丢弃数据'); return;
+      }
       const blob = new Blob(job.chunks);
       // The Blob now owns the received contents; do not also retain chunks.
       job.chunks = [];
-      const verified = await verifySha256(blob, msg.sha256, isCurrentVerification);
+      if (blob.size !== job.size) {
+        countTransfer(peer, 'end-size-mismatch');
+        failActive('文件大小不匹配'); return;
+      }
+      const verified = large || await verifySha256(blob, msg.sha256, isCurrentVerification);
       if (!isCurrentVerification()) return;
       if (!verified) {
         countTransfer(peer, 'end-checksum-mismatch');
@@ -1599,7 +1617,17 @@ function handleBinary(peer, data) {
     return;
   }
   if (data.byteLength > CHUNK_SIZE || job.received + data.byteLength > job.size) { failActive('数据块超过允许大小'); return; }
-  if (!job.cancelled) job.chunks.push(data);
+  if (!job.cancelled) {
+    if (job.size > WEBCRYPTO_BLOB_LIMIT) {
+      try {
+        if (!job.receiveHash) throw new Error('missing receive hash');
+        job.receiveHash.update(new Uint8Array(data));
+      } catch (err) {
+        failActive('文件校验失败'); return;
+      }
+    }
+    job.chunks.push(data);
+  }
   if (QA_MODE && data.byteLength > 0) {
     if (job.wireFirstByteAt === undefined) job.wireFirstByteAt = Date.now();
     job.wireLastByteAt = Date.now();
@@ -1690,7 +1718,7 @@ async function startSendingFile(peer, request) {
     // For large files hash exactly the same chunks that are sent, rather
     // than rereading the entire source after the last chunk. Small files
     // keep the fast native WebCrypto path.
-    const incremental = file.size > WEBCRYPTO_BLOB_LIMIT ? await createIncrementalSha256() : null;
+    const incremental = file.size > WEBCRYPTO_BLOB_LIMIT ? createIncrementalSha256() : null;
     if (state.peers.get(peer.id) !== peer) return;
     if (!await requireTransferPath(peer, token, '文件启动前')) {
       sendPeer(peer, { kind: 'file-canceled', fileId: request.fileId });
@@ -1743,6 +1771,7 @@ function suspendReceivesForSignalRecovery() {
     if (job.handoffRetryTimer) clearTimeout(job.handoffRetryTimer);
     job.handoffRetryTimer = null;
     job.verification = null;
+    job.receiveHash = null;
     job.chunks = [];
     if (job.cancelled) {
       job.recovering = false;
@@ -1890,6 +1919,7 @@ function finishJob(status) {
   if (job.timer) clearTimeout(job.timer);
   job.timer = null;
   job.verification = null;
+  job.receiveHash = null;
   const offer = state.offers.get(`${job.peerId}:${job.offerId}`);
   const file = offer?.files.find(f => f.id === job.fileId);
   if (scheduleHandoffRetry(job, status, file)) {
@@ -1923,6 +1953,7 @@ function cancelJob(job) {
   if (state.active === job) {
     if (job.cancelled) return;
     job.cancelled = true;
+    job.receiveHash = null;
     job.chunks = [];
     if (job.status === '校验中') {
       // file-end has already arrived; no sender acknowledgement is needed.
@@ -2820,6 +2851,7 @@ function leaveRoomLocally() {
     job.timer = null;
     job.handoffRetryTimer = null;
     job.verification = null;
+    job.receiveHash = null;
     job.chunks = [];
     if (job.url) URL.revokeObjectURL(job.url);
     job.url = null;
