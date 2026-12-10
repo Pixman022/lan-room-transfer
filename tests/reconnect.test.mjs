@@ -2525,7 +2525,7 @@ test('stale mirrored room blocks delegated mutations and restores controls on fr
 test('explicit cache release drops only a completed download and restores receive eligibility', () => {
   const t = harness();
   t.run("state.code='5832'; ownerRoomChannel={code:'5832',channel:{postMessage(m){window.messages.push(m)}}}; window.messages=[]");
-  t.state.peers.set('p', {id:'p', name:'Phone', ready:true});
+  t.state.peers.set('p', {id:'p', name:'Phone', ready:true, attemptHistory:[]});
   const offer = {peerId:'p', offerId:'o', files:[
     {id:'f', name:'done.bin', size:5, status:'complete'},
     {id:'active', name:'active.bin', size:10, status:'queued'},
