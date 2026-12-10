@@ -1524,6 +1524,7 @@ async function receiveChannel(peer, data) {
     }
     // A file-start already in transit must not undo a user's cancellation.
     if (job.cancelled) return;
+    job.verification = null;
     job.status = '传输中'; job.received = 0; job.chunks = [];
     armJobTimer(job, TRANSFER_IDLE_MS, '传输停滞超时'); renderRoomFiles();
   } else if (msg.kind === 'file-end') {
@@ -1549,24 +1550,31 @@ async function receiveChannel(peer, data) {
       failActive('发送端缺少有效校验值，请双方刷新后重试'); return;
     }
     job.status = '校验中';
+    const verification = {};
+    job.verification = verification;
+    // A retry can reuse the same job object before a previous digest settles.
+    // Only the current verification may complete or fail that attempt.
+    const isCurrentVerification = () => state.active === job &&
+      job.verification === verification && job.status === '校验中' && !job.cancelled;
     armJobTimer(job, TRANSFER_IDLE_MS, '文件校验超时');
     renderRoomFiles();
     try {
       const blob = new Blob(job.chunks);
+      // The Blob now owns the received contents; do not also retain chunks.
+      job.chunks = [];
       const verified = await verifySha256(blob, msg.sha256);
-      if (state.active !== job || job.cancelled) return;
+      if (!isCurrentVerification()) return;
       if (!verified) {
         countTransfer(peer, 'end-checksum-mismatch');
         failActive('文件 SHA-256 校验失败，已丢弃数据'); return;
       }
-      job.blob = blob;
       job.url = URL.createObjectURL(blob);
-      job.chunks = [];
+      job.blob = blob;
       broadcastRoomHandoff();
       countTransfer(peer, 'end-verified');
       finishJob('校验通过，点击保存');
     } catch (err) {
-      if (state.active === job) {
+      if (isCurrentVerification()) {
         countTransfer(peer, 'end-checksum-error');
         failActive(`文件校验失败：${err.message}`);
       }
@@ -1714,6 +1722,7 @@ function suspendReceivesForSignalRecovery() {
     job.timer = null;
     if (job.handoffRetryTimer) clearTimeout(job.handoffRetryTimer);
     job.handoffRetryTimer = null;
+    job.verification = null;
     job.chunks = [];
     if (job.cancelled) {
       job.recovering = false;
@@ -1860,6 +1869,7 @@ function finishJob(status) {
   if (!job) return;
   if (job.timer) clearTimeout(job.timer);
   job.timer = null;
+  job.verification = null;
   const offer = state.offers.get(`${job.peerId}:${job.offerId}`);
   const file = offer?.files.find(f => f.id === job.fileId);
   if (scheduleHandoffRetry(job, status, file)) {
@@ -2784,7 +2794,17 @@ function leaveRoomLocally() {
   qaCancelPlan();
   reconnectAttempts = 0;
   sessionStorage.removeItem('lan-room-session');
-  for (const job of state.jobs) if (job.url) URL.revokeObjectURL(job.url);
+  for (const job of state.jobs) {
+    if (job.timer) clearTimeout(job.timer);
+    if (job.handoffRetryTimer) clearTimeout(job.handoffRetryTimer);
+    job.timer = null;
+    job.handoffRetryTimer = null;
+    job.verification = null;
+    job.chunks = [];
+    if (job.url) URL.revokeObjectURL(job.url);
+    job.url = null;
+    job.blob = null;
+  }
   state.jobs = []; state.queue = []; state.active = null; state.offers.clear(); state.outbound.clear();
   state.ownOffers = [];
   state.ws?.close(); state.ws = null;
