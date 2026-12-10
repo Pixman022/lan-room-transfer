@@ -54,6 +54,8 @@ jobs:
           PY
       - name: Real Chromium signalling/UI smoke (same host, no LAN proof)
         run: python tests/browser_smoke.py
+      - name: Chromium transactional receive prototype (OPFS fixture only)
+        run: python tests/stream_receive_browser.py
       - name: Upload harmless test screenshots
         if: always()
         uses: actions/upload-artifact@v4

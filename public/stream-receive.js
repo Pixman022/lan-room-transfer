@@ -1,0 +1,110 @@
+// EXPERIMENTAL, test-only: not imported by app.js or served by server.py.
+// Caller must supply a newly opened, uncommitted FileSystemWritableFileStream
+// (keepExistingData:false) and negotiate receiver credit before accepting bytes.
+import { createIncrementalSha256, isSha256Hex } from './checksum.js';
+
+export const STREAM_CHUNK_BYTES = 16 * 1024;
+export const STREAM_WINDOW_BYTES = 512 * 1024;
+
+// One sequential writer, bounded application-level pending data, independent
+// checksum. No file picker, wire protocol, automatic disk fallback or handoff.
+export function createStreamReceiver({size, writable, onWritten = () => {}}) {
+  if (!Number.isSafeInteger(size) || size < 0) throw Error('invalid stream size');
+  if (!writable || ['write','close','abort'].some(key => typeof writable[key] !== 'function')) {
+    throw Error('transactional writable required');
+  }
+  let phase = 'receiving', accepted = 0, written = 0, peakPending = 0;
+  let hash = createIncrementalSha256(), running = false;
+  const queue = [];
+  let resolveResult;
+  const result = new Promise(resolve => { resolveResult = resolve; });
+  const active = () => phase === 'receiving' || phase === 'draining';
+  const pending = () => accepted - written;
+  const credit = () => phase === 'receiving'
+    ? Math.min(STREAM_WINDOW_BYTES - pending(), size - accepted) : 0;
+  function settle(status, reason = null, cleanupError = null) {
+    phase = status;
+    resolveResult({status, reason, cleanupError, accepted, written, peakPending});
+  }
+  async function stop(status, reason) {
+    if (!active() && phase !== 'committing') return result;
+    phase = 'aborting';
+    queue.length = 0;
+    hash = null;
+    let cleanupError = null;
+    // Native abort may wait for an outstanding write or fail on an errored
+    // stream. Never claim rollback was confirmed when abort rejected.
+    try { await writable.abort(); }
+    catch (err) { cleanupError = String(err?.message || err); }
+    settle(status, reason, cleanupError);
+    return result;
+  }
+  async function drain() {
+    if (running) return;
+    running = true;
+    try {
+      while (active() && queue.length) {
+        const chunk = queue.shift();
+        await writable.write(chunk);
+        if (!active()) return;
+        written += chunk.byteLength;
+        // Absolute acknowledged bytes; never grant credit for queued bytes.
+        onWritten(written);
+      }
+      if (phase === 'draining') {
+        if (written !== size) throw Error('incomplete write');
+        // Commit is a one-way boundary. Once close has been invoked, a
+        // concurrent cancel must wait for its true result, not claim rollback.
+        phase = 'committing';
+        await writable.close();
+        settle('saved');
+      }
+    } catch (err) {
+      if (active() || phase === 'committing') await stop('failed', String(err?.message || err));
+    } finally { running = false; }
+  }
+  function push(buffer) {
+    if (phase !== 'receiving') return false;
+    // Exact frame sizes bound both bytes AND the count of queued objects.
+    // No zero-byte frames, no unnegotiated over-window traffic.
+    const expected = Math.min(STREAM_CHUNK_BYTES, size - accepted);
+    if (!(buffer instanceof ArrayBuffer) || expected <= 0 ||
+        buffer.byteLength !== expected || buffer.byteLength > credit()) {
+      void stop('failed', 'invalid frame or receiver credit exceeded');
+      return false;
+    }
+    try {
+      // Own a bounded copy: the caller cannot mutate the bytes later written.
+      const bytes = new Uint8Array(buffer.slice(0));
+      hash.update(bytes);
+      accepted += bytes.byteLength;
+      peakPending = Math.max(peakPending, pending());
+      queue.push(bytes);
+      void drain();
+      return true;
+    } catch (err) {
+      void stop('failed', String(err?.message || err));
+      return false;
+    }
+  }
+  function finish(expectedHash) {
+    if (phase !== 'receiving') return result;
+    try {
+      if (accepted !== size || !isSha256Hex(expectedHash) || hash.hex() !== expectedHash) {
+        return stop('failed', 'file size or SHA-256 mismatch');
+      }
+      hash = null;
+      phase = 'draining';
+      void drain();
+    } catch (err) {
+      return stop('failed', String(err?.message || err));
+    }
+    return result;
+  }
+  function cancel(reason = 'cancelled') {
+    return active() ? stop('cancelled', reason) : result;
+  }
+  return {push, finish, cancel, result, get phase() {return phase;},
+    get credit() {return credit();},
+    get stats() {return {accepted, written, pendingBytes:active() ? pending() : 0, peakPending};}};
+}
