@@ -27,6 +27,7 @@ HOST_CANDIDATE_RE = re.compile(
     r"[ \t]+typ[ \t]+host(?=[ \t]|\Z)"
 )
 MAX_ONLINE_MEMBERS = 10
+MAX_OFFLINE_MEMBERS = 100  # keep recent resumable sessions, bound long-lived room history
 MAX_MESSAGE_BYTES = 65536
 SUGGEST_RATE_LIMIT = 60  # per client IP per rolling minute; not an anti-guessing control
 WS_UPGRADE_RATE_LIMIT = 60  # per client IP per minute, before WebSocket upgrade
@@ -54,6 +55,7 @@ class Member:
     name: str
     ws: web.WebSocketResponse | None = None
     generation: str = field(default_factory=lambda: secrets.token_urlsafe(8))
+    offline_since: float | None = None
 
 
 @dataclass
@@ -143,6 +145,7 @@ class RoomRegistry:
         if (member.ws is None or member.ws.closed) and len(room.online()) >= MAX_ONLINE_MEMBERS:
             raise ValueError("房间在线设备已达到上限")
         member.ws = ws
+        member.offline_since = None
         member.generation = secrets.token_urlsafe(8)
         return room, member
 
@@ -150,10 +153,21 @@ class RoomRegistry:
         if member.ws is not ws:
             return
         member.ws = None
+        member.offline_since = self.clock()
         # An empty room is immediately released. The identity check prevents a
         # stale close callback from deleting a newly created same-code room.
-        if not room.online() and self.rooms.get(room.code) is room:
-            del self.rooms[room.code]
+        if not room.online():
+            if self.rooms.get(room.code) is room:
+                del self.rooms[room.code]
+            return
+        # A long-lived room must not retain every device that ever joined.
+        # Keep the most recently disconnected identities for normal resume;
+        # never evict an online member or a socket awaiting its close callback.
+        offline = [m for m in room.members.values() if m.ws is None]
+        if len(offline) > MAX_OFFLINE_MEMBERS:
+            offline.sort(key=lambda m: m.offline_since)
+            for old in offline[:len(offline) - MAX_OFFLINE_MEMBERS]:
+                del room.members[old.id]
 
 
 async def send(ws, payload):

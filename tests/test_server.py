@@ -174,6 +174,47 @@ class RoomUnitTests(unittest.TestCase):
         rooms.leave(old_room, old_member, old_ws)
         self.assertIs(rooms.rooms["CODE2026"], replacement_room)
 
+    def test_long_lived_room_bounds_offline_members_without_evicting_online(self):
+        now = [100.0]
+        rooms = RoomRegistry(clock=lambda: now[0])
+        class StubWs:
+            closed = False
+        room, anchor, _ = rooms.enter("BOUNDED26", "Anchor", StubWs())
+        _, first, _ = rooms.enter("BOUNDED26", "First", StubWs())
+        _, second, _ = rooms.enter("BOUNDED26", "Second", StubWs())
+        with patch("server.MAX_OFFLINE_MEMBERS", 2):
+            # Disconnect order differs from creation order.
+            rooms.leave(room, second, second.ws)
+            now[0] += 1
+            rooms.leave(room, first, first.ws)
+            now[0] += 1
+            _, recent, _ = rooms.enter("BOUNDED26", "Recent", StubWs())
+            rooms.leave(room, recent, recent.ws)
+            self.assertEqual(set(room.members), {anchor.id, first.id, recent.id})
+            self.assertEqual(room.online(), [anchor])
+            # A recently disconnected identity still resumes normally.
+            _, resumed, created = rooms.enter(
+                "BOUNDED26", "First", StubWs(), first.id, first.token)
+            self.assertIs(resumed, first)
+            self.assertFalse(created)
+            self.assertEqual(len(room.online()), 2)
+            # An evicted token follows the established fresh-member fallback.
+            _, replacement, created = rooms.enter(
+                "BOUNDED26", "Second", StubWs(), second.id, second.token)
+            self.assertFalse(created)
+            self.assertNotEqual(replacement.id, second.id)
+            for i in range(20):
+                now[0] += 1
+                _, transient, _ = rooms.enter("BOUNDED26", "Visitor", StubWs())
+                rooms.leave(room, transient, transient.ws)
+                self.assertLessEqual(len(room.members), len(room.online()) + 2)
+            self.assertEqual(set(m.id for m in room.online()),
+                             {anchor.id, first.id, replacement.id})
+            rooms.leave(room, first, first.ws)
+            rooms.leave(room, replacement, replacement.ws)
+            rooms.leave(room, anchor, anchor.ws)
+            self.assertNotIn("BOUNDED26", rooms.rooms)
+
     def test_invalid_codes(self):
         rooms = RoomRegistry()
         for code in ("abc", "with-space", "a" * 17, "a_4c", None):
