@@ -3514,3 +3514,22 @@ test('credit wait cancels and times out; stale attempt cannot resume or cancel r
   assert.match(s.controls.find(x=>x.kind==='stream-error'&&x.attempt===2).message,/额度超时/);
   assert.equal(s.bytes,SW*2);assert.equal(s.t.a.sending.size,0);
 });
+
+
+test('additional DataChannel cannot replace the verified stream-capable channel or reset its sequence',async()=>{
+  const s=await streamingSender();
+  const primary=s.t.a.channel;
+  sendStreamControl(s.t,'stream-request');
+  await flushUntil(()=>s.bytes===SW&&[...s.t.sender.timers.values()].some(x=>x.ms===45));
+  let closed=0;
+  const extra={ordered:true,label:'room-files',readyState:'open',close(){closed++;}};
+  s.t.a.pc.ondatachannel({channel:extra});
+  assert.equal(closed,1);
+  assert.equal(s.t.a.channel,primary);
+  assert.equal(extra.onmessage,undefined);
+  assert.equal(s.t.a.streamVersion,SV);
+  assert.equal(s.t.a.lastStreamAttempt,1);
+  sendStreamControl(s.t,'stream-cancel');
+  await flushUntil(()=>{pumpStreamWait(s.t);return s.controls.some(x=>x.kind==='stream-canceled');});
+  assert.equal(s.bytes,SW);
+});

@@ -1368,14 +1368,22 @@ async function reannounceVerifiedReady(peer, requestReciprocal) {
   }
 }
 function attachChannel(peer, channel) {
+  // Each peer connection has exactly one ordered file channel. A second
+  // remote channel must not inherit the verified route or stream sequence.
+  if (peer.channel) {
+    if (peer.channel !== channel) {
+      try { channel.close(); } catch { /* Reject the extra channel. */ }
+    }
+    return;
+  }
   peer.channel = channel;
-  // Capability and attempt sequence never survive replacement of a channel.
+  // Capability and attempt sequence are scoped to this channel.
   peer.streamVersion = 0;
   peer.lastStreamAttempt = 0;
   channel.binaryType = 'arraybuffer';
   channel.bufferedAmountLowThreshold = 128 * 1024;
   channel.onmessage = event => {
-    if (state.peers.get(peer.id) === peer) receiveChannel(peer, event.data);
+    if (state.peers.get(peer.id) === peer && peer.channel === channel) receiveChannel(peer, event.data);
   };
   tracePeer(peer, 'datachannel.attached', { label: channel.label, ordered: channel.ordered });
   channel.onclose = () => {
