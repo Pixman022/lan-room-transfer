@@ -267,6 +267,79 @@ class WebSocketAdmissionTests(AioHTTPTestCase):
             await next_socket.close()
 
 
+    async def test_connection_budget_counts_binary_and_preserves_neighbour(self):
+        origin = {"Origin": str(self.server.make_url("/"))[:-1]}
+        a = await self.client.ws_connect("/ws", headers=origin)
+        b = await self.client.ws_connect("/ws", headers=origin)
+        try:
+            with patch("server.WS_MESSAGE_RATE_LIMIT", 3):
+                for ws, name in ((a, "A"), (b, "B")):
+                    await ws.send_json({"type": "enter", "code": "NATLIMIT", "name": name})
+                    self.assertEqual((await ws.receive_json(timeout=2))["type"], "welcome")
+                self.assertEqual((await a.receive_json(timeout=2))["type"], "peer-online")
+                for _ in range(2):
+                    await a.send_bytes(b"not a signal")
+                    self.assertIn("JSON", (await a.receive_json(timeout=2))["message"])
+                await a.send_bytes(b"over budget")
+                self.assertIn("过于频繁", (await a.receive_json(timeout=2))["message"])
+                self.assertIn((await a.receive(timeout=2)).type, (WSMsgType.CLOSE, WSMsgType.CLOSED))
+                self.assertEqual(a.close_code, 1008)
+                self.assertEqual((await b.receive_json(timeout=2))["type"], "peer-offline")
+                await b.send_json({"type": "keepalive", "seq": 1})
+                self.assertEqual(await b.receive_json(timeout=2),
+                                 {"type": "keepalive-ack", "seq": 1})
+                self.assertEqual(len(self.app["registry"].rooms["NATLIMIT"].online()), 1)
+        finally:
+            await a.close()
+            await b.close()
+
+    async def test_ten_devices_on_one_ip_can_complete_signalling_mesh(self):
+        origin = {"Origin": str(self.server.make_url("/"))[:-1]}
+        sockets, infos = [], []
+        try:
+            for i in range(10):
+                ws = await self.client.ws_connect("/ws", headers=origin)
+                sockets.append(ws)
+                await ws.send_json({"type": "enter", "code": "NATMESH26", "name": f"Device {i}"})
+                welcome = await ws.receive_json(timeout=2)
+                self.assertEqual(welcome["type"], "welcome")
+                self.assertEqual(len(welcome["peers"]), i)
+                infos.append(welcome)
+                for other in sockets[:-1]:
+                    self.assertEqual((await other.receive_json(timeout=2))["type"], "peer-online")
+            # One offer/answer and two host candidates plus end-of-candidates
+            # per direction of all 45 pairs, using real local WebSockets.
+            # This is signalling-only; not proof of physical WebRTC success.
+            for i in range(10):
+                for j in range(i + 1, 10):
+                    for source, target, kind in ((i, j, "offer"), (j, i, "answer")):
+                        signals = [
+                            {"type": kind, "attempt": 1, "sdp": "test-sdp"},
+                            {"type": "candidate", "attempt": 1, "candidate": {
+                                "candidate": "candidate:1 1 udp 2122260223 192.168.1.10 5000 typ host"}},
+                            {"type": "candidate", "attempt": 1, "candidate": {
+                                "candidate": "candidate:2 1 udp 2122260222 192.168.1.11 5001 typ host"}},
+                            {"type": "candidate", "attempt": 1, "candidate": {"candidate": ""}},
+                        ]
+                        for signal in signals:
+                            await sockets[source].send_json({
+                                "type": "signal", "to": infos[target]["id"],
+                                "toGeneration": infos[target]["generation"], "signal": signal})
+                            msg = await sockets[target].receive_json(timeout=2)
+                            self.assertEqual(msg["type"], "signal")
+                            self.assertEqual(msg["from"], infos[source]["id"])
+                            self.assertEqual(msg["signal"], signal)
+            for ws in sockets:
+                for seq in range(1, 4):
+                    await ws.send_json({"type": "keepalive", "seq": seq})
+                    self.assertEqual(await ws.receive_json(timeout=2),
+                                     {"type": "keepalive-ack", "seq": seq})
+            self.assertEqual(len(self.app["registry"].rooms["NATMESH26"].online()), 10)
+        finally:
+            for ws in sockets:
+                await ws.close()
+
+
 class RoomLifecycleIntegrationTests(AioHTTPTestCase):
     async def get_application(self):
         self.registry = RoomRegistry()
@@ -780,6 +853,42 @@ class RenderClientIpRateIntegrationTests(AioHTTPTestCase):
         self.assertEqual(len(self.app["join_rate"]["198.51.100.10"]), 16)
         self.assertEqual(len(self.app["join_rate"]["198.51.100.11"]), 1)
         self.assertNotIn("203.0.113.99", self.app["join_rate"])
+
+    async def test_render_aggregate_message_budget_is_bounded_and_per_ip(self):
+        origin = {"Origin": str(self.server.make_url("/"))[:-1]}
+        ip_a, ip_b = "198.51.100.10", "198.51.100.11"
+        sockets = []
+        try:
+            with patch("server.IP_MESSAGE_RATE_LIMIT", 4):
+                for ip, code in ((ip_a, "BUDGETA"), (ip_a, "BUDGETB"), (ip_b, "BUDGETC")):
+                    ws = await self.client.ws_connect("/ws", headers={**origin, "CF-Connecting-IP": ip})
+                    sockets.append(ws)
+                    await ws.send_json({"type": "enter", "code": code, "name": "Device"})
+                    self.assertEqual((await ws.receive_json(timeout=2))["type"], "welcome")
+                first, second, independent = sockets
+                for ws in (first, second):
+                    await ws.send_json({"type": "keepalive", "seq": 1})
+                    self.assertEqual(await ws.receive_json(timeout=2),
+                                     {"type": "keepalive-ack", "seq": 1})
+                for ws in (first, second):
+                    await ws.send_json({"type": "keepalive", "seq": 2})
+                    self.assertIn("过于频繁", (await ws.receive_json(timeout=2))["message"])
+                    self.assertIn((await ws.receive(timeout=2)).type,
+                                  (WSMsgType.CLOSE, WSMsgType.CLOSED))
+                self.assertEqual(len(self.app["rate"][ip_a]), 4)
+                await independent.send_json({"type": "keepalive", "seq": 1})
+                self.assertEqual(await independent.receive_json(timeout=2),
+                                 {"type": "keepalive-ack", "seq": 1})
+                # Old aggregate entries expire instead of permanently blocking the IP.
+                self.app["rate"][ip_a] = deque([time.monotonic() - 61])
+                recovered = await self.client.ws_connect("/ws", headers={**origin, "CF-Connecting-IP": ip_a})
+                sockets.append(recovered)
+                await recovered.send_json({"type": "enter", "code": "BUDGETD", "name": "Recovered"})
+                self.assertEqual((await recovered.receive_json(timeout=2))["type"], "welcome")
+                self.assertEqual(len(self.app["rate"][ip_a]), 1)
+        finally:
+            for ws in sockets:
+                await ws.close()
 
     async def test_render_websocket_upgrade_rate_is_per_visitor(self):
         origin = {"Origin": str(self.server.make_url("/"))[:-1]}
