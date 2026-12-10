@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { sha256Hex, isSha256Hex, verifySha256 } from '../public/checksum.js';
 
 test('SHA-256 matches known bytes, Blob, and empty file', async () => {
@@ -25,4 +26,55 @@ test('checksum rejects changed payload, mismatched and malformed hash', async ()
   assert.equal(await verifySha256(new Blob(['HELLO']), expected), false);
   assert.equal(await verifySha256(original, '0'.repeat(64)), false);
   assert.equal(await verifySha256(original, 'not-a-hash'), false);
+});
+
+test('large Blob hashes in bounded slices, including a non-aligned tail', async () => {
+  const MiB = 1024 * 1024;
+  const bytes = new Uint8Array(8 * MiB + 19);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 31 + Math.floor(i / 251)) % 256;
+  const expected = createHash('sha256').update(bytes).digest('hex');
+  const blob = new Blob([bytes]);
+  const ranges = [];
+  const bounded = {
+    size: blob.size,
+    arrayBuffer() { throw new Error('large whole-file read forbidden'); },
+    slice(start, end) {
+      ranges.push([start, end]);
+      assert.ok(end - start <= MiB);
+      return blob.slice(start, end);
+    },
+  };
+  assert.equal(await sha256Hex(bounded), expected);
+  assert.equal(ranges.length, 9);
+  assert.deepEqual(ranges, Array.from({length:9}, (_,i) => [i * MiB, Math.min((i+1)*MiB, bytes.length)]));
+  assert.equal(await verifySha256(bounded, expected), true);
+  bytes[bytes.length - 1] ^= 1;
+  assert.equal(await verifySha256(new Blob([bytes]), expected), false);
+});
+
+test('large slice read errors and short reads fail without whole-file fallback', async () => {
+  let wholeReads = 0;
+  const large = {
+    size: 9 * 1024 * 1024,
+    arrayBuffer() { wholeReads++; throw Error('unexpected whole-file fallback'); },
+    slice() { return { async arrayBuffer() { throw Error('read failed'); } }; },
+  };
+  await assert.rejects(sha256Hex(large), /read failed/);
+  large.slice = () => new Blob([new Uint8Array(1)]);
+  await assert.rejects(verifySha256(large, 'a'.repeat(64)), /slice length mismatch/);
+  assert.equal(await verifySha256(large, 'invalid'), false);
+  assert.equal(wholeReads, 0);
+});
+
+test('8 MiB threshold retains native small-Blob path; already allocated buffers work', async () => {
+  const bytes = new Uint8Array(8 * 1024 * 1024).fill(17);
+  const blob = new Blob([bytes]);
+  const nativeOnly = {
+    size: blob.size,
+    arrayBuffer: () => blob.arrayBuffer(),
+    slice() { throw Error('small Blob should use WebCrypto'); },
+  };
+  const expected = createHash('sha256').update(bytes).digest('hex');
+  assert.equal(await sha256Hex(nativeOnly), expected);
+  assert.equal(await sha256Hex(bytes.buffer), expected);
 });

@@ -21,3 +21,10 @@ Use two real devices on the same Wi-Fi. Record device/OS/browser version, exact 
 ## Architecture decision after evidence
 
 The current receiver still builds a whole Blob, and WebCrypto still materializes a whole ArrayBuffer. Sender also computes a whole-file digest. Explicit cache cleanup and dropping redundant chunk references improve lifecycle, not streaming. Evaluate an independently tested incremental SHA-256 implementation (no custom cryptography without review) and user-authorized streaming save with browser capability fallback. Preserve the existing wire checksum, verified download semantics, P2P route checks, cancellation and same-device tabs. No claim of physical LAN proof or browser compatibility from this test.
+
+
+## Incremental hashing follow-up (B03)
+
+The initial baseline at main `bcdd7e1d` used whole-file WebCrypto and passed [CI 48488080974](https://github.com/Pixman022/lan-room-transfer/actions/runs/48488080974). For 33/64/100 MiB, request-to-verified was 291/450/660 ms; sender digest 99/170/253 ms; receiver verify 88/133/206 ms; sampled RSS baseline/peak was 63.7/346.3, 247.9/446.1, 322/668.8 MiB. These sequential Node measurements are not device benchmarks.
+
+Use the same exact-size tests after the change. Large Blob inputs use pinned js-sha256 1.0.0 incremental SHA-256 with at most 1 MiB per application-level read; small Blobs (<=8 MiB) and already materialized ArrayBuffers keep native WebCrypto. Digest format and peer protocol unchanged. Read errors or unavailable module fail closed; no automatic whole-file fallback on large inputs. The receive buffer still holds the full file. The new digest is still a separate pass after transfer, and obsolete work is ignored by the existing lifecycle guard, not forcibly aborted. No streaming-to-disk claim.

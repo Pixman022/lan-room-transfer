@@ -432,6 +432,18 @@ async def assets(request):
     return web.FileResponse(ROOT / "public" / path)
 
 
+async def checksum_vendor_assets(request):
+    path = request.match_info["filename"]
+    # Only the pinned checksum modules and their license, not a generic
+    # directory or user-supplied file, are served.
+    if path not in {"core.mjs", "shared.mjs", "LICENSE.txt"}:
+        raise web.HTTPNotFound()
+    response = web.FileResponse(ROOT / "public" / "vendor" / "js-sha256" / path)
+    if path.endswith(".mjs"):
+        response.content_type = "text/javascript"
+    return response
+
+
 @web.middleware
 async def secure_headers(request, handler):
     response = await handler(request)
@@ -456,6 +468,7 @@ def create_app(registry=None, origin=None, trust_render_proxy=False):
     app["ws_upgrade_rate"] = defaultdict(deque)
     app.router.add_get("/", home)
     app.router.add_get("/static/{filename}", assets)
+    app.router.add_get("/static/vendor/js-sha256/{filename}", checksum_vendor_assets)
     app.router.add_get("/api/suggest-code", suggest_code)
     app.router.add_get("/health", lambda _: web.json_response({"ok": True, "service": "signal-only"}))
     app.router.add_get("/ws", ws_handler)
