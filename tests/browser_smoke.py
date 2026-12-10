@@ -586,6 +586,17 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
         saved_bytes = Path(download.path()).read_bytes()
         assert saved_bytes == data, f'Chromium Save produced incorrect bytes: {name}'
         assert hashlib.sha256(saved_bytes).hexdigest() == staged['sha256']
+        blob_url = link.get_attribute('href')
+        row = link.locator('xpath=../..')
+        save_page.once('dialog', lambda dialog: dialog.dismiss())
+        row.get_by_role('button', name='清理缓存').click()
+        assert link.count() == 1, 'dismiss must preserve the download'
+        save_page.once('dialog', lambda dialog: dialog.accept())
+        row.get_by_role('button', name='清理缓存').click()
+        assert link.count() == 0, 'released cache must no longer expose a download link'
+        assert save_page.evaluate('(name) => !window.__smokeReceiveJobs().some(job => job.name === name)', name)
+        assert save_page.evaluate('async url => { try { await fetch(url); return false; } catch { return true; } }', blob_url), 'released object URL must not resolve'
+        assert Path(download.path()).read_bytes() == data, 'clearing browser cache must not affect saved file'
     outside.locator('#leave-room').click()
     for page in (group_a, group_b, group_c, outside):
         page.close()

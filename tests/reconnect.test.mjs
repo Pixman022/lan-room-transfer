@@ -12,6 +12,7 @@ const appSource = readFileSync(new URL('../public/app.js', import.meta.url), 'ut
 function harness({debug = false, realRoutePolicy = false, realChecksum = false, qa = false} = {}) {
   const debugMessages = [];
   const savedBlobs = [];
+  const revokedUrls = [];
   const testConsole = {
     log: (...args) => debugMessages.push(args),
     error: (...args) => console.error(...args),
@@ -125,7 +126,7 @@ function harness({debug = false, realRoutePolicy = false, realChecksum = false, 
     fetch: async () => { throw Error('no test network'); },
     navigator: {userAgent: 'TestBrowser'}, crypto: {randomUUID: () => 'test-uuid'},
     Blob, ArrayBuffer, Map, Set, Date, Promise, console: testConsole,
-    URL: {createObjectURL: blob => { savedBlobs.push(blob); return 'blob:test-file'; }, revokeObjectURL() {}},
+    URL: {createObjectURL: blob => { savedBlobs.push(blob); return 'blob:test-file'; }, revokeObjectURL(url) { revokedUrls.push(url); }},
     sha256Hex: realChecksum ? realSha256Hex : async () => 'a'.repeat(64),
     isSha256Hex: realChecksum ? realIsSha256Hex : value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value),
     verifySha256: realChecksum ? realVerifySha256 : async (blob, hash) => blob.size === 5 && hash === 'a'.repeat(64),
@@ -138,7 +139,7 @@ function harness({debug = false, realRoutePolicy = false, realChecksum = false, 
   });
   vm.runInContext(appSource, context, {filename:'app.js'});
   const run = expression => vm.runInContext(expression, context);
-  return {state: run('state'), run, timers, intervals, elements, FakeWebSocket, FakeRTCPeerConnection, debugMessages, savedBlobs};
+  return {state: run('state'), run, timers, intervals, elements, FakeWebSocket, FakeRTCPeerConnection, debugMessages, savedBlobs, revokedUrls};
 }
 const join = async (t, socket, generation='gen-1') => {
   socket.open();
@@ -2520,6 +2521,72 @@ test('stale mirrored room blocks delegated mutations and restores controls on fr
   assert.equal(t.FakeWebSocket.sockets.length, 0);
 });
 
+
+test('explicit cache release drops only a completed download and restores receive eligibility', () => {
+  const t = harness();
+  t.run("state.code='5832'; ownerRoomChannel={code:'5832',channel:{postMessage(m){window.messages.push(m)}}}; window.messages=[]");
+  t.state.peers.set('p', {id:'p', name:'Phone', ready:true});
+  const offer = {peerId:'p', offerId:'o', files:[
+    {id:'f', name:'done.bin', size:5, status:'complete'},
+    {id:'active', name:'active.bin', size:10, status:'queued'},
+    {id:'other', name:'other.bin', size:5, status:'complete'},
+  ]};
+  t.state.offers.set('p:o',offer);
+  const completed = {peerId:'p',offerId:'o',fileId:'f',name:'done.bin',size:5,received:5,
+    blob:new Blob(['hello']),url:'blob:done',chunks:[],status:'校验通过，点击保存'};
+  const active = {peerId:'p',offerId:'o',fileId:'active',name:'active.bin',size:10,received:1,
+    url:null,chunks:[new ArrayBuffer(1)],status:'传输中'};
+  const other = {peerId:'p',offerId:'o',fileId:'other',name:'other.bin',size:5,received:5,
+    blob:new Blob(['world']),url:'blob:other',chunks:[],status:'校验通过，点击保存'};
+  t.state.jobs.push(completed,active,other);
+  t.state.active=active;
+  t.run('releaseDownloadCache(state.active)');
+  assert.equal(t.state.jobs.length,3);
+  assert.equal(active.chunks.length,1);
+  t.run('releaseDownloadCache(state.jobs[0])');
+  assert.equal(completed.blob,null);
+  assert.equal(completed.url,null);
+  assert.equal(t.state.jobs.length,2);
+  assert.equal(t.state.active,active);
+  assert.equal(offer.files[0].status,'pending');
+  assert.equal(other.url,'blob:other');
+  assert.deepEqual(t.revokedUrls,['blob:done']);
+  assert.equal(t.run("window.messages.find(m=>m.type==='handoff').releasedJobKey"),'p:o:f');
+  assert.equal(t.run("window.messages.find(m=>m.type==='snapshot').view.jobs.length"),2);
+  t.run("acceptFile(state.offers.get('p:o'),state.offers.get('p:o').files[0])");
+  assert.equal(t.state.jobs.length,3);
+  assert.equal(t.state.queue.length,1);
+  assert.equal(t.state.queue[0].fileId,'f');
+});
+
+test('mirror release delegates to owner; release handoff is authoritative before takeover snapshot', () => {
+  const t=harness();
+  t.run(`window.messages=[]; mirroredRoom={
+    code:'5832',session:{id:'member',token:'token'},sources:new Map(),
+    savedBlobs:new Map([['p:o:f',new Blob(['hello'])]]),
+    savedUrls:new Map([['p:o:f','blob:local']]),
+    channel:{postMessage(m){window.messages.push(m)},close(){}}
+  }; applyMirroredView({
+    code:'5832',name:'Amber Fox',connected:true,roomEntry:'joined',
+    peers:[{id:'p',name:'Phone',ready:true}],ownOffers:[],
+    offers:[{peerId:'p',offerId:'o',files:[{id:'f',name:'done.bin',size:5,status:'complete'}]}],
+    jobs:[{peerId:'p',offerId:'o',fileId:'f',name:'done.bin',size:5,received:5,
+      status:'校验通过，点击保存',url:'blob:owner'}],diagnostics:{},feedback:'',feedbackError:false
+  })`);
+  t.run('releaseDownloadCache(state.jobs[0])');
+  assert.equal(t.run('window.messages[0].action.kind'),'release-download');
+  assert.equal(t.state.jobs.length,1,'follower waits for owner confirmation');
+  t.run(`updateMirrorResources(mirroredRoom,{session:{id:'member',token:'token'},sources:[],
+    saved:[],releasedJobKey:'p:o:f'})`);
+  assert.equal(t.state.jobs.length,0);
+  assert.equal(t.run('mirroredRoom.view.jobs.length'),0);
+  assert.equal(t.run('mirroredRoom.savedBlobs.size'),0);
+  assert.equal(t.run('mirroredRoom.savedUrls.size'),0);
+  assert.equal(t.state.offers.get('p:o').files[0].status,'pending');
+  assert.deepEqual(t.revokedUrls,['blob:local']);
+  t.run('promoteMirroredRoom(mirroredRoom)');
+  assert.equal(t.state.jobs.length,0,'released download cannot resurrect on immediate takeover');
+});
 
 test('a surviving room tab claims transport ownership and retains staged files and saved downloads', async () => {
   const t = harness();
