@@ -717,6 +717,20 @@ class SignallingTests(AioHTTPTestCase):
         self.assertEqual(response.status, 200)
         self.assertIn("verifySha256", await response.text())
 
+    async def test_pinned_checksum_vendor_modules_are_served_with_safe_mime(self):
+        prefix = "/static/vendor/js-sha256/"
+        for name in ("core.mjs", "shared.mjs"):
+            response = await self.client.get(prefix + name)
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.content_type, "text/javascript")
+            self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+            self.assertIn("script-src 'self'", response.headers["Content-Security-Policy"])
+            self.assertIn("export", await response.text())
+        license_response = await self.client.get(prefix + "LICENSE.txt")
+        self.assertEqual(license_response.status, 200)
+        self.assertIn("MIT License", await license_response.text())
+        self.assertEqual((await self.client.get(prefix + "not-allowed.js")).status, 404)
+
     async def test_device_name_module_is_served(self):
         response = await self.client.get("/static/device-name.js")
         self.assertEqual(response.status, 200)

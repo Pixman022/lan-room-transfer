@@ -562,6 +562,24 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
     # room at the end of this long smoke can hit the intended join-rate cap.
     # These are browser-verified local Blobs, not actual WebRTC transfer bytes.
     save_page = outside
+    # Real Chromium module loading under the existing same-origin CSP.
+    # Make a non-aligned large Blob and prohibit whole-file arrayBuffer.
+    incremental = save_page.evaluate("""async () => {
+      const {sha256Hex} = await import('/static/checksum.js');
+      const bytes = new Uint8Array(8 * 1024 * 1024 + 19).fill(83);
+      bytes[bytes.length - 1] = 123;
+      const blob = new Blob([bytes]);
+      const sizes = [];
+      const source = {size: blob.size,
+        arrayBuffer() {throw Error('whole large Blob read');},
+        slice(start, end) {sizes.push(end-start); return blob.slice(start,end);}
+      };
+      return {digest:await sha256Hex(source), sizes};
+    }""")
+    expected_large = b'S' * (8 * 1024 * 1024 + 18) + b'{'
+    assert incremental['digest'] == hashlib.sha256(expected_large).hexdigest()
+    assert incremental['sizes'] == [1024 * 1024] * 8 + [19]
+    print('PASS: Chromium same-origin incremental SHA-256 uses bounded slices and matches Python digest')
     for name, data in [('save-normal-5B.bin', b'hello'), ('save-empty-0B.bin', b'')]:
         staged = save_page.evaluate(
             '([name, bytes]) => window.__smokeStageVerifiedDownload(name, bytes)',
