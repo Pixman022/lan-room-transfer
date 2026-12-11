@@ -2671,7 +2671,13 @@ test('pairing hides duplicate loading text; transient errors use toasts', () => 
   assert.match(html, /id="feedback"[^>]*role="status"/);
   assert.doesNotMatch(html, /class="prototype-note"|class="prototype-chip"|技术原型|实验性大文件传输/);
   assert.match(html, /连接同一局域网<\/strong>/);
-  assert.match(html, /P2P 直传不保证仅经过局域网/);
+  assert.match(html, /文件通过设备间的加密连接直接传输，不经服务器中转/);
+  assert.match(html, /id="safety-footer"[^>]*>为保护隐私，请仅向可信设备分享配对码。/);
+  assert.match(html, /id="connected-peer-list"/);
+  assert.match(html, /id="waiting-peer-list"/);
+  // The technical limitation remains documented without duplicating the short warning.
+  const limitations = readFileSync(new URL('../docs/limitations.md', import.meta.url), 'utf8');
+  assert.match(limitations, /physical LAN routing \*\*cannot be guaranteed by the browser\*\*/);
   const t = harness();
   t.run("feedback('正在配对…')");
   assert.equal(t.elements.get('feedback').className, 'feedback');
@@ -3980,7 +3986,11 @@ test('presence counts distinguish signalling recovery from ready peer flags',()=
   t.run("showRoom(true);state.ws={readyState:1};state.generation='gen';state.peers.set('p',{id:'p',name:'P',ready:true,attemptHistory:[],pc:new RTCPeerConnection(),startedAt:Date.now()});state.peers.set('q',{id:'q',name:'Q',ready:false,reason:'正在建立连接',attemptHistory:[],pc:new RTCPeerConnection(),startedAt:Date.now()});renderPeers()");
   assert.equal(t.elements.get('device-count').textContent,'2 台在线 · 1 台可直传');
   assert.equal(t.elements.get('connection-status').textContent,'部分设备可直传');
+  assert.equal(t.elements.get('waiting-peer-group').hidden,false);
+  t.run("state.peers.get('q').ready=true;renderPeers()");
+  assert.equal(t.elements.get('waiting-peer-group').hidden,true);
   t.run('state.ws.readyState=3;renderPeers()');
+  assert.equal(t.elements.get('waiting-peer-group').hidden,false);
   assert.equal(t.elements.get('device-count').textContent,'在线状态待确认');
   assert.equal(t.elements.get('connection-status').textContent,'正在恢复连接');
 });

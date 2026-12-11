@@ -3100,15 +3100,20 @@ function peerReadinessText(peer) {
 }
 function renderPeers() {
   scheduleRoomView();
-  const list = $('peer-list');
-  list.replaceChildren();
+  const connectedList = $('connected-peer-list');
+  const waitingList = $('waiting-peer-list');
+  connectedList.replaceChildren();
+  waitingList.replaceChildren();
   const peers = [...state.peers.values()];
   const present = roomPresenceConfirmed();
-  const readyCount = peers.filter(p => p.ready).length;
+  // Only live, route-verified direct connections are classified as connected.
+  // A signaling member or a stale ready flag is not a connected device.
+  const readyCount = present ? peers.filter(p => p.ready).length : 0;
+  $('waiting-peer-group').hidden = peers.length === readyCount;
   $('device-count').textContent = present
     ? tr(`${peers.length} 台在线 · ${readyCount} 台可直传`, `${peers.length} online · ${readyCount} ready`)
     : $('room-screen').hidden ? tr('0 台', '0 devices') : uiText('在线状态待确认');
-  if (!peers.length) list.append(elem('p', 'empty', uiText('暂无已连接设备')));
+  if (!readyCount) connectedList.append(elem('p', 'empty', uiText('暂无已连接设备')));
   for (const peer of peers) {
     const row = elem('div', 'device-row');
     const avatar = elem('div', 'device-icon');
@@ -3118,10 +3123,11 @@ function renderPeers() {
     const info = elem('div', 'item-info');
     const nameLabel = elem('strong', '', peerDisplayName(peer));
     nameLabel.title = nameLabel.textContent;
+    const connected = present && peer.ready;
     info.append(nameLabel, elem('span', '', !present
-      ? uiText('在线状态待确认') : peer.ready ? uiText('可直传') : tr('在线', 'Online') + ' · ' + uiText(peerReadinessText(peer))));
+      ? uiText('在线状态待确认') : connected ? uiText('可直传') : uiText(peerReadinessText(peer))));
     row.append(info);
-    list.append(row);
+    (connected ? connectedList : waitingList).append(row);
   }
   updateConnectionSummary();
   renderDiagnostics();
