@@ -285,8 +285,14 @@ main.app-shell:has(#home-screen:not([hidden])) {
 .orbit-guide-steps {padding-left:28px; margin:22px 0;}
 .orbit-guide-steps li {padding-left:5px; margin-bottom:18px;}
 .orbit-guide-steps li::marker {font-weight:700; color:var(--home-muted);}
-.orbit-guide-steps p,.orbit-guide-note {font-size:14px; line-height:1.6; color:var(--home-muted); margin:4px 0;}
-.orbit-guide-note {padding-top:14px; border-top:1px solid rgba(140,140,160,.18); font-size:12px;}
+.orbit-guide-steps p {font-size:14px; line-height:1.6; color:var(--home-muted); margin:4px 0;}
+.orbit-guide-note {display:flex;align-items:flex-start;gap:10px;margin:0;padding:13px 14px;border:1px solid #e8d6b5;border-radius:14px;background:#faf1df;color:#76551f;}
+.guide-warning-icon {flex:none;margin-top:2px;color:#9a6a21;}
+.guide-warning-copy {min-width:0;}
+.guide-warning-copy strong {display:block;font-size:13px;font-weight:650;line-height:1.5;}
+.guide-warning-copy p {font-size:12px;line-height:1.65;margin:5px 0 0;overflow-wrap:anywhere;}
+html[data-home-theme="dark"] .orbit-guide-note {background:#373025;border-color:#594a30;color:#e9cf9f;}
+html[data-home-theme="dark"] .guide-warning-icon {color:#edc67e;}
 html[data-home-theme="dark"] {--home-ink:#f2f2f4;--home-muted:#b5b4bf;--home-icon:#bcbac7;--home-panel:#222329;--home-control:rgba(54,54,63,.89);--home-code-surface:rgba(64,64,75,.5);--home-border:rgba(255,255,255,.1);--home-star:#d4d4e8;--home-core-ink:#f8f7fc;}
 html[data-home-theme="dark"] main:has(#home-screen:not([hidden])) {background:radial-gradient(ellipse at 15% 55%,rgba(103,76,70,.12),transparent 62%),radial-gradient(ellipse at 80% 65%,rgba(100,99,135,.18),transparent 65%),var(--home-panel);}
 html[data-home-theme="dark"] .orbit-moon {display:none;} html[data-home-theme="dark"] .orbit-sun {display:block;}

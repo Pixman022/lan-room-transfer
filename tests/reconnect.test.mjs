@@ -2480,7 +2480,10 @@ test('top status dot distinguishes offline, room-only, partial, waiting and full
   t.state.generation = 'gen-1';
   t.run('updateConnectionSummary()');
   assert.equal(status.dataset.state, 'room');
-  assert.equal(status.textContent, '已配对');
+  assert.equal(status.textContent, '等待其他设备');
+  t.run('homeEnglish = true; updateConnectionSummary()');
+  assert.equal(status.textContent, 'Waiting for devices');
+  t.run('homeEnglish = false; updateConnectionSummary()');
   t.state.peers.set('other', {ready: false});
   t.run('updateConnectionSummary()');
   assert.equal(status.dataset.state, 'waiting');
@@ -2494,6 +2497,10 @@ test('top status dot distinguishes offline, room-only, partial, waiting and full
   t.run('updateConnectionSummary()');
   assert.equal(status.dataset.state, 'ready');
   assert.equal(status.textContent, '文件直连就绪');
+  t.state.peers.clear();
+  t.run('updateConnectionSummary()');
+  assert.equal(status.dataset.state, 'room');
+  assert.equal(status.textContent, '等待其他设备');
 });
 
 test('room file rows merge receive, transfer progress and saved download without duplicates', () => {
@@ -4063,7 +4070,7 @@ test('invalid names and file selection use localized temporary toasts', () => {
   label.textContent = '';
   label.emit('keydown', {key:'Enter', preventDefault() {}});
   assert.equal(label.textContent, 'Amber Fox');
-  assert.equal(t.elements.get('feedback').textContent, '');
+  assert.equal(t.run("document.getElementById('feedback').textContent"), '');
   assert.equal(t.elements.get('toast-message').textContent, '设备名称需要为 1–40 个字符');
   assert.equal(t.elements.get('toast').dataset.tone, 'error');
   assert.equal(t.run("uiText('Device names must contain 1–40 characters.')"), '设备名称需要为 1–40 个字符');

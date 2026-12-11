@@ -95,6 +95,7 @@ const englishMessages = {
   "配对同步中断": "Pairing synchronization interrupted",
   "正在恢复连接": "Reconnecting",
   "已配对": "Paired",
+  "等待其他设备": "Waiting for devices",
   "文件直连就绪": "Direct transfer ready",
   "部分设备可直传": "Some devices ready",
   "直连未就绪": "Direct connection not ready",
@@ -993,7 +994,7 @@ function updateConnectionSummary() {
   }
   const peers = [...state.peers.values()];
   const ready = peers.filter(peer => peer.ready).length;
-  status.textContent = uiText(!peers.length ? '已配对'
+  status.textContent = uiText(!peers.length ? '等待其他设备'
     : ready === peers.length ? '文件直连就绪'
       : ready ? '部分设备可直传' : '直连未就绪');
   status.dataset.state = !peers.length ? 'room' : ready === peers.length ? 'ready' : 'waiting';

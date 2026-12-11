@@ -104,7 +104,11 @@ with sync_playwright() as playwright:
         assert page.locator('#home-guide').is_visible()
         assert page.locator('#home-guide li').count() == 3
         assert page.locator('#home-guide li strong').first.inner_text() == '连接同一局域网'
+        assert page.locator('#guide-safety-title').inner_text() == '安全与隐私提醒'
+        assert '为保护文件安全与个人隐私' in page.locator('.orbit-guide-note').inner_text()
         assert 'P2P 直传不保证仅经过局域网' in page.locator('.orbit-guide-note').inner_text()
+        assert page.locator('.guide-warning-icon').is_visible()
+        assert page.locator('.orbit-guide-note').evaluate("el => getComputedStyle(el).backgroundColor") == 'rgb(250, 241, 223)'
         page.keyboard.press('Escape')
         assert page.locator('#home-guide').is_hidden()
         page.locator('#home-language').click()
@@ -115,6 +119,8 @@ with sync_playwright() as playwright:
         page.locator('#home-help').click()
         assert page.locator('#home-guide-title').inner_text() == 'How to use'
         assert page.locator('#home-guide li strong').first.inner_text() == 'Connect to the same local network'
+        assert page.locator('#guide-safety-title').inner_text() == 'Security and privacy'
+        assert 'To protect your files and privacy' in page.locator('.orbit-guide-note').inner_text()
         page.locator('#home-guide-close').click()
         page.locator('#home-language').click()
         light_core = page.locator('.orbit-core').evaluate('node => getComputedStyle(node).backgroundImage')
@@ -235,6 +241,9 @@ with sync_playwright() as playwright:
         assert page.locator('.room-heading-copy > .tiny-label').inner_text() == '配对码'
         assert page.locator('#room-name').evaluate('node => parseFloat(getComputedStyle(node).fontSize)') >= (22 if width <= 600 else 30)
         assert page.locator('.room-heading-copy > .tiny-label').evaluate('node => getComputedStyle(node).fontSize') == '11px'
+        # A previous click can leave the pointer over the drop zone on a narrow screen.
+        # Check the resting style rather than the intentionally tinted hover style.
+        page.mouse.move(0, 0)
         assert page.locator('#drop-zone').evaluate('node => getComputedStyle(node).backgroundColor') == 'rgba(0, 0, 0, 0)'
         assert page.locator('.drop-symbol').evaluate('node => getComputedStyle(node).backgroundImage') == 'none'
         assert page.locator('.drop-symbol').evaluate('node => getComputedStyle(node).backgroundColor') == 'rgba(128, 128, 128, 0.12)'
