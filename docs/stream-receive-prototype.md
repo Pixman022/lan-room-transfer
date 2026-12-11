@@ -45,7 +45,7 @@ errors, 33/64/100 MiB independent sink hashes. Real Chromium test uses an
 isolated OPFS file (origin-private filesystem) to verify that an existing
 file's bytes survive cancel and bad digest, and that successful close commits
 the exact expected file bytes. It removes its test fixture. It is not a
-native picker or real physical P2P test. Normal Save UX and CSP unchanged. The actual QA sender and receiver controllers have ordered fake DataChannel tests with slow and cancelled writes, independent sink hash, ordinary queued receive, picker dismissal, room-exit race and signal recovery. The native Chromium OPFS fixture remains separate. This is not actual WebRTC payload delivery or native picker proof.
+native picker or real physical P2P test. Normal Save UX and CSP unchanged. The actual QA sender and receiver controllers have ordered fake DataChannel tests with slow and cancelled writes, independent sink hash, ordinary queued receive, picker dismissal, room-exit race and signal recovery. The native Chromium OPFS fixture also exercises actual QA receive buttons/controller using a mocked picker and synthetic ordered sender; existing bytes and independently verified output are checked. Pagehide is not a terminal barrier (BFCache is possible); missing terminal drops the old peer before another raw transfer. Native dialog and real WebRTC remain unverified. This is not actual WebRTC payload delivery or native picker proof.
 
 References:
 - https://developer.mozilla.org/en-US/docs/Web/API/FileSystemFileHandle/createWritable

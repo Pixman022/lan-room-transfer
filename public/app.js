@@ -1918,7 +1918,8 @@ async function chooseStreamFile(offer, file) {
     writable = await handle.createWritable({keepExistingData:false, mode:'exclusive'});
     if (state.code !== room || streamTarget(offer, file)?.peer !== target.peer ||
         !startStreamReceive(offer, file, writable)) {
-      await writable.abort();
+      try { await writable.abort(); }
+      catch { feedback('无法确认写入清理，请检查目标文件', true); return; }
       feedback('文件来源或接收队列已改变，请重新选择', true);
     }
   } catch (err) {
@@ -3275,8 +3276,12 @@ window.addEventListener('pagehide', () => {
   // A tab/window close does not remove the logical device's shared files.
   // The controller republishes its existing File handles to surviving tabs
   // before its Web Lock is released; a mirror simply closes.
+  // pagehide may enter the back-forward cache: it is not proof the old
+  // DataChannel is gone. Keep the terminal barrier even when suspended.
+  if (!mirroredRoom && state.active?.streamSession) {
+    stopStreamReceive(state.active,'失败：标签页关闭，请检查目标文件');
+  }
   if (!mirroredRoom && ownerRoomChannel) {
-    if (state.active?.streamSession) stopStreamReceive(state.active,'失败：标签页关闭，请检查目标文件',true);
     broadcastRoomHandoff();
     broadcastRoomView();
   }

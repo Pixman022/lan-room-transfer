@@ -3628,3 +3628,55 @@ test('normal receiver cannot start a stream even with a supplied writable',async
   assert.equal(s.t.receiver.state.active,null);
   assert.equal(s.writes,0);
 });
+
+
+test('bad streamed payload never commits or creates a Blob',async()=>{
+  const s=await actualStreamPeers({size:19});
+  const original=s.t.a.channel.send;
+  s.t.a.channel.send=data=>{
+    if(data instanceof ArrayBuffer){data=data.slice(0);new Uint8Array(data)[data.byteLength-1]^=1;}
+    original(data);
+  };
+  assert.equal(s.start(),true);
+  const job=s.t.receiver.state.active;
+  await flushUntil(()=>!job.streamSession);
+  assert.match(job.status,/SHA-256/);
+  assert.equal(s.closes,0);assert.equal(s.aborts,1);
+  assert.equal(s.t.receiver.savedBlobs.length,0);
+});
+test('pagehide aborts the writer but cannot bypass the ordered terminal barrier',async()=>{
+  const s=await actualStreamPeers({holdWrite:true});
+  assert.equal(s.start(),true);
+  const job=s.t.receiver.state.active,session=job.streamSession;
+  await flushUntil(()=>session.receiver.stats.pendingBytes===SW&&[...s.t.sender.timers.values()].some(x=>x.ms===45));
+  s.t.receiver.run("acceptFile(state.offers.get('sender:stream-offer'),state.offers.get('sender:stream-offer').files[1]);window.handlers.pagehide()");
+  await flushUntil(()=>s.aborts===1);
+  assert.equal(session.terminal,false);
+  assert.equal(s.t.receiver.state.active,job);
+  await flushUntil(()=>{pumpStreamWait(s.t);return s.t.receiver.savedBlobs.length===1;});
+  s.release();
+  assert.match(job.status,/标签页关闭/);
+  assert.equal(await s.t.receiver.savedBlobs[0].text(),'hello');
+});
+test('missing stream terminal drops the old channel before normal queued receive',async()=>{
+  const s=await actualStreamPeers({holdWrite:true});
+  const original=s.t.a.channel.send;
+  s.t.a.channel.send=data=>{
+    if(typeof data==='string'&&JSON.parse(data).kind==='stream-canceled')return;
+    original(data);
+  };
+  assert.equal(s.start(),true);
+  const job=s.t.receiver.state.active,session=job.streamSession;
+  await flushUntil(()=>session.receiver.stats.pendingBytes===SW&&[...s.t.sender.timers.values()].some(x=>x.ms===45));
+  s.t.receiver.run("acceptFile(state.offers.get('sender:stream-offer'),state.offers.get('sender:stream-offer').files[1]);cancelJob(state.active)");
+  await flushUntil(()=>{pumpStreamWait(s.t);return s.t.a.sending.size===0&&s.aborts===1;});
+  assert.equal(session.terminal,false);assert.equal(s.t.receiver.state.active,job);
+  const timer=s.t.receiver.timers.get(job.timer);
+  assert.ok(timer);
+  s.t.receiver.timers.delete(job.timer);timer.cb();
+  await flushUntil(()=>!job.streamSession);
+  s.release();
+  assert.equal(s.t.receiver.state.peers.has('sender'),false);
+  assert.equal(s.t.receiverMessages.some(x=>JSON.parse(x).kind==='request-file'),false);
+  assert.equal(s.t.receiver.savedBlobs.length,0);
+});
