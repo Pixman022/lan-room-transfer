@@ -442,3 +442,9 @@ html[data-home-theme="dark"] #room-screen #my-device-avatar,html[data-home-theme
   body:has(#room-screen:not([hidden])) .top-status {gap:5px;}
   #room-screen .job-actions {max-width:none;}
 }
+
+/* Wide-screen workspace: preserve vertical file groups, give files more room. */
+@media (min-width: 861px) {
+  main.app-shell:has(#room-screen:not([hidden])) {max-width:1560px;}
+  #room-screen .room-grid {grid-template-columns:minmax(280px,320px) minmax(0,1fr);}
+}

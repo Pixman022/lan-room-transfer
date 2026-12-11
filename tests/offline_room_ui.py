@@ -248,6 +248,38 @@ with sync_playwright() as playwright:
         page.locator('#room-name').evaluate("node => node.textContent = 'HOME2026'")
         assert page.locator('#room-screen .identity-strip').evaluate("node => getComputedStyle(node, '::before').content === 'none'")
         assert page.locator('#room-screen .room-grid').evaluate("node => getComputedStyle(node).gridTemplateColumns.split(' ').length") == (2 if width > 860 else 1)
+        # Keep the reviewed desktop layout: a narrower left device panel,
+        # a wide right column, and the upload / file sections stacked vertically.
+        def assert_workspace_geometry(viewport_width):
+            shell = page.locator('main.app-shell').bounding_box()
+            devices = page.locator('.peer-panel').bounding_box()
+            files = page.locator('.room-right').bounding_box()
+            upload = page.locator('.upload-panel').bounding_box()
+            incoming = page.locator('.room-right > .panel').nth(1).bounding_box()
+            drop = page.locator('#drop-zone').bounding_box()
+            assert shell and devices and files and upload and incoming and drop
+            assert abs(shell['width'] - min(viewport_width, 1560)) <= 1
+            if viewport_width > 860:
+                assert 280 <= devices['width'] <= 320
+                assert abs(devices['width'] - 320) <= 1
+                assert abs(devices['y'] - files['y']) <= 1
+                assert abs(files['x'] - devices['x'] - devices['width'] - 22) <= 1
+                assert abs(drop['height'] - 188) <= 1
+            else:
+                assert abs(devices['width'] - files['width']) <= 1
+                assert files['y'] >= devices['y'] + devices['height']
+            assert abs(upload['x'] - incoming['x']) <= 1
+            assert abs(upload['width'] - incoming['width']) <= 1
+            assert incoming['y'] >= upload['y'] + upload['height']
+            assert page.locator('.room-right').evaluate("node => getComputedStyle(node).flexDirection") == 'column'
+            assert page.locator('#drop-zone').evaluate("node => getComputedStyle(node).flexDirection") == 'column'
+            assert page.locator('#sent-files').evaluate("node => node.previousElementSibling.id") == 'drop-zone'
+            assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+        assert_workspace_geometry(width)
+        if width > 860:
+            page.set_viewport_size({'width': 1600, 'height': 1000})
+            assert_workspace_geometry(1600)
+            page.set_viewport_size({'width': width, 'height': height})
         assert page.locator('#room-theme').is_visible()
         page.locator('#room-theme').click()
         assert page.locator('html').get_attribute('data-home-theme') == 'dark'
