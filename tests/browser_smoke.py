@@ -41,7 +41,9 @@ def check_room_qr(page, expected_link, expected_code, close_with_escape=False):
     dialog = page.get_by_role('dialog', name='房间二维码')
     dialog.wait_for()
     image = dialog.locator('#room-qr-image')
-    page.wait_for_function("document.getElementById('room-qr-image').naturalWidth > 0")
+    # A loaded img is necessary for a decodable screenshot; avoid a
+    # string-eval polling helper around native modal focus transitions.
+    page.locator('#room-qr-image[src^="data:image/gif;base64,"]').wait_for(state='visible')
     assert dialog.locator('#room-qr-code').inner_text() == expected_code
     assert image.get_attribute('src').startswith('data:image/gif;base64,')
     png = image.screenshot()
@@ -54,7 +56,8 @@ def check_room_qr(page, expected_link, expected_code, close_with_escape=False):
     else:
         dialog.get_by_role('button', name='关闭', exact=True).click()
     dialog.wait_for(state='hidden')
-    page.wait_for_function("!document.getElementById('room-qr-image').hasAttribute('src')")
+    page.locator('#room-qr-image:not([src])').wait_for(state='attached')
+    print('PASS: actual rendered QR decoded and cleared, viewport', page.viewport_size)
     return decoded[0].text
 
 
