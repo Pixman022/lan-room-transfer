@@ -200,6 +200,7 @@ main { min-height: calc(100vh - 76px); }
   --home-stage-size:clamp(134px,calc(var(--home-orbit-size)*.175),232px);
   --home-core-size:calc(var(--home-stage-size)*.84);
   --home-pill:clamp(58px,7.4svh,70px);
+  --home-device-pill:clamp(34px,4.4svh,42px);
 }
 body:has(#home-screen:not([hidden])) {
   min-height:100svh; padding:0;
@@ -230,18 +231,19 @@ main.app-shell:has(#home-screen:not([hidden])) {
 .orbit-sun {display:none;}
 .home-stack {position:relative; display:flex; flex-direction:column; align-items:center; padding:clamp(104px,16svh,176px) 16px 18px;}
 .home-intro {position:relative; z-index:2; width:min(100%,900px); text-align:center; margin:0 0 clamp(50px,8svh,94px); pointer-events:none;}
-.home-intro h1 {margin:0; font-size:clamp(36px,3.9vw,60px); font-weight:760; line-height:1.18; letter-spacing:-.045em;}
-.home-intro p {margin:13px auto 0; max-width:730px; font-size:clamp(14px,1.1vw,17px); line-height:1.65; color:var(--home-muted); text-wrap:balance;}
+.home-intro h1 {margin:0; font-size:clamp(24px,2.3vw,32px); font-weight:620; line-height:1.18; letter-spacing:-.045em;}
+.home-intro p {margin:13px auto 0; max-width:730px; font-size:clamp(13px,1vw,15px); line-height:1.65; color:var(--home-muted); text-wrap:balance;}
 .entry-panel {display:flex; flex-direction:column; align-items:center; width:100%; padding:0;}
 .entry-device,.entry-room-code {position:relative; z-index:2; display:flex; flex-direction:column; align-items:center; gap:8px; margin:0 0 24px; max-width:100%;}
 .device-pill,.room-code-editor {display:flex; align-items:center; height:var(--home-pill); border-radius:999px; background:var(--home-control); border:1px solid var(--home-border); box-shadow:0 7px 24px rgba(77,67,103,.06); backdrop-filter:blur(18px); -webkit-backdrop-filter:blur(18px);}
-.device-pill {gap:12px; padding:0 12px 0 0; max-width:100%;}
+.device-pill {height:var(--home-device-pill); gap:8px; padding:0 8px 0 0; max-width:100%; box-shadow:0 3px 12px rgba(77,67,103,.035);}
 .entry-avatar {display:flex; align-items:center; margin:0 0 0 -1px; flex:none;}
-#home-device-avatar {width:var(--home-pill); height:var(--home-pill); font-size:0; border:none; border-radius:50%; background:radial-gradient(ellipse at 25% 16%,rgba(255,255,255,.9),transparent 44%),radial-gradient(ellipse at 16% 64%,#e9aa91,transparent 60%),radial-gradient(ellipse at 72% 15%,#f4ddaf,transparent 55%),radial-gradient(ellipse at 76% 78%,#9f94d6,transparent 62%),radial-gradient(circle at 32% 24%,#f8e3d4,#d7b2c8 52%,#847da9 100%); box-shadow:inset 1px 1px 3px rgba(255,255,255,.9),inset -4px -6px 10px rgba(98,77,144,.19),0 6px 16px rgba(116,89,147,.19);}
+#home-device-avatar {width:var(--home-device-pill); height:var(--home-device-pill); font-size:0; border:none; border-radius:50%; background:radial-gradient(ellipse at 25% 16%,rgba(255,255,255,.9),transparent 44%),radial-gradient(ellipse at 16% 64%,#e9aa91,transparent 60%),radial-gradient(ellipse at 72% 15%,#f4ddaf,transparent 55%),radial-gradient(ellipse at 76% 78%,#9f94d6,transparent 62%),radial-gradient(circle at 32% 24%,#f8e3d4,#d7b2c8 52%,#847da9 100%); box-shadow:inset 1px 1px 3px rgba(255,255,255,.9),inset -4px -6px 10px rgba(98,77,144,.19),0 6px 16px rgba(116,89,147,.19);}
 .entry-device .device-name-line {gap:5px; max-width:100%; min-width:0;}
-.entry-device .device-name-text {min-width:1ch; max-width:min(40vw,245px); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-size:clamp(16px,1.4vw,20px); line-height:1.4; letter-spacing:-.035em; font-weight:650; border:0;}
+.entry-device .device-name-text {min-width:1ch; max-width:min(40vw,245px); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-size:clamp(13px,1.05vw,15px); line-height:1.4; letter-spacing:-.015em; font-weight:550; border:0;}
 .entry-device .device-name-text[contenteditable="plaintext-only"] {text-overflow:clip; background:transparent; border-bottom:1px solid var(--home-muted);}
-.entry-device .edit-name-button {color:var(--home-icon); border-radius:50%;}
+.entry-device .edit-name-button {color:var(--home-icon); border-radius:50%; flex:0 0 28px; width:28px; height:28px;}
+.entry-device .edit-name-button svg {width:14px; height:14px;}
 .entry-device-chip,.entry-room-code label {margin:0; padding:0; border:0; background:none; color:var(--home-muted); font-size:13px; font-weight:500; letter-spacing:.04em; line-height:1.35; white-space:nowrap; text-align:center;}
 .room-code-editor {gap:9px; padding:0 15px 0 25px; max-width:calc(100vw - 56px);}
 #room-code-input {min-width:4.35ch; width:4.35ch; max-width:min(58vw,345px); padding:0; background:transparent; color:var(--home-ink); border:0; outline:none; font-size:clamp(28px,4.4vw,39px); font-weight:740; line-height:1.1; letter-spacing:-.025em; font-variant-numeric:tabular-nums; text-align:center;}
@@ -258,7 +260,7 @@ main.app-shell:has(#home-screen:not([hidden])) {
 .orbit-near {--radius:.30; --period:52s; --phase:136deg; --turn:-360deg; --track:rgba(146,146,178,.27);}
 .orbit-inner {--radius:.18; --period:41s; --phase:34deg; --track:rgba(136,136,171,.34);}
 .orbit-revolver {position:absolute; inset:0; transform:rotate(var(--phase)); animation:home-revolve var(--period) linear infinite;}
-.orbit-planet {position:absolute; left:100%; top:50%; width:min(clamp(9px,calc(var(--s)*var(--home-orbit-size)),54px),calc(var(--home-pill)*.48)); aspect-ratio:1; border-radius:50%; transform:translate(-50%,-50%) rotate(calc(-1 * var(--phase))); background:radial-gradient(ellipse at 28% 20%,rgba(255,255,255,.60),transparent 42%),radial-gradient(circle at 30% 26%,var(--planet-light),var(--planet-color) 61%,var(--planet-edge)); box-shadow:0 9px 24px rgba(105,94,139,.13),inset 0 0 0 1px rgba(255,255,255,.32); filter:saturate(.65); animation:home-planet-upright var(--period) linear infinite;}
+.orbit-planet {position:absolute; left:100%; top:50%; width:min(clamp(9px,calc(var(--s)*var(--home-orbit-size)),54px),calc(var(--home-pill)*.48),calc(var(--home-device-pill)*.85)); aspect-ratio:1; border-radius:50%; transform:translate(-50%,-50%) rotate(calc(-1 * var(--phase))); background:radial-gradient(ellipse at 28% 20%,rgba(255,255,255,.60),transparent 42%),radial-gradient(circle at 30% 26%,var(--planet-light),var(--planet-color) 61%,var(--planet-edge)); box-shadow:0 9px 24px rgba(105,94,139,.13),inset 0 0 0 1px rgba(255,255,255,.32); filter:saturate(.65); animation:home-planet-upright var(--period) linear infinite;}
 .orbit-peach {--s:.032;--planet-light:#fff1cf;--planet-color:#efa67f;--planet-edge:#cd765c;}
 .orbit-lilac {--s:.023;--planet-light:#f5eaff;--planet-color:#ad96df;--planet-edge:#7c69be;}
 .orbit-blue {--s:.028;--planet-light:#d9f7ff;--planet-color:#80bce6;--planet-edge:#528cba;}
@@ -298,7 +300,7 @@ html[data-home-theme="dark"] .orbit-near {--track:rgba(187,184,216,.26);}
 html[data-home-theme="dark"] .orbit-inner {--track:rgba(187,184,216,.34);}
 html[data-home-theme="dark"] .orbit-guide::backdrop {background:rgba(9,9,13,.48);}
 @media(max-width:760px) {
-  :root {--home-orbit-size:min(188vw,118svh,820px);--home-pill:52px;}
+  :root {--home-orbit-size:min(188vw,118svh,820px);--home-pill:52px;--home-device-pill:36px;}
   .orbit-header {padding:22px 19px;}
   .orbit-brand {gap:8px;font-size:20px;} .orbit-brand-mark {width:32px;height:32px;}
   .orbit-header-actions {gap:8px;}
@@ -306,9 +308,9 @@ html[data-home-theme="dark"] .orbit-guide::backdrop {background:rgba(9,9,13,.48)
   .orbit-icon {width:35px;height:35px;} .orbit-icon svg {width:19px;height:19px;}
   .home-stack {padding:clamp(105px,16svh,146px) 12px 30px;}
   .home-intro {margin-bottom:clamp(35px,6svh,53px);}
-  .home-intro h1 {font-size:clamp(32px,8vw,42px);}
+  .home-intro h1 {font-size:clamp(24px,6vw,27px);}
   .home-intro p {font-size:13px;max-width:350px;margin-top:9px;}
-  .device-pill {gap:9px;padding-right:8px;}
+  .device-pill {gap:7px;padding-right:7px;}
   .entry-device-chip,.entry-room-code label {font-size:12px;}
   .room-code-editor {padding:0 10px 0 17px;gap:4px;}
   #regenerate-code {width:34px;height:34px;} #regenerate-code svg {width:21px;height:21px;}
@@ -318,7 +320,7 @@ html[data-home-theme="dark"] .orbit-guide::backdrop {background:rgba(9,9,13,.48)
   :root {--home-stage-size:clamp(124px,calc(var(--home-orbit-size)*.16),170px);}
   .home-stack {padding-top:clamp(104px,15svh,130px);padding-bottom:16px;}
   .home-intro {margin-bottom:clamp(34px,6svh,52px);}
-  .home-intro h1 {font-size:clamp(32px,3.9vw,48px);}
+  .home-intro h1 {font-size:clamp(24px,2.3vw,30px);}
   .home-intro p {margin-top:8px;font-size:13px;}
   .entry-device,.entry-room-code {margin-bottom:18px;}
 }

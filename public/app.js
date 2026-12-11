@@ -3695,7 +3695,7 @@ if (document.documentElement && typeof document.querySelectorAll === 'function')
     $('home-language').setAttribute('aria-label', langLabel); $('home-language').title = langLabel;
     $('home-theme').setAttribute('aria-label', themeLabel); $('home-theme').title = themeLabel;
     root.lang = !$('home-screen').hidden && homeEnglish ? 'en' : 'zh-CN';
-    document.title = homeEnglish ? 'Orbit Pair — Connect. Share. Effortlessly.' : 'Orbit Pair — 同频连接，自在分享';
+    document.title = homeEnglish ? 'Orbit Pair — Local network file sharing' : 'Orbit Pair — 局域网文件互传';
     setEntryLoading(Boolean($('enter-room').disabled));
   };
   $('home-language').onclick = () => {

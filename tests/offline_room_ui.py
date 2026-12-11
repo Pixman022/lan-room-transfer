@@ -48,7 +48,7 @@ with sync_playwright() as playwright:
                        s.boxShadow === 'none' && document.documentElement.scrollWidth === innerWidth;
             }"""), 'homepage must have no outer card or horizontal overflow'
         assert_full_bleed_home()
-        # The avatar is flush with the left end of the pill. Both controls have equal heights.
+        # The device is secondary to pairing: flush avatar, visibly smaller control.
         avatar = page.locator('#home-device-avatar').bounding_box()
         pill = page.locator('.device-pill').bounding_box()
         name = page.locator('.entry-device .device-name-line').bounding_box()
@@ -59,7 +59,12 @@ with sync_playwright() as playwright:
         intro = page.locator('.home-intro').bounding_box()
         assert avatar and pill and name and chip and editor and code_label and enter and intro
         assert abs(avatar['height'] - pill['height']) <= 2
-        assert abs(pill['height'] - editor['height']) <= 2
+        assert pill['height'] <= editor['height'] * 0.75
+        assert page.locator('#home-device-label').evaluate('node => parseFloat(getComputedStyle(node).fontSize)') <= 15
+        assert page.locator('.home-intro h1').evaluate('node => parseFloat(getComputedStyle(node).fontSize)') < page.locator('#room-code-input').evaluate('node => parseFloat(getComputedStyle(node).fontSize)')
+        assert page.locator('.home-intro h1').inner_text() == '局域网文件互传'
+        assert '同一局域网' in page.locator('.home-intro p').inner_text()
+        assert page.locator('.orbit-planet').evaluate_all('(nodes) => nodes.every(n => parseFloat(getComputedStyle(n).width) <= parseFloat(getComputedStyle(document.querySelector("#home-device-avatar")).width))')
         assert abs(avatar['x'] - pill['x']) <= 2
         assert avatar['x'] + avatar['width'] <= name['x']
         assert abs(avatar['y'] + avatar['height']/2 - name['y'] - name['height']/2) <= 2
@@ -82,6 +87,8 @@ with sync_playwright() as playwright:
         assert page.locator('#home-guide').is_hidden()
         page.locator('#home-language').click()
         assert page.locator('.entry-room-code label').inner_text() == 'Pairing code'
+        assert page.locator('.home-intro h1').inner_text() == 'Local network file sharing'
+        assert 'same local network' in page.locator('.home-intro p').inner_text()
         assert page.locator('#entry-button-label').inner_text() == 'Enter'
         page.locator('#home-help').click()
         assert page.locator('#home-guide-title').inner_text() == 'How to use'

@@ -1,6 +1,6 @@
 # Orbit Pair — browser P2P file sharing (research POC)
 
-**Connect. Share. Effortlessly.** Use the same pairing code to share files directly between devices without installing an app. Orbit Pair is the proposed user-facing brand; the existing repository, hosted URL, internal room protocol and stored session keys remain compatible. See [brand and homepage](docs/orbit-pair-brand.md).
+**Local network file sharing.** Connect devices to the same local network and use the same pairing code to share files directly without installing an app. Orbit Pair is the proposed user-facing brand; the existing repository, hosted URL, internal room protocol and stored session keys remain compatible. See [brand and homepage](docs/orbit-pair-brand.md).
 
 **Current follow-up:** [2026-12-10 release-hardening work plan](docs/work-plan-2026-12-10.md). The latest dated [field evidence summary](docs/test-matrix.md) supersedes historical acceptance entries. #21 / #26 remain open for saved-receipt provenance; ICE #6 remains deferred.
 

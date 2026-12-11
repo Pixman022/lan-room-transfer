@@ -2582,7 +2582,7 @@ test('orbit pairing view preserves the real controller and uses a flush avatar p
   assert.doesNotMatch(card, /id="device-name"|id="room-device-name"/);
   assert.doesNotMatch(html, /id="entry-button-arrow"/);
   const css = readFileSync(new URL('../public/styles.css', import.meta.url), 'utf8');
-  assert.match(css, /#home-device-avatar\s*\{width:var\(--home-pill\); height:var\(--home-pill\)/);
+  assert.match(css, /#home-device-avatar\s*\{width:var\(--home-device-pill\); height:var\(--home-device-pill\)/);
   assert.match(css, /@keyframes home-breathe/);
 });
 
