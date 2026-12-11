@@ -2551,24 +2551,26 @@ test('room file rows merge receive, transfer progress and saved download without
 });
 
 
-test('room number copy icon replaces online badge and redundant toolbar button', async () => {
+test('room title has a single invite-link copy icon and no redundant number-copy action', async () => {
   const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
   const title = html.match(/<div class="room-title-line">([\s\S]*?)<\/div>/)?.[1] ?? '';
   const actions = html.match(/<div class="room-actions">([\s\S]*?)<\/div>/)?.[1] ?? '';
   assert.match(title, /id="room-name"/);
-  assert.match(title, /id="copy-code"/);
-  assert.match(title, /aria-label="复制配对码"/);
+  assert.match(title, /id="copy-room-link"/);
+  assert.match(title, /aria-label="复制邀请链接"/);
+  assert.equal((title.match(/<button\b/g) ?? []).length, 1);
   assert.doesNotMatch(title, /class="chip ready"|>在线</);
-  assert.doesNotMatch(actions, /id="copy-code"/);
+  assert.doesNotMatch(actions, /id="copy-room-link"/);
   assert.match(actions, /id="leave-room"/);
-  assert.equal((html.match(/id="copy-code"/g) ?? []).length, 1);
+  assert.doesNotMatch(html, /id="copy-code"/);
+  assert.equal((html.match(/id="copy-room-link"/g) ?? []).length, 1);
 
   // Clipboard access is unavailable in this fake browser: existing fallback
-  // must still communicate the room number when the icon is clicked.
+  // must still communicate the invite link when the icon is clicked.
   const t = harness();
   t.state.code = 'ROOM42';
-  await t.elements.get('copy-code').onclick();
-  assert.equal(t.elements.get('feedback').textContent, '配对码：ROOM42');
+  await t.elements.get('copy-room-link').onclick();
+  assert.equal(t.elements.get('feedback').textContent, '邀请链接：https://test.example/#room=ROOM42');
 });
 
 
@@ -2595,10 +2597,10 @@ test('copy and real device rename show one replaceable success toast that auto-h
   const t = harness();
   t.run("navigator.clipboard = {writeText: async value => {window.__copied = value}}");
   t.state.code = 'ROOM42';
-  await t.elements.get('copy-code').onclick();
-  assert.equal(t.run('window.__copied'), 'ROOM42');
+  await t.elements.get('copy-room-link').onclick();
+  assert.equal(t.run('window.__copied'), 'https://test.example/#room=ROOM42');
   assert.equal(t.elements.get('toast').hidden, false);
-  assert.equal(t.elements.get('toast-message').textContent, '配对码已复制');
+  assert.equal(t.elements.get('toast-message').textContent, '邀请链接已复制');
   assert.equal(t.run("document.getElementById('feedback').textContent"), '', 'success does not overwrite permanent feedback');
   const copyTimer = t.run('toastTimer');
   assert.equal(t.timers.get(copyTimer).ms, 2400);
@@ -2628,11 +2630,11 @@ test('copy and real device rename show one replaceable success toast that auto-h
   assert.equal(t.run('toastTimer'), null);
 });
 
-test('clipboard failure keeps room-code fallback without a success toast', async () => {
+test('clipboard failure keeps invite-link fallback without a success toast', async () => {
   const t = harness();
   t.state.code = 'ROOM42';
-  await t.elements.get('copy-code').onclick();
-  assert.equal(t.elements.get('feedback').textContent, '配对码：ROOM42');
+  await t.elements.get('copy-room-link').onclick();
+  assert.equal(t.elements.get('feedback').textContent, '邀请链接：https://test.example/#room=ROOM42');
   assert.equal(t.run("document.getElementById('toast-message').textContent"), '');
   assert.equal(t.run('toastTimer'), null);
 });

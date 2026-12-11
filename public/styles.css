@@ -368,8 +368,8 @@ main.app-shell:has(#room-screen:not([hidden])) {max-width:1240px;padding-inline:
 #room-screen .room-heading-copy {justify-self:center;max-width:min(44vw,420px);}
 #room-screen .room-actions {justify-self:end;width:auto;flex-wrap:nowrap;}
 #room-screen .room-title-line {background:var(--home-code-surface);border-radius:999px;padding:6px 10px 6px 18px;backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);}
-#room-screen .room-title-line h1 {font-size:clamp(23px,2.3vw,32px);font-variant-numeric:tabular-nums;font-weight:740;}
-#room-screen .room-heading-copy > .tiny-label {text-align:center;margin-bottom:6px;}
+#room-screen .room-title-line h1 {font-size:clamp(30px,3.2vw,42px);font-variant-numeric:tabular-nums;font-weight:760;line-height:1.15;}
+#room-screen .room-heading-copy > .tiny-label {text-align:center;margin:5px 0 0;font-size:11px;font-weight:450;color:var(--home-muted);}
 #room-screen .room-actions .quiet-button {border:0;background:var(--home-code-surface);border-radius:999px;padding:10px 20px;}
 #room-screen .room-grid {grid-template-columns:minmax(0,.85fr) minmax(0,1.35fr);gap:22px;}
 #room-screen .stack {min-width:0;gap:16px;}
@@ -391,9 +391,9 @@ main.app-shell:has(#room-screen:not([hidden])) {max-width:1240px;padding-inline:
 #room-screen .device-icon {width:40px;height:40px;font-size:0;border:0;background:var(--tint-lilac);box-shadow:inset 1px 1px 4px rgba(255,255,255,.7),0 6px 12px rgba(100,93,135,.14);}
 #room-screen .device-row .item-info strong {font-size:13px;font-weight:600;}
 #room-screen .device-row .item-info span {font-size:11px;}
-#room-screen .drop-zone {min-height:188px;border:1px dashed var(--line-strong);border-radius:18px;background:var(--home-code-surface);gap:6px;}
-#room-screen .drop-zone:hover,#room-screen .drop-zone.is-dragover {background:var(--tint-lilac);border-color:var(--line-strong);}
-#room-screen .drop-symbol {width:62px;height:62px;margin-bottom:7px;background:radial-gradient(ellipse at 24% 18%,rgba(255,255,255,.95),transparent 50%),radial-gradient(ellipse at 18% 48%,#efb9a2,transparent 63%),radial-gradient(ellipse at 78% 22%,#b6daf0,transparent 58%),radial-gradient(circle at 35% 30%,#f6e6db,#c0b6dc 68%,#9991b9 100%);color:#363143;box-shadow:0 5px 18px rgba(154,137,195,.23),inset 1px 1px 3px rgba(255,255,255,.7);}
+#room-screen .drop-zone {min-height:188px;border:1px dashed var(--line-strong);border-radius:18px;background:transparent;gap:6px;}
+#room-screen .drop-zone:hover,#room-screen .drop-zone.is-dragover {background:rgba(128,128,128,.08);border-color:var(--line-strong);}
+#room-screen .drop-symbol {width:62px;height:62px;margin-bottom:7px;background:rgba(128,128,128,.12);color:var(--text);box-shadow:none;}
 #room-screen .drop-zone strong {font-size:16px;font-weight:620;}
 #room-screen .drop-detail {font-size:12px;}
 #room-screen .sent-files .file-row .item-info {flex:1;min-width:0;}
@@ -406,7 +406,6 @@ main.app-shell:has(#room-screen:not([hidden])) {max-width:1240px;padding-inline:
 #room-screen .diagnostics-panel {background:var(--home-code-surface);border-color:var(--line);}
 html[data-home-theme="dark"] #room-screen .chip.failed {background:rgba(164,77,73,.18);}
 html[data-home-theme="dark"] #room-screen #my-device-avatar,html[data-home-theme="dark"] #room-screen .device-icon {filter:brightness(.88) saturate(.94);}
-html[data-home-theme="dark"] #room-screen .drop-symbol {filter:brightness(.92);}
 @media(max-width:860px) {
   #room-screen .room-grid {grid-template-columns:minmax(0,1fr);gap:16px;}
   #room-screen .device-list {grid-template-columns:repeat(auto-fit,minmax(100px,1fr));}
@@ -421,7 +420,7 @@ html[data-home-theme="dark"] #room-screen .drop-symbol {filter:brightness(.92);}
   #room-screen .room-heading {grid-template-columns:minmax(0,1fr) minmax(0,50%) minmax(0,1fr);gap:6px;padding:12px 0 20px;}
   #room-screen .room-heading-copy {max-width:100%;}
   #room-screen .room-title-line {gap:3px;padding:5px 6px 5px 10px;}
-  #room-screen .room-title-line h1 {font-size:clamp(16px,4.4vw,22px);}
+  #room-screen .room-title-line h1 {font-size:clamp(22px,5.8vw,28px);}
   #room-screen .room-title-line .copy-room-code {width:24px;height:30px;flex:0 0 24px;}
   #room-screen .room-title-line .copy-room-code svg {width:15px;height:15px;}
   #room-screen .identity-main {flex-direction:column;align-items:flex-start;gap:5px;}

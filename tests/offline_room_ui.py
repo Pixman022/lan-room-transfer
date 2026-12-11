@@ -36,7 +36,11 @@ with sync_playwright() as playwright:
         page = browser.new_page(viewport={'width': width, 'height': height}, device_scale_factor=1)
         errors = []
         page.on('pageerror', lambda exc: errors.append(str(exc)))
-        page.set_content(html)
+        # Give the offline document a real, intercepted HTTPS origin so the
+        # invite-link handler can be tested without any external network.
+        page.route('https://samewave.test/', lambda route: route.fulfill(status=200, content_type='text/html', body=html))
+        page.route('https://samewave.test/api/**', lambda route: route.abort())
+        page.goto('https://samewave.test/')
         # The homepage is the viewport, not an inset rounded presentation card.
         def assert_full_bleed_home():
             bounds = page.locator('main.app-shell').bounding_box()
@@ -197,14 +201,23 @@ with sync_playwright() as playwright:
         page.evaluate("feedback('已配对')")
         assert page.locator('#feedback').is_visible()
         assert page.locator('#feedback').inner_text() == '已配对'
-        # The room title owns its copy icon; no redundant online badge or toolbar copy action.
-        assert page.locator('.room-title-line #copy-code').count() == 1
-        assert page.locator('#copy-code').get_attribute('aria-label') == '复制配对码'
+        # A single icon copies the invite URL, not the raw pairing code.
+        assert page.locator('#copy-code').count() == 0
+        assert page.locator('.room-title-line button').count() == 1
         assert page.locator('.room-title-line #copy-room-link').count() == 1
         assert page.locator('#copy-room-link').get_attribute('aria-label') == '复制邀请链接'
         assert page.locator('#copy-room-link').is_visible()
         assert page.locator('.room-title-line .chip').count() == 0
-        assert page.locator('.room-actions #copy-code').count() == 0
+        assert page.locator('.room-actions #copy-room-link').count() == 0
+        code_number = page.locator('#room-name').bounding_box()
+        code_label = page.locator('.room-heading-copy > .tiny-label').bounding_box()
+        assert code_number and code_label and code_label['y'] >= code_number['y'] + code_number['height']
+        assert page.locator('.room-heading-copy > .tiny-label').inner_text() == '配对码'
+        assert page.locator('#room-name').evaluate('node => parseFloat(getComputedStyle(node).fontSize)') >= (22 if width <= 600 else 30)
+        assert page.locator('.room-heading-copy > .tiny-label').evaluate('node => getComputedStyle(node).fontSize') == '11px'
+        assert page.locator('#drop-zone').evaluate('node => getComputedStyle(node).backgroundColor') == 'rgba(0, 0, 0, 0)'
+        assert page.locator('.drop-symbol').evaluate('node => getComputedStyle(node).backgroundImage') == 'none'
+        assert page.locator('.drop-symbol').evaluate('node => getComputedStyle(node).backgroundColor') == 'rgba(128, 128, 128, 0.12)'
         assert page.locator('.room-actions button').count() == 1
         assert page.locator('.room-actions button').inner_text() == '退出'
         assert page.locator('.site-header .brand').inner_text() == 'Samewave'
@@ -240,6 +253,8 @@ with sync_playwright() as playwright:
         assert page.locator('html').get_attribute('data-home-theme') == 'dark'
         assert page.locator('body').evaluate("node => getComputedStyle(node).colorScheme") == 'dark'
         assert page.locator('body').evaluate("node => getComputedStyle(node).backgroundColor") == 'rgb(23, 23, 28)'
+        assert page.locator('.drop-symbol').evaluate('node => getComputedStyle(node).backgroundImage') == 'none'
+        assert page.locator('.drop-symbol').evaluate('node => getComputedStyle(node).backgroundColor') == 'rgba(128, 128, 128, 0.12)'
         assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
         page.screenshot(path=str(ROOT / 'docs' / f'room-{label}-dark.png'), full_page=True)
         page.locator('#room-theme').click()
@@ -250,9 +265,9 @@ with sync_playwright() as playwright:
                 value: {writeText: async text => { window.__copiedRoom = text; }}
             });
         }''')
-        page.locator('#copy-code').click()
-        page.wait_for_function("document.getElementById('toast-message').textContent === '配对码已复制'")
-        assert page.evaluate('window.__copiedRoom') == 'HOME2026'
+        page.locator('#copy-room-link').click()
+        page.wait_for_function("document.getElementById('toast-message').textContent === '邀请链接已复制'")
+        assert page.evaluate('window.__copiedRoom') == 'https://samewave.test/#room=HOME2026'
         assert page.locator('#toast').is_visible()
         assert page.locator('#peer-list .device-row').count() == 0
         assert page.locator('#drop-target').count() == 0

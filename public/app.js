@@ -3616,10 +3616,6 @@ window.addEventListener('storage', event => {
     leaveRoomLocally();
   }
 });
-$('copy-code').onclick = async () => {
-  try { await navigator.clipboard.writeText(state.code); showToast('配对码已复制'); }
-  catch { feedback(`配对码：${state.code}`); }
-};
 $('copy-room-link').onclick = async () => {
   if (!state.code) return;
   let link;
