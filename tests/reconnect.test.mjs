@@ -3743,3 +3743,22 @@ test('stream diagnostics report only bounded numeric storage metrics and confirm
   assert.equal(outcome.stream.saved,true);assert.equal(outcome.stream.cleanupUncertain,false);
   assert.equal(JSON.stringify(outcome).includes('stream.bin'),false);
 });
+
+test('unsettled writer blocks a new stream until actual abort result after recovery',async()=>{
+  const s=await actualStreamPeers({holdWrite:true});
+  const h=s.t.receiver;
+  let finishAbort;
+  s.writable.abort=()=>new Promise(resolve=>{finishAbort=resolve;});
+  assert.equal(s.start(),true);
+  const job=h.state.active,session=job.streamSession;
+  await flushUntil(()=>session.receiver.stats.pendingBytes===SW);
+  h.run('suspendReceivesForSignalRecovery()');
+  assert.equal(h.state.active,null);
+  assert.ok(finishAbort);
+  assert.equal(h.run("Boolean(streamWriterSession)"),true);
+  assert.equal(h.run("streamTarget(state.offers.get('sender:stream-offer'),state.offers.get('sender:stream-offer').files[1])"),null);
+  finishAbort();s.release();
+  await flushUntil(()=>job.streamSession===null);
+  assert.equal(h.run("Boolean(streamWriterSession)"),false);
+  assert.equal(job.recovering,false);
+});

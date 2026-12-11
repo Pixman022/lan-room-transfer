@@ -94,7 +94,7 @@ window.__streamFixtureSetup = async ({size, expected, delegate=false}) => {
     return {createWritable:options=>{openOptions=options;return file.createWritable(options);}};
   };
   const peer={id:'fixture-peer',name:'Fixture',verified:true,ready:true,generation:'test-gen',
-    streamChannelId:'fixture-channel',pc:{connectionState:'connected',iceConnectionState:'connected'},
+    streamChannelId:'fixture-channel',attemptHistory:[],startedAt:Date.now(),pc:{connectionState:'connected',iceConnectionState:'connected'},
     channel:{readyState:'open',ordered:true,bufferedAmount:0}};
   const deliver=message=>receiveChannel(peer,JSON.stringify(message));
   function pump(){

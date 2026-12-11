@@ -3225,6 +3225,7 @@ $('qa-enable').onclick = () => {
   $('qa-panel').hidden = false;
   $('qa-enable').hidden = true;
   $('qa-enable').setAttribute('aria-expanded', 'true');
+  renderRoomFiles();
   qaRender();
   renderDiagnostics();
   feedback('并发验收已开启：请在上方先选择文件并点击“准备接收”');
