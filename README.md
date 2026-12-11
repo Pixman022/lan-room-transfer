@@ -12,7 +12,9 @@ This is a **developer proof of concept**, not a production deployment or a verif
 
 ## Join by room code or link
 
-Use the existing room code, or click the link icon next to the room number to copy a room invitation. Opening the link only fills the input; each device still explicitly clicks Enter Room. The URL fragment contains the room code only, not session credentials, QA/debug options or file information. A room link is not authentication, and the first entrant may create a room if it no longer exists. Share it only with intended participants.
+Use the existing room code, or click the link icon next to the room number to copy a room invitation. Opening the link only fills the input; each device still explicitly clicks Enter Room. The URL fragment contains the room code only, not session credentials, QA/debug options or file information. A room link is not authentication, and the first entrant may create a room if it no longer exists. Share it only with intended participants. The QR icon opens a locally generated code encoding the exact same invitation. Scan it with another device's camera or QR reader, then explicitly enter. The QR encoder is bundled locally; no online QR service or new server-side room data.
+
+For local browser smoke tests, install the test-only dependencies with `pip install 'playwright>=1.55,<2' 'zxing-cpp==3.2.1' Pillow`; the independent decoder verifies rendered QR pixels. The hosted runtime does not install these dependencies.
 
 ## Deploy from your GitHub repository
 

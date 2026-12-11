@@ -205,3 +205,12 @@ main { min-height: calc(100vh - 76px); }
   .room-actions button { flex: 1; }
   .device-list { gap: 4px; }
 }
+
+
+/* Native modal: a square, high-contrast QR with its quiet zone intact. */
+.room-qr-dialog { width: 320px; max-width: calc(100vw - 32px); max-height: calc(100vh - 32px); border: 1px solid var(--line); border-radius: 21px; padding: 24px; background: var(--paper); color: var(--text); text-align: center; box-shadow: var(--shadow); overflow: auto; }
+.room-qr-dialog::backdrop { background: rgba(21, 21, 21, .36); }
+.room-qr-dialog h2 { margin: 0; font-size: 19px; }
+.room-qr-code { font-size: 23px; font-weight: 700; letter-spacing: .035em; margin: 8px 0; overflow-wrap: anywhere; }
+.room-qr-dialog img { display: block; width: 100%; max-width: 264px; aspect-ratio: 1; height: auto; margin: 0 auto; background: white; image-rendering: pixelated; }
+.room-qr-dialog p.small { margin: 10px 0 16px; }

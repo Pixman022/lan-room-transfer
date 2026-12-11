@@ -6,7 +6,11 @@ cross-device file delivery.
 """
 import os
 import hashlib
+from io import BytesIO
 from pathlib import Path
+
+from PIL import Image
+import zxingcpp
 
 from playwright.sync_api import sync_playwright
 
@@ -27,6 +31,34 @@ def rename(page, button, label, name):
     page.wait_for_function(
         '([selector, expected]) => document.querySelector(selector)?.textContent.trim() === expected',
         arg=[label, name], timeout=10000)
+
+
+def check_room_qr(page, expected_link, expected_code, close_with_escape=False):
+    # Verify the actual rendered pixels with an independent QR decoder.
+    with page.expect_response("**/static/vendor/qrcode-generator/qrcode.mjs") as module:
+        page.locator('#show-room-qr').click()
+    assert module.value.status == 200
+    dialog = page.get_by_role('dialog', name='房间二维码')
+    dialog.wait_for()
+    image = dialog.locator('#room-qr-image')
+    # A loaded img is necessary for a decodable screenshot; avoid a
+    # string-eval polling helper around native modal focus transitions.
+    page.locator('#room-qr-image[src^="data:image/gif;base64,"]').wait_for(state='visible')
+    assert dialog.locator('#room-qr-code').inner_text() == expected_code
+    assert image.get_attribute('src').startswith('data:image/gif;base64,')
+    png = image.screenshot()
+    decoded = zxingcpp.read_barcodes(Image.open(BytesIO(png)).convert('RGB'))
+    assert len(decoded) == 1 and decoded[0].text == expected_link, decoded
+    bounds = dialog.bounding_box()
+    assert bounds and bounds['x'] >= 0 and bounds['x'] + bounds['width'] <= page.viewport_size['width']
+    if close_with_escape:
+        page.keyboard.press('Escape')
+    else:
+        dialog.get_by_role('button', name='关闭', exact=True).click()
+    dialog.wait_for(state='hidden')
+    page.locator('#room-qr-image:not([src])').wait_for(state='attached')
+    print('PASS: actual rendered QR decoded and cleared, viewport', page.viewport_size)
+    return decoded[0].text
 
 
 with sync_playwright() as playwright:
@@ -161,7 +193,8 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
     a.wait_for_function("typeof window.__roomLink === 'string'")
     link = a.evaluate("window.__roomLink")
     assert link == ROOT.rstrip('/') + '/#room=HOME2026', link
-    b.goto(link)
+    scan = check_room_qr(a, link, 'HOME2026', close_with_escape=True)
+    b.goto(scan)
     b.wait_for_function("document.getElementById('room-code-input').value==='HOME2026'")
     assert b.locator('#home-screen').is_visible()
     assert b.evaluate('window.__smokeWebSockets.length') == 0
@@ -169,6 +202,8 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
     b.locator('#room-screen').wait_for(state='visible')
     assert b.evaluate('location.hash') == ''
     print('PASS: room link prefill, explicit Enter, no copied session token')
+    check_room_qr(b, link, 'HOME2026')
+    print('PASS: independent QR decoding of desktop/mobile viewport, matching invitation, explicit entry, modal closes')
 
     a.locator('#peer-list').get_by_text('Mobile Phone').wait_for()
     b.locator('#peer-list').get_by_text('Windows Laptop').wait_for()
