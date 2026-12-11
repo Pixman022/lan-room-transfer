@@ -70,7 +70,7 @@ with sync_playwright() as playwright:
         assert 16 <= page.locator('#home-device-label').evaluate('node => parseFloat(getComputedStyle(node).fontSize)') <= 18
         assert page.locator('#edit-home-device-name svg').evaluate('node => parseFloat(getComputedStyle(node).width)') == 18
         assert page.locator('.home-intro h1').evaluate('node => parseFloat(getComputedStyle(node).fontSize)') < page.locator('#room-code-input').evaluate('node => parseFloat(getComputedStyle(node).fontSize)')
-        assert page.locator('.home-intro h1').inner_text() == '同频连接，自在分享'
+        assert page.locator('.home-intro h1').inner_text() == '轻松连接，自在分享'
         assert page.locator('.home-intro p').inner_text() == '仅适用于局域网文件互传，输入相同配对码即可分享，无需安装应用。'
         assert page.locator('.orbit-planet').evaluate_all('(nodes) => nodes.every(n => parseFloat(getComputedStyle(n).width) <= parseFloat(getComputedStyle(document.querySelector("#home-device-avatar")).width))')
         assert abs(avatar['x'] - device['x']) <= 2

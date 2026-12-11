@@ -1,7 +1,7 @@
 # Samewave — proposed brand and interface
 
 - Working display name: **Samewave**. The name expresses devices connecting on the same wavelength and matches the existing headline. Pairing supports multiple devices.
-- Chinese headline: 同频连接，自在分享
+- Chinese headline: 轻松连接，自在分享
 - Chinese supporting line: 仅适用于局域网文件互传，输入相同配对码即可分享，无需安装应用。
 - English headline: Connect. Share. Effortlessly.
 - English supporting line: For local network file sharing only. Use the same pairing code to share files. No app installation needed.
