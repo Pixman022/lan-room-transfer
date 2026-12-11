@@ -57,7 +57,26 @@ jobs:
       - name: Chromium transactional receive prototype (OPFS fixture only)
         run: python tests/stream_receive_browser.py
       - name: Native Chromium RTC bytes and strict application path attempt (same host)
-        run: python tests/native_rtc_browser.py
+        run: |
+          # The preceding lifecycle smoke intentionally exercises many joins.
+          # Isolate the next suite's rate-budget state, never change its limits.
+          PORT=8766 python server.py > "$RUNNER_TEMP/lan-room-rtc.log" 2>&1 &
+          rtc_pid=$!
+          trap 'kill "$rtc_pid" 2>/dev/null || true' EXIT
+          python - <<'PY'
+          import time
+          from urllib.request import urlopen
+          for _ in range(40):
+              try:
+                  with urlopen('http://127.0.0.1:8766/health', timeout=1) as response:
+                      assert response.status == 200
+                  break
+              except Exception:
+                  time.sleep(0.3)
+          else:
+              raise SystemExit('isolated RTC test server did not become healthy')
+          PY
+          LAN_ROOM_TEST_URL=http://127.0.0.1:8766 python -u tests/native_rtc_browser.py
       - name: Upload harmless test screenshots
         if: always()
         uses: actions/upload-artifact@v4

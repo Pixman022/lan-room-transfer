@@ -135,6 +135,7 @@ window.__rtcPickerFixture=async()=>{
   const name='rtc-app-fixture.bin';
   const handle=await root.getFileHandle(name,{create:true});
   window.showSaveFilePicker=async()=>handle;
+  renderRoomFiles();
   window.__rtcSaved=async()=>{
     const saved=await handle.getFile();
     const job=state.jobs.find(j=>j.streamSaved);
@@ -170,7 +171,15 @@ def app_attempt(browser):
         for page in pages:
             page.locator("#room-code-input").fill(code)
             page.locator("#enter-room").click()
-            page.locator("#room-screen").wait_for(state="visible")
+            try:
+                page.locator("#room-screen").wait_for(state="visible", timeout=15000)
+            except PlaywrightTimeout as exc:
+                print("APP_RTC_ENTRY_FAILED", json.dumps({
+                    "feedback": page.locator("#feedback").inner_text(),
+                    "state": page.evaluate("window.__rtcEvidence()"),
+                    "pageErrors": errors,
+                }, ensure_ascii=False))
+                raise AssertionError("actual application did not enter test room") from exc
         for page in pages:
             page.wait_for_function("window.__rtcEvidence().peers.length===1")
         deadline = time.monotonic() + 45
