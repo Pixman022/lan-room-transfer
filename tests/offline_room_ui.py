@@ -253,7 +253,8 @@ with sync_playwright() as playwright:
         # a room cannot claim full connectivity with signalling disconnected.
         assert page.locator('#connection-status').inner_text() == '正在恢复连接'
         assert page.locator('#connection-status').get_attribute('data-state') == 'waiting'
-        assert '可供 2 台设备接收' in page.locator('#sent-files .file-row').inner_text()
+        assert '等待房间连接' in page.locator('#sent-files .file-row').first.inner_text()
+        assert page.locator('#device-count').inner_text() == '在线状态待确认'
         page.locator('#toggle-diagnostics').click()
         assert page.locator('#diagnostics-panel').is_visible()
         # Selected-path details and signal errors add optional diagnostic rows.
@@ -421,7 +422,16 @@ with sync_playwright() as playwright:
         }''')
         retry = page.locator('#incoming-requests').get_by_role('button', name='重试', exact=True)
         assert retry.count() == 1
-        retry.click()
+        # A failed record can be removed independently of a verified Blob.
+        page.once('dialog', lambda dialog: dialog.dismiss())
+        page.get_by_role('button', name='清除记录', exact=True).click()
+        assert page.evaluate('window.__demo.state.jobs.length') == 2
+        page.once('dialog', lambda dialog: dialog.accept())
+        page.get_by_role('button', name='清除记录', exact=True).click()
+        assert page.evaluate('window.__demo.state.jobs.length') == 1
+        assert page.locator('#request-count').inner_text() == '2 个文件'
+        assert page.locator('#incoming-requests a.download-link[download="Design.pdf"]').count() == 1
+        page.locator('#incoming-requests').get_by_role('button', name='接收', exact=True).click()
         assert page.evaluate('window.__demo.state.jobs.length') == 2
         assert page.locator('#incoming-requests .job-row').count() == 2
 

@@ -2485,7 +2485,7 @@ test('top status dot distinguishes offline, room-only, partial, waiting and full
   t.state.peers.set('second', {ready: false});
   t.run('updateConnectionSummary()');
   assert.equal(status.dataset.state, 'waiting', 'one ready peer must not claim full readiness');
-  assert.equal(status.textContent, '部分设备已连接');
+  assert.equal(status.textContent, '部分设备可直传');
   t.state.peers.get('second').ready = true;
   t.run('updateConnectionSummary()');
   assert.equal(status.dataset.state, 'ready');
@@ -3904,4 +3904,73 @@ test('mirror uses owner speed, expires stale samples and owner takeover ignores 
   assert.equal(t.run('receiveRateText(state.active)'),'等待进度同步');
   t.run('mirroredRoom=null');
   assert.equal(t.run('receiveRateText(state.active)'),'正在估算速度…');
+});
+
+
+test('clear terminal receive records without deleting saved disk data or active/recovering jobs',()=>{
+  const t=harness({compactDom:true});
+  t.run("state.code='5832';ownerRoomChannel={code:state.code,channel:{postMessage(m){window.messages.push(m)}}};window.messages=[]");
+  const make=(id,status,more={})=>({peerId:'p',offerId:'o',fileId:id,name:id+'.bin',size:5,received:5,url:null,chunks:[],status,...more});
+  const saved=make('saved','校验通过，已保存到设备',{streamMode:true,streamSaved:true});
+  const failed=make('failed','失败：文件校验失败');
+  const cancelled=make('cancelled','已取消');
+  const offline=make('offline','发送设备已离线');
+  const active=make('active','传输中');
+  const queued=make('queued','排队中');
+  const recovering=make('recovering','失败：旧状态',{recovering:true});
+  const writing=make('writing','失败：等待清理',{streamMode:true,streamSession:{}});
+  const cached=make('cached','校验通过，点击保存',{url:'blob:keep',blob:new Blob(['hello'])});
+  const withdrawn=make('withdrawn','已撤回');
+  const jobs=[saved,failed,cancelled,offline,active,queued,recovering,writing,cached,withdrawn];
+  t.state.jobs.push(...jobs);t.state.active=active;t.state.queue.push(queued);
+  const offer={peerId:'p',offerId:'o',files:[saved,failed,cancelled,active,queued,cached].map(j=>({
+    id:j.fileId,name:j.name,size:j.size,status:j===saved||j===cached?'complete':j===failed||j===cancelled?'failed':'queued'}))};
+  t.state.offers.set('p:o',offer);
+  for(const job of [active,queued,recovering,writing,cached]) {
+    t.state.testJob=job;t.run('clearReceiveRecord(state.testJob)');
+    assert.ok(t.state.jobs.includes(job),job.fileId);
+  }
+  for(const job of [saved,failed,cancelled,offline,withdrawn]) {
+    t.state.testJob=job;t.run('clearReceiveRecord(state.testJob)');
+    assert.equal(t.state.jobs.includes(job),false,job.fileId);
+  }
+  assert.deepEqual(offer.files.slice(0,3).map(f=>f.status),['pending','pending','pending']);
+  assert.equal(t.state.active,active);
+  assert.equal(t.state.queue[0],queued);
+  assert.equal(cached.url,'blob:keep');
+  assert.deepEqual(t.revokedUrls,[]);
+  assert.equal(t.elements.get('request-count').textContent,'6 个文件 · 2 条历史');
+  assert.equal(t.run("window.messages.filter(m=>m.type==='handoff'&&m.releasedJobKey).length"),5);
+  assert.equal(t.run("window.messages.filter(m=>m.type==='snapshot').at(-1).view.jobs.length"),5);
+});
+test('mirror terminal clear delegates and removes history before immediate takeover',()=>{
+  const t=harness();
+  t.run(`window.messages=[]; mirroredRoom={
+    code:'5832',session:{id:'member',token:'token'},sources:new Map(),savedBlobs:new Map(),savedUrls:new Map(),
+    channel:{postMessage(m){window.messages.push(m)},close(){}}
+  }; applyMirroredView({
+    code:'5832',name:'Amber Fox',connected:true,roomEntry:'joined',
+    peers:[],ownOffers:[],offers:[],jobs:[{peerId:'p',offerId:'o',fileId:'f',name:'done.bin',size:5,received:5,
+      status:'校验通过，已保存到设备',streamMode:true,streamSaved:true,url:null}],
+    diagnostics:{},feedback:'',feedbackError:false
+  })`);
+  t.run('clearReceiveRecord(state.jobs[0])');
+  assert.equal(t.run('window.messages[0].action.kind'),'clear-receive-record');
+  assert.equal(t.state.jobs.length,1);
+  t.run(`updateMirrorResources(mirroredRoom,{session:{id:'member',token:'token'},sources:[],
+    saved:[],releasedJobKey:'p:o:f'})`);
+  assert.equal(t.state.jobs.length,0);
+  assert.equal(t.run('mirroredRoom.view.jobs.length'),0);
+  t.run('promoteMirroredRoom(mirroredRoom)');
+  assert.equal(t.state.jobs.length,0);
+  assert.equal(t.elements.get('request-count').textContent,'0 个文件');
+});
+test('presence counts distinguish signalling recovery from ready peer flags',()=>{
+  const t=harness();
+  t.run("showRoom(true);state.ws={readyState:1};state.generation='gen';state.peers.set('p',{id:'p',name:'P',ready:true,attemptHistory:[],pc:new RTCPeerConnection(),startedAt:Date.now()});state.peers.set('q',{id:'q',name:'Q',ready:false,reason:'正在建立连接',attemptHistory:[],pc:new RTCPeerConnection(),startedAt:Date.now()});renderPeers()");
+  assert.equal(t.elements.get('device-count').textContent,'2 台在线 · 1 台可直传');
+  assert.equal(t.elements.get('connection-status').textContent,'部分设备可直传');
+  t.run('state.ws.readyState=3;renderPeers()');
+  assert.equal(t.elements.get('device-count').textContent,'在线状态待确认');
+  assert.equal(t.elements.get('connection-status').textContent,'正在恢复连接');
 });
