@@ -56,6 +56,8 @@ jobs:
         run: python tests/browser_smoke.py
       - name: Chromium transactional receive prototype (OPFS fixture only)
         run: python tests/stream_receive_browser.py
+      - name: Native Chromium RTC bytes and strict application path attempt (same host)
+        run: python tests/native_rtc_browser.py
       - name: Upload harmless test screenshots
         if: always()
         uses: actions/upload-artifact@v4
@@ -73,4 +75,46 @@ jobs:
         run: |
           if [ -f "$RUNNER_TEMP/lan-room-server.pid" ]; then
             kill "$(cat "$RUNNER_TEMP/lan-room-server.pid")" || true
+          fi
+
+  browser-compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [firefox, webkit]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install browser compatibility harness
+        run: |
+          pip install -r requirements.txt 'playwright>=1.55,<2'
+          python -m playwright install --with-deps ${{ matrix.browser }}
+      - name: Start local signalling server
+        run: |
+          python server.py > "$RUNNER_TEMP/lan-room-compat.log" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/lan-room-compat.pid"
+          python - <<'PY'
+          import time
+          from urllib.request import urlopen
+          for _ in range(40):
+              try:
+                  with urlopen('http://127.0.0.1:8765/health', timeout=1) as response:
+                      assert response.status == 200
+                  break
+              except Exception:
+                  time.sleep(0.3)
+          else:
+              raise SystemExit('local test server did not become healthy')
+          PY
+      - name: Actual browser ordinary Receive and Save (synthetic frames)
+        run: python tests/browser_receive_compat.py ${{ matrix.browser }}
+      - name: Stop local server
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/lan-room-compat.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/lan-room-compat.pid")" || true
           fi

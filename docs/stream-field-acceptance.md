@@ -27,3 +27,7 @@ Get-FileHash -Algorithm SHA256 -LiteralPath 'C:\test\source.bin','C:\test\receiv
 For macOS use shasum -a 256; Linux use sha256sum. Compare exact bytes and digests; a UI success label alone is not sufficient.
 
 Do not close B02/B03/B04 or issue #21/#26 based solely on automated runs. Cross-browser physical, mobile, background/lock, network handover, actual 0-byte save and previously missing provenance remain open. ICE issue #6 remains deferred.
+
+## Automated browser evidence boundaries
+
+Native Chromium RTCDataChannel test transfers synthetic bytes over real same-host SCTP/DTLS with production framing, credit, checksum and OPFS writer helpers. It does not grant app path permission. A separate actual app signalling/path attempt uses unmodified policy and only tests payload if both endpoints report verified ready; APP_RTC_BLOCKED is not success. Firefox/WebKit CI tests real browser downloads through the actual receive controller with synthetic peer/frames and unavailable picker; this is neither Safari/iOS physical-device acceptance nor real Firefox/WebKit ICE verification. Retain S01-S07 as physical release gates.
