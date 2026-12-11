@@ -410,6 +410,11 @@ class WebSocketAdmissionTests(AioHTTPTestCase):
             self.assertEqual(after["id"],before["id"])
             self.assertNotEqual(after["generation"],before["generation"])
             for other in sockets[1:]:
+                # Resume always announces the previous generation offline
+                # before publishing the replacement, even if the old socket
+                # was already closed. The duplicate old notice is idempotent.
+                self.assertEqual(await other.receive_json(timeout=2),
+                    {"type":"peer-offline","id":before["id"],"generation":before["generation"]})
                 online=await other.receive_json(timeout=2)
                 self.assertEqual(online["type"],"peer-online")
                 self.assertEqual(online["generation"],after["generation"])
