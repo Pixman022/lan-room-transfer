@@ -3918,7 +3918,7 @@ test('clear terminal receive records without deleting saved disk data or active/
   const active=make('active','传输中');
   const queued=make('queued','排队中');
   const recovering=make('recovering','失败：旧状态',{recovering:true});
-  const writing=make('writing','失败：等待清理',{streamMode:true,streamSession:{}});
+  const writing=make('writing','失败：等待清理',{streamMode:true,streamSession:{receiver:{stats:{written:0,peakPending:0}}}});
   const cached=make('cached','校验通过，点击保存',{url:'blob:keep',blob:new Blob(['hello'])});
   const withdrawn=make('withdrawn','已撤回');
   const jobs=[saved,failed,cancelled,offline,active,queued,recovering,writing,cached,withdrawn];

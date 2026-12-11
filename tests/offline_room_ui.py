@@ -217,7 +217,8 @@ with sync_playwright() as playwright:
         assert page.evaluate('window.__messages.length') == 0
         assert page.locator('#sent-files .file-row').count() == 1
         assert page.locator('#sent-files .file-row button').inner_text() == '移除'
-        assert '等待设备直连' in page.locator('#sent-files .file-row').inner_text()
+        assert '等待房间连接' in page.locator('#sent-files .file-row').inner_text()
+        assert page.locator('#shared-count').inner_text() == '1 个文件'
 
         # Verify all ready devices get the existing catalog, but unready ones do not.
         page.evaluate('''() => {
