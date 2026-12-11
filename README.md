@@ -63,9 +63,8 @@ For actual two-device testing, deploy the app + signalling server behind a **tru
 
 ## Optional coordinated three-device QA test (hidden in normal mode)
 
-To test **real concurrent file bytes with one human operating A/B/C**, open the normal
-`https://lan-room-transfer.onrender.com/` on all three browsers and click **并发验收** in each room's **其他设备** toolbar. The **并发验收 · 同步接收** panel opens near the top of the room. Alternatively the explicitly opt-in URL
-`https://lan-room-transfer.onrender.com/?qa=1` opens the same panel directly. Ordinary browsing never starts a transfer automatically: activating the panel is a local opt-in, followed by explicit file selection and **准备接收**. This is a temporary QA aid, not the normal product transfer flow.
+To test **real concurrent file bytes with one human operating A/B/C**, open the explicitly opt-in URL
+`https://lan-room-transfer.onrender.com/?qa=1` on all three browsers before joining the room. The **并发验收 · 同步接收** panel opens near the top of the transport-owning tab. The ordinary room has no QA enable button; ordinary join and invitation links do not enable it. QA never starts a transfer automatically: select a file and click **准备接收** first. This is a temporary QA aid, not the normal product transfer flow.
 
 1. A, B and C enter the **same room**, and verify A↔B and A↔C have `canTransfer:true` in ordinary diagnostics. Keep all three tabs **foreground**: mobile/browser background throttling can delay timers.
 2. **Before starting:** A shares `A_primary_64MiB.bin` or a smaller test file; B shares `B_reply_32MiB.bin` or a smaller test file. B and C must see A's file; A must see B's file.
@@ -196,3 +195,5 @@ During an active receive, the file row shows a smoothed receiver-side rate and a
 ### File list and record cleanup
 
 Shared-file counts exclude retained records from withdrawn/offline sources, which are counted separately. The share panel lists this device's files, not cloud uploads. The peer list distinguishes room presence from verified direct transfer readiness; presence is unconfirmed during signalling recovery. Finished streaming, failed, cancelled and withdrawn/offline receive records can be cleared explicitly; active, queued, recovering and unsettled writer jobs cannot. Ordinary verified Blob downloads retain the existing explicit cache-release confirmation. Cleanup never deletes the user's saved local file or withdraws a sender's share, and mirrors receive the authoritative removal before takeover.
+
+Ordinary Diagnostics displays a compact localized connection summary; Copy still exports structured redacted ICE/transfer counters. QA mode adds detailed on-screen evidence and relative receive windows with fixed status/failure codes. Normal mirror diagnostics omit QA windows. Full debug mode retains raw evidence locally and requires confirmation before exporting because it can contain credentials, addresses and filenames; do not publish it. The prototype warning and physical release gates remain in force.

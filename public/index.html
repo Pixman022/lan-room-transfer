@@ -80,7 +80,7 @@
       </div>
       <section id="qa-panel" class="panel qa-panel" hidden>
         <div class="section-heading"><h2>并发验收 · 同步接收</h2><span class="muted small">仅 QA 模式</span></div>
-        <p class="muted small">A、B、C 分别选择本机要接收的文件并点击“准备接收”。全部准备好后，只在 A 点击一次“同步开始”。传输仍通过原有 P2P 安全验证。</p>
+        <p class="muted small">各设备先准备接收，再由 A 发起同步开始。仍需通过 P2P 安全验证。</p>
         <label for="qa-file">本机将接收的文件</label>
         <select id="qa-file" aria-label="选择本机准备接收的文件"></select>
         <div class="qa-actions">
@@ -93,7 +93,7 @@
 
       <div class="room-grid">
         <section class="panel peer-panel">
-          <div class="section-heading"><h2>其他设备</h2><div class="section-tools"><span class="muted small" id="device-count">0 台</span><button class="text-button" id="qa-enable" type="button" aria-controls="qa-panel" aria-expanded="false">并发验收</button><button class="text-button" id="toggle-diagnostics" type="button" aria-expanded="false" aria-controls="diagnostics-panel">诊断</button></div></div>
+          <div class="section-heading"><h2>其他设备</h2><div class="section-tools"><span class="muted small" id="device-count">0 台</span><button class="text-button" id="toggle-diagnostics" type="button" aria-expanded="false" aria-controls="diagnostics-panel">诊断</button></div></div>
           <div class="device-list" id="peer-list"></div>
           <div class="diagnostics-panel" id="diagnostics-panel" hidden>
             <div class="diagnostics-content" id="diagnostics-content"></div>

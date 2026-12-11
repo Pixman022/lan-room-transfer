@@ -32,7 +32,7 @@ with sync_playwright() as playwright:
     if binary:
         options['executable_path'] = binary
     browser = playwright.chromium.launch(**options)
-    for width, height, label in [(1300, 900, 'desktop'), (390, 844, 'mobile')]:
+    for width, height, label in [(1300, 900, 'desktop'), (390, 844, 'mobile'), (320, 720, 'narrow-mobile')]:
         page = browser.new_page(viewport={'width': width, 'height': height}, device_scale_factor=1)
         errors = []
         page.on('pageerror', lambda exc: errors.append(str(exc)))
@@ -209,6 +209,8 @@ with sync_playwright() as playwright:
         assert page.locator('#connection-status').inner_text() == '正在恢复连接'
         assert page.locator('#connection-status').get_attribute('data-state') == 'waiting'
         assert page.locator('#toggle-diagnostics').count() == 1
+        assert page.locator('#qa-enable').count() == 0
+        assert page.locator('#qa-panel').is_hidden()
         # A file can be shared before another device arrives.
         with page.expect_file_chooser() as chooser:
             page.locator('#drop-zone').click()
@@ -258,9 +260,14 @@ with sync_playwright() as playwright:
         assert page.locator('#device-count').inner_text() == '在线状态待确认'
         page.locator('#toggle-diagnostics').click()
         assert page.locator('#diagnostics-panel').is_visible()
-        # Selected-path details and signal errors add optional diagnostic rows.
-        assert page.locator('#diagnostics-content .diagnostic-line').count() >= 14
-        assert '设备：3' in page.locator('#diagnostics-panel').inner_text()
+        # Ordinary diagnostics show a compact localized summary, not ICE
+        # jargon. Detailed redacted data remains available via Copy.
+        summary = page.locator('#diagnostics-content').inner_text()
+        assert 3 <= page.locator('#diagnostics-content .diagnostic-line').count() <= 5
+        assert '设备在线状态待确认' in summary
+        assert '协商记录：' not in summary and '文件请求 发/收' not in summary
+        assert page.locator('#copy-diagnostics').inner_text() == '复制诊断'
+        assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
         page.locator('#toggle-diagnostics').click()
         assert page.locator('#diagnostics-panel').is_hidden()
         assert page.locator('#peer-list .device-icon').first.inner_text() == '🐻'

@@ -541,21 +541,23 @@ test('three peers: concurrent independent receivers and a second uploader never 
   assert.equal(clients.B.state.peers.get('A').transferEvents['request-file:received'],1);
 });
 
-test('QA entry is visible from a normal room, opens the local test panel and enables QA diagnostics', async () => {
+test('QA controls require explicit URL opt-in and are absent from normal room', async () => {
+  const html=readFileSync(new URL('../public/index.html',import.meta.url),'utf8');
+  assert.doesNotMatch(html,/id="qa-enable"/);
   const t=harness();
   t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
   await join(t,t.FakeWebSocket.sockets[0]);
-  assert.equal(t.run('QA_MODE'),false,'regular rooms stay in normal mode until explicitly enabled');
+  assert.equal(t.run('QA_MODE'),false);
   assert.equal(t.elements.get('qa-panel').hidden,true);
-  assert.notEqual(t.elements.get('qa-enable').hidden,true,'room has a discoverable QA entry');
   assert.equal(Object.hasOwn(t.run('diagnosticsSnapshot()'),'qa'),false);
-  t.run('document.getElementById("qa-enable").onclick()');
-  assert.equal(t.run('QA_MODE'),true);
-  assert.equal(t.elements.get('qa-panel').hidden,false,'one click exposes the QA panel');
-  assert.equal(t.elements.get('qa-enable').hidden,true,'the entry is hidden once activated');
-  assert.equal(t.run('diagnosticsSnapshot().qa.enabled'),true);
-  assert.equal(t.run('diagnosticsSnapshot().qa.armed'),false);
-  assert.equal(t.state.jobs.length,0,'enabling QA never starts a receive without arming');
+  const qa=harness({qa:true});
+  qa.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  await join(qa,qa.FakeWebSocket.sockets[0]);
+  assert.equal(qa.run('QA_MODE'),true);
+  assert.equal(qa.elements.get('qa-panel').hidden,false);
+  assert.equal(qa.run('diagnosticsSnapshot().qa.enabled'),true);
+  assert.equal(qa.run('diagnosticsSnapshot().qa.armed'),false);
+  assert.equal(qa.state.jobs.length,0);
 });
 
 test('MULTI-03 QA: three locally armed browsers start their existing receive jobs from one P2P trigger', async () => {
@@ -567,8 +569,6 @@ test('MULTI-03 QA: three locally armed browsers start their existing receive job
     assert.equal(clients[id].run('QA_MODE'),true);
     assert.equal(clients[id].elements.get('qa-panel').hidden,false,
       'QA controls appear only when explicitly enabled');
-    assert.equal(clients[id].elements.get('qa-enable').hidden,true,
-      'URL enabled QA should not show another entry');
   }
   async function link(leftId,rightId) {
     const left=clients[leftId],right=clients[rightId];
@@ -3973,4 +3973,42 @@ test('presence counts distinguish signalling recovery from ready peer flags',()=
   t.run('state.ws.readyState=3;renderPeers()');
   assert.equal(t.elements.get('device-count').textContent,'在线状态待确认');
   assert.equal(t.elements.get('connection-status').textContent,'正在恢复连接');
+});
+
+
+test('ordinary and QA diagnostics use fixed statuses instead of arbitrary error text',async()=>{
+  const t=harness({qa:true});
+  t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  await join(t,t.FakeWebSocket.sockets[0]);
+  await t.run('createPeer("phone","Phone",true,"gen-phone")');
+  const secret='private-file.bin token=private-token ipv6=fd12:3456::9 candidate=private.local';
+  t.state.peers.get('phone').reason='路径检查失败：'+secret;
+  t.state.jobs.push({peerId:'phone',offerId:'o',fileId:'f',name:'private-file.bin',size:1,
+    received:0,status:'失败：'+secret,qaTriggerAt:10});
+  t.run('recordSignalError('+JSON.stringify(secret)+')');
+  const summary=t.run('diagnosticsSnapshot()');
+  assert.equal(summary.lastSignalError,'信令处理失败');
+  assert.equal(summary.peers[0].reason,'直连检查未通过');
+  assert.equal(summary.qa.receiveWindows[0].status,'failed');
+  assert.equal(summary.qa.receiveWindows[0].failure,'other-failure');
+  for(const value of ['private-file.bin','private-token','fd12:3456::9','private.local']) {
+    assert.ok(!JSON.stringify(await t.run('buildDiagnosticsReport()')).includes(value),value);
+  }
+});
+test('normal mirror omits owner QA timing diagnostics',()=>{
+  const t=harness();
+  t.run("mirroredRoom={view:{diagnostics:{signal:'connected',qa:{enabled:true,receiveWindows:[{sizeBytes:7}]},peerCount:0}},lastUpdate:Date.now(),stale:false}");
+  const report=t.run('diagnosticsSnapshot()');
+  assert.equal(report.qa,undefined);
+  assert.equal(t.run('mirroredRoom.view.diagnostics.qa.enabled'),true);
+});
+test('full debug export requires explicit confirmation without affecting normal copy',async()=>{
+  const t=harness({debug:true});
+  t.run("window.confirmations=0;window.copied=null;confirm=()=>{window.confirmations++;return false};navigator.clipboard={writeText:async text=>{window.copied=text}}");
+  await t.elements.get('copy-diagnostics').handlers.click[0]();
+  assert.equal(t.run('window.confirmations'),1);
+  assert.equal(t.run('window.copied'),null);
+  t.run('confirm=()=>true');
+  await t.elements.get('copy-diagnostics').handlers.click[0]();
+  assert.equal(JSON.parse(t.run('window.copied')).fullDebug,true);
 });

@@ -51,7 +51,7 @@ function noteSignalTransition(event, value) {
 }
 const TRANSFER_IDLE_MS = 30000;
 const FULL_DEBUG = /(?:^|[?&])debug=1(?:&|$)/.test(location.search || '');
-let QA_MODE = /(?:^|[?&])qa=1(?:&|$)/.test(location.search || '');
+const QA_MODE = /(?:^|[?&])qa=1(?:&|$)/.test(location.search || '');
 const QA_START_DELAY_MS = 6000;
 let qaArmed = null;
 let qaTimer = null;
@@ -355,7 +355,6 @@ function applyMirroredView(view) {
   renderDiagnostics();
   updateMirrorControls();
   $('qa-panel').hidden = true;
-  $('qa-enable').hidden = true;
   feedback(view.feedback || '房间信息已同步', view.feedbackError);
 }
 function closeMirroredRoom() {
@@ -370,7 +369,6 @@ function closeMirroredRoom() {
   try { sessionStorage.removeItem('lan-room-mirror-code'); }
   catch { /* Storage may be blocked. */ }
   $('qa-panel').hidden = !QA_MODE;
-  $('qa-enable').hidden = QA_MODE;
   mirroredRoom = null;
   state.code = ''; state.generation = ''; state.lastRoomEntry = null;
   state.id = ''; state.token = '';
@@ -463,7 +461,6 @@ function promoteMirroredRoom(mirror) {
   catch { /* Storage may be blocked. */ }
   updateMirrorControls();
   $('qa-panel').hidden = !QA_MODE;
-  $('qa-enable').hidden = QA_MODE;
   showRoom(true);
   $('room-name').textContent = mirror.code;
   renderPeers(); renderSentFiles(); renderRoomFiles();
@@ -865,8 +862,9 @@ function orderedMessageHandler(handler, reportError) {
 function recordSignalError(message) {
   trace('signaling.error', { message });
   state.signalErrors += 1;
-  state.lastSignalError = String(message || '信令错误')
-    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, '[IP]').slice(0, 160);
+  // Browser exception text can contain addresses, SDP or session data.
+  // Keep the event count, not the arbitrary message, in ordinary reports.
+  state.lastSignalError = '信令处理失败';
   renderDiagnostics();
 }
 function stopReconnect() {
@@ -2830,6 +2828,16 @@ function peerDisplayName(peer) {
   // discriminator only when the same name is shown more than once.
   return sameName > 1 ? `${peer.name} · ${peer.id.slice(-4)}` : peer.name;
 }
+// Fixed, user-facing readiness labels; never echo browser exception text
+// or candidate addresses in ordinary diagnostics or the peer subtitle.
+function peerReadinessText(peer) {
+  if (peer.ready) return '可直传';
+  const reason = String(peer.reason || '');
+  if (reason.startsWith('拒绝传输') || reason.startsWith('路径检查失败')) return '直连检查未通过';
+  if (peer.exhaustedAt || reason.startsWith('直连多次尝试未成功')) return '直连暂不可用';
+  if (peer.readyAt != null || /重新协商|已断开|重新连接/.test(reason)) return '正在恢复直连';
+  return '等待直连';
+}
 function renderPeers() {
   scheduleRoomView();
   const list = $('peer-list');
@@ -2845,7 +2853,7 @@ function renderPeers() {
     row.append(elem('div', 'device-icon', deviceAvatar(peer.name)));
     const info = elem('div', 'item-info');
     info.append(elem('strong', '', peerDisplayName(peer)), elem('span', '', !present
-      ? '在线状态待确认' : peer.ready ? '可直传' : `在线 · ${peer.reason || '等待直连'}`));
+      ? '在线状态待确认' : peer.ready ? '可直传' : `在线 · ${peerReadinessText(peer)}`));
     row.append(info);
     list.append(row);
   }
@@ -2874,7 +2882,9 @@ function receiveJobOutcome(job) {
   const failure = receiveFailureCode(job);
   return {
     phase: job.streamSaved ? 'saved' : job.url ? 'verified' : failure ? 'failed'
-      : job.cancelled ? 'cancelled' : job.recovering ? 'recovering'
+      : job.cancelled || status === '已取消' ? 'cancelled'
+      : status === '已撤回' ? 'withdrawn' : status === '发送设备已离线' ? 'offline'
+      : job.recovering ? 'recovering'
       : status === '校验中' ? 'checking'
       : status === '传输中' ? 'receiving' : 'waiting',
     failure,
@@ -2890,9 +2900,12 @@ function receiveJobOutcome(job) {
 }
 function diagnosticsSnapshot() {
   if (mirroredRoom?.view?.diagnostics) {
-    return mirrorActionsUnavailable()
-      ? { ...mirroredRoom.view.diagnostics, signal: 'unknown' }
-      : mirroredRoom.view.diagnostics;
+    const summary = {...mirroredRoom.view.diagnostics};
+    // QA timing details are local opt-in, even if a normal tab mirrors a
+    // QA-enabled transport owner.
+    if (!QA_MODE) delete summary.qa;
+    if (mirrorActionsUnavailable()) summary.signal = 'unknown';
+    return summary;
   }
   return {
     signal: state.ws?.readyState === WebSocket.OPEN ? 'connected' : 'disconnected',
@@ -2919,7 +2932,8 @@ function diagnosticsSnapshot() {
       // Relative time to the locally received P2P start notification;
       // filename, member ID, room code and address are intentionally omitted.
       receiveWindows: state.jobs.filter(job => job.qaTriggerAt !== undefined).slice(-6).map(job => ({
-        sizeBytes: job.size, status: job.status,
+        sizeBytes: job.size, status: receiveJobOutcome(job).phase,
+        failure: receiveFailureCode(job),
         firstByteAfterTriggerMs: job.wireFirstByteAt === undefined ? null
           : job.wireFirstByteAt - job.qaTriggerAt,
         lastByteAfterTriggerMs: job.wireLastByteAt === undefined ? null
@@ -3006,8 +3020,9 @@ function diagnosticsSnapshot() {
           : state.active.status === '传输中' ? 'receiving'
           : 'other',
       },
-      // Do not copy room codes, member names, IP addresses or file names.
-      reason: String(peer.reason ?? '').replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, '[IP]').slice(0, 180),
+      // Fixed status, not arbitrary exception/error text. Structured route
+      // codes and ICE counters above retain the troubleshooting evidence.
+      reason: peerReadinessText(peer),
     })),
   };
 }
@@ -3142,11 +3157,24 @@ function renderDiagnostics() {
   const data = diagnosticsSnapshot();
   const root = $('diagnostics-content');
   root.replaceChildren();
+  const current = roomPresenceConfirmed();
+  const full = FULL_DEBUG && !mirroredRoom;
+  $('copy-diagnostics').textContent = full ? '复制完整诊断' : '复制诊断';
   if (mirrorActionsUnavailable()) {
-    root.append(elem('p', 'diagnostic-line', '原标签页已停止同步；以下为最后一次收到的诊断数据'));
+    root.append(elem('p','diagnostic-line','标签页同步中断，连接状态待确认'));
   }
-  const header = elem('p', 'diagnostic-line', data.peerCount ? `设备：${data.peerCount} · 可传：${data.peers.filter(peer => peer.canTransfer).length}` : '尚无其他设备');
-  root.append(header);
+  const roomEntry = ({created:'已创建',joined:'已加入',resumed:'已恢复'})[data.roomEntry] || '未进入';
+  root.append(elem('p','diagnostic-line', `房间连接：${data.signal === 'unknown' ? '待确认' : current ? '已连接' : '未就绪'} · 房间状态：${roomEntry}`));
+  root.append(elem('p','diagnostic-line',current
+    ? `在线设备：${data.peerCount} 台 · 可直传：${data.peers.filter(peer=>peer.canTransfer).length} 台`
+    : '设备在线状态待确认'));
+  if (data.signalErrors || data.signalKeepalive.timeouts) {
+    root.append(elem('p','diagnostic-line',`连接异常：${data.signalErrors} 次 · 心跳超时：${data.signalKeepalive.timeouts} 次`));
+  }
+  root.append(elem('p','diagnostic-line',full
+    ? '完整调试报告含房间凭据、网络地址及文件名，请勿公开分享。'
+    : '如遇连接或接收问题，可复制脱敏诊断。'));
+  if (!QA_MODE && !FULL_DEBUG) return;
   root.append(elem('p', 'diagnostic-line',
     `信令：${data.signal} · 房间进入：${data.roomEntry || '未进入'} · 心跳响应 ${data.signalKeepalive.acksReceived}/${data.signalKeepalive.sent} · 超时 ${data.signalKeepalive.timeouts} · 断开 ${data.signalKeepalive.disconnects} · 自动重连 ${data.signalKeepalive.reconnectsScheduled}`));
   if (data.signalErrors) {
@@ -3176,7 +3204,10 @@ $('toggle-diagnostics').addEventListener('click', () => {
   renderDiagnostics();
 });
 $('copy-diagnostics').addEventListener('click', async () => {
-  const report = JSON.stringify(await buildDiagnosticsReport(), null, 2);
+  const reportData = await buildDiagnosticsReport();
+  const full = reportData.fullDebug === true;
+  if (full && !confirm('完整调试报告含房间凭据、网络地址及文件名。请勿公开分享。确定复制或下载？')) return;
+  const report = JSON.stringify(reportData, null, 2);
   try { await navigator.clipboard.writeText(report); showToast('诊断已复制'); }
   catch {
     // Mobile Firefox may reject clipboard access. Both report modes can be
@@ -3185,10 +3216,10 @@ $('copy-diagnostics').addEventListener('click', async () => {
       const url = URL.createObjectURL(new Blob([report], { type: 'application/json' }));
       const link = document.createElement('a');
       link.href = url;
-      link.download = FULL_DEBUG ? 'lan-room-ice-debug.json' : 'lan-room-ice-diagnostics.json';
+      link.download = full ? 'lan-room-ice-debug.json' : 'lan-room-ice-diagnostics.json';
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      feedback(FULL_DEBUG ? '复制受限，已尝试下载完整诊断 JSON' : '复制受限，已尝试下载脱敏诊断 JSON');
+      feedback(full ? '复制受限，已尝试下载完整诊断 JSON' : '复制受限，已尝试下载脱敏诊断 JSON');
     } catch { feedback('无法复制或下载，请截图诊断区域', true); }
   }
 });
@@ -3363,20 +3394,6 @@ function renderRoomFiles() {
 }
 
 $('qa-panel').hidden = !QA_MODE;
-$('qa-enable').hidden = QA_MODE;
-$('qa-enable').onclick = () => {
-  // The room toolbar makes QA discoverable without manually editing the URL.
-  // Opt-in is local to this page and never starts a transfer by itself.
-  QA_MODE = true;
-  $('qa-panel').hidden = false;
-  $('qa-enable').hidden = true;
-  $('qa-enable').setAttribute('aria-expanded', 'true');
-  renderRoomFiles();
-  qaRender();
-  renderDiagnostics();
-  feedback('并发验收已开启：请在上方先选择文件并点击“准备接收”');
-  $('qa-panel').scrollIntoView?.({ behavior: 'smooth', block: 'start' });
-};
 $('qa-arm').onclick = qaArmSelected;
 $('qa-start').onclick = qaStartAll;
 $('qa-cancel').onclick = qaCancelPlan;
