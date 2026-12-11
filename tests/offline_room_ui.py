@@ -134,6 +134,9 @@ with sync_playwright() as playwright:
         # The room title owns its copy icon; no redundant online badge or toolbar copy action.
         assert page.locator('.room-title-line #copy-code').count() == 1
         assert page.locator('#copy-code').get_attribute('aria-label') == '复制房间号'
+        assert page.locator('.room-title-line #copy-room-link').count() == 1
+        assert page.locator('#copy-room-link').get_attribute('aria-label') == '复制房间链接'
+        assert page.locator('#copy-room-link').is_visible()
         assert page.locator('.room-title-line .chip').count() == 0
         assert page.locator('.room-actions #copy-code').count() == 0
         assert page.locator('.room-actions button').count() == 1

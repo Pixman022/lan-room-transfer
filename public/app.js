@@ -3,7 +3,7 @@ import { sha256Hex, isSha256Hex, verifySha256, WEBCRYPTO_BLOB_LIMIT, createIncre
 import { STREAM_VERSION, STREAM_CHUNK_BYTES, STREAM_WINDOW_BYTES, STREAM_HEADER_BYTES, validStreamAttempt, sameStreamAttempt, encodeStreamFrame, decodeStreamFrame, createStreamSendWindow } from './stream-protocol.js';
 import { createStreamReceiver } from './stream-receive.js';
 import { DEVICE_NAME_KEY, deviceAvatar, generateDeviceName, getOrCreateDeviceName } from './device-name.js';
-import { generateRandomRoomCode, normalizeRoomCode } from './room-code.js';
+import { generateRandomRoomCode, normalizeRoomCode, createRoomShareLink, parseRoomShareHash } from './room-code.js';
 
 // Research prototype only. Browser APIs cannot reliably prove the OS routing path.
 // Advisory only: the receiver still buffers complete files in browser memory.
@@ -3276,7 +3276,10 @@ const priorSession = remembered();
 let priorMirrorCode = null;
 try { priorMirrorCode = sessionStorage.getItem('lan-room-mirror-code'); }
 catch { /* Storage may be blocked. */ }
-if (priorSession?.code && /^[A-Z0-9]{4,16}$/.test(priorSession.code)) {
+const sharedCode = parseRoomShareHash(location.hash);
+if (sharedCode) {
+  codeInput.value = sharedCode;
+} else if (priorSession?.code && /^[A-Z0-9]{4,16}$/.test(priorSession.code)) {
   codeInput.value = priorSession.code;
 } else if (priorMirrorCode && /^[A-Z0-9]{4,16}$/.test(priorMirrorCode)) {
   codeInput.value = priorMirrorCode;
@@ -3284,17 +3287,34 @@ if (priorSession?.code && /^[A-Z0-9]{4,16}$/.test(priorSession.code)) {
   codeInput.value = generateRandomRoomCode();
   suggestCode();
 }
+// Consume only a recognized invitation when the user edits or enters.
+// A fragment-only navigation on the home page may fill the input, but
+// never opens a socket or switches an already active room.
+function clearRoomShareHash() {
+  if (!parseRoomShareHash(location.hash)) return;
+  try { history.replaceState(history.state, '', location.pathname + location.search); }
+  catch { /* The room entry still works if history is unavailable. */ }
+}
+window.addEventListener('hashchange', () => {
+  const code = parseRoomShareHash(location.hash);
+  if (code && !state.code && !ownerRoomChannel && !mirroredRoom && !$('enter-room').disabled) {
+    codeInput.value = code;
+  }
+});
 $('regenerate-code').onclick = () => {
+  clearRoomShareHash();
   codeInput.value = generateRandomRoomCode();
   suggestCode();
 };
 codeInput.oninput = event => {
+  clearRoomShareHash();
   event.target.value = event.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 16);
 };
 $('enter-room').onclick = async () => {
   if ($('enter-room').disabled) return;
   try {
     const code = normalizeRoomCode(codeInput.value);
+    clearRoomShareHash();
     currentRoomExitRevision = readRoomExitRevision(code);
     setEntryLoading(true);
     const acquired = await acquireRoomTab(code);
@@ -3385,6 +3405,14 @@ window.addEventListener('storage', event => {
 $('copy-code').onclick = async () => {
   try { await navigator.clipboard.writeText(state.code); showToast('房间号已复制'); }
   catch { feedback(`房间码：${state.code}`); }
+};
+$('copy-room-link').onclick = async () => {
+  if (!state.code) return;
+  let link;
+  try { link = createRoomShareLink(location.origin, state.code); }
+  catch { feedback('无法生成房间链接', true); return; }
+  try { await navigator.clipboard.writeText(link); showToast('房间链接已复制'); }
+  catch { feedback(`房间链接：${link}`); }
 };
 $('drop-zone').addEventListener('click', () => {
   const picker = $('send-files');

@@ -31,3 +31,5 @@ Do not close B02/B03/B04 or issue #21/#26 based solely on automated runs. Cross-
 ## Automated browser evidence boundaries
 
 Native Chromium RTCDataChannel test transfers synthetic bytes over real same-host SCTP/DTLS with production framing, credit, checksum and OPFS writer helpers. It does not grant app path permission. A separate actual app signalling/path attempt uses unmodified policy and only tests payload if both endpoints report verified ready; APP_RTC_BLOCKED is not success. Firefox/WebKit CI tests real browser downloads through the actual receive controller with synthetic peer/frames and unavailable picker; this is neither Safari/iOS physical-device acceptance nor real Firefox/WebKit ICE verification. Retain S01-S07 as physical release gates.
+
+PR #89 exact-head push/PR CI #48692581790/#48692587248 both recorded APP_RTC_RESULT passed with actual app signalling and masked-host-p2p, actual 8,388,627-byte stream write (independent SHA-256, pending peak 507,904/524,288 B) and subsequent normal download. Same-host and mocked native picker only. This improves automated evidence, not physical S01-S07 status.

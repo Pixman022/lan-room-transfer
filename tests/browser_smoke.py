@@ -153,9 +153,22 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
     assert a.locator('#room-name').inner_text() == 'HOME2026'
 
     rename(b, '#edit-home-device-name', '#home-device-label', 'Mobile Phone')
-    b.locator('#room-code-input').fill('HOME2026')
+    # Real browser invitation round trip; clipboard itself is mocked.
+    a.evaluate("""() => Object.defineProperty(navigator,'clipboard',{
+      configurable:true,value:{writeText:async text=>{window.__roomLink=text;}}
+    })""")
+    a.locator('#copy-room-link').click()
+    a.wait_for_function("typeof window.__roomLink === 'string'")
+    link = a.evaluate("window.__roomLink")
+    assert link == ROOT.rstrip('/') + '/#room=HOME2026', link
+    b.goto(link)
+    b.wait_for_function("document.getElementById('room-code-input').value==='HOME2026'")
+    assert b.locator('#home-screen').is_visible()
+    assert b.evaluate('window.__smokeWebSockets.length') == 0
     b.locator('#enter-room').click()
     b.locator('#room-screen').wait_for(state='visible')
+    assert b.evaluate('location.hash') == ''
+    print('PASS: room link prefill, explicit Enter, no copied session token')
 
     a.locator('#peer-list').get_by_text('Mobile Phone').wait_for()
     b.locator('#peer-list').get_by_text('Windows Laptop').wait_for()
