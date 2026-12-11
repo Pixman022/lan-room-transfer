@@ -106,8 +106,17 @@
 
       <div class="room-grid">
         <section class="panel peer-panel">
-          <div class="section-heading"><h2 data-home-en="Connected devices">已连接设备</h2><div class="section-tools"><span class="muted small" id="device-count">0 台</span><button class="text-button" id="toggle-diagnostics" type="button" aria-expanded="false" aria-controls="diagnostics-panel" data-home-en="Diagnostics">诊断</button></div></div>
-          <div class="device-list" id="peer-list"></div>
+          <div class="section-heading"><h2 data-home-en="Pairing devices">配对设备</h2><div class="section-tools"><span class="muted small" id="device-count">0 台</span><button class="text-button" id="toggle-diagnostics" type="button" aria-expanded="false" aria-controls="diagnostics-panel" data-home-en="Diagnostics">诊断</button></div></div>
+          <div class="device-groups" id="peer-list">
+            <section class="device-group" aria-labelledby="connected-peer-title">
+              <h3 id="connected-peer-title" data-home-en="Connected devices">已连接设备</h3>
+              <div class="device-list" id="connected-peer-list"></div>
+            </section>
+            <section class="device-group" id="waiting-peer-group" aria-labelledby="waiting-peer-title" hidden>
+              <h3 id="waiting-peer-title" data-home-en="Waiting for connection">等待连接</h3>
+              <div class="device-list" id="waiting-peer-list"></div>
+            </section>
+          </div>
           <div class="diagnostics-panel" id="diagnostics-panel" hidden>
             <div class="diagnostics-content" id="diagnostics-content"></div>
             <button class="quiet-button small-button" id="copy-diagnostics" type="button">复制诊断</button>
@@ -133,6 +142,7 @@
 
     </section>
     <p class="feedback" id="feedback" role="status" aria-live="polite"></p>
+    <footer class="safety-footer" id="safety-footer" data-home-en="For privacy, share codes only with trusted devices.">为保护隐私，请仅向可信设备分享配对码。</footer>
   </main>
   <dialog id="home-guide" class="orbit-guide" aria-labelledby="home-guide-title">
     <div class="orbit-guide-head">
@@ -147,9 +157,8 @@
     <aside class="orbit-guide-note" aria-labelledby="guide-safety-title">
       <svg class="guide-warning-icon" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 4.1 2.5 18a2 2 0 0 0 1.7 3h15.6a2 2 0 0 0 1.7-3L13.7 4.1a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4m0 4h.01"/></svg>
       <div class="guide-warning-copy">
-        <strong id="guide-safety-title" data-home-en="Security and privacy">安全与隐私提醒</strong>
-        <p data-home-en="To protect your files and privacy, use a trusted local network and share pairing codes only with devices you trust.">为保护文件安全与个人隐私，请在可信的局域网内使用，并仅向信任的设备分享配对码。</p>
-        <p data-home-en="File data is transferred directly between devices, without a server relay. Direct P2P transfer does not guarantee a LAN-only path. Large transfers depend on available browser memory and device resources.">文件数据在设备间直接传输，不经服务器中转。P2P 直传不保证仅经过局域网。大文件传输受浏览器内存及设备资源限制。</p>
+        <strong id="guide-safety-title" data-home-en="Security and privacy">安全与隐私</strong>
+        <p data-home-en="Files are sent directly between devices over an encrypted connection, without a server relay. To protect your files and privacy, use a trusted local network and share pairing codes only with people you trust.">文件通过设备间的加密连接直接传输，不经服务器中转。为保护文件安全与个人隐私，请使用可信的局域网，并仅向信任的对象分享配对码。</p>
       </div>
     </aside>
   </dialog>

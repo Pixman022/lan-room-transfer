@@ -52,6 +52,16 @@ with sync_playwright() as playwright:
                        s.boxShadow === 'none' && document.documentElement.scrollWidth === innerWidth;
             }"""), 'homepage must have no outer card or horizontal overflow'
         assert_full_bleed_home()
+        footer = page.locator('#safety-footer')
+        assert footer.is_visible()
+        assert footer.inner_text() == '为保护隐私，请仅向可信设备分享配对码。'
+        assert footer.evaluate("""node => {
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            return getComputedStyle(node).fontSize === '11px' &&
+                range.getClientRects().length === 1 &&
+                node.getBoundingClientRect().top >= document.querySelector('#enter-room').getBoundingClientRect().bottom;
+        }""")
         # The device is an unboxed row; the pairing code has a borderless translucent surface.
         avatar = page.locator('#home-device-avatar').bounding_box()
         device = page.locator('.entry-device').bounding_box()
@@ -104,9 +114,9 @@ with sync_playwright() as playwright:
         assert page.locator('#home-guide').is_visible()
         assert page.locator('#home-guide li').count() == 3
         assert page.locator('#home-guide li strong').first.inner_text() == '连接同一局域网'
-        assert page.locator('#guide-safety-title').inner_text() == '安全与隐私提醒'
-        assert '为保护文件安全与个人隐私' in page.locator('.orbit-guide-note').inner_text()
-        assert 'P2P 直传不保证仅经过局域网' in page.locator('.orbit-guide-note').inner_text()
+        assert page.locator('#guide-safety-title').inner_text() == '安全与隐私'
+        assert page.locator('.orbit-guide-note p').count() == 1
+        assert page.locator('.orbit-guide-note p').inner_text() == '文件通过设备间的加密连接直接传输，不经服务器中转。为保护文件安全与个人隐私，请使用可信的局域网，并仅向信任的对象分享配对码。'
         assert page.locator('.guide-warning-icon').is_visible()
         assert page.locator('.orbit-guide-note').evaluate("el => getComputedStyle(el).backgroundColor") == 'rgb(250, 241, 223)'
         page.keyboard.press('Escape')
@@ -116,10 +126,13 @@ with sync_playwright() as playwright:
         assert page.locator('.home-intro h1').inner_text() == 'Connect. Share. Effortlessly.'
         assert page.locator('.home-intro p').inner_text() == 'For local network file sharing only. Use the same pairing code to share files. No app installation needed.'
         assert page.locator('#entry-button-label').inner_text() == 'Enter'
+        assert footer.inner_text() == 'For privacy, share codes only with trusted devices.'
+        assert footer.evaluate("node => { const r = document.createRange(); r.selectNodeContents(node); return r.getClientRects().length === 1; }")
         page.locator('#home-help').click()
         assert page.locator('#home-guide-title').inner_text() == 'How to use'
         assert page.locator('#home-guide li strong').first.inner_text() == 'Connect to the same local network'
         assert page.locator('#guide-safety-title').inner_text() == 'Security and privacy'
+        assert 'over an encrypted connection, without a server relay.' in page.locator('.orbit-guide-note').inner_text()
         assert 'To protect your files and privacy' in page.locator('.orbit-guide-note').inner_text()
         page.locator('#home-guide-close').click()
         page.locator('#home-language').click()
@@ -244,7 +257,8 @@ with sync_playwright() as playwright:
         # A previous click can leave the pointer over the drop zone on a narrow screen.
         # Check the resting style rather than the intentionally tinted hover style.
         page.mouse.move(0, 0)
-        assert page.locator('#drop-zone').evaluate('node => getComputedStyle(node).backgroundColor') == 'rgba(0, 0, 0, 0)'
+        # The background transition takes 150ms even after hover has ended.
+        page.wait_for_function("getComputedStyle(document.getElementById('drop-zone')).backgroundColor === 'rgba(0, 0, 0, 0)'", timeout=2000)
         assert page.locator('.drop-symbol').evaluate('node => getComputedStyle(node).backgroundImage') == 'none'
         assert page.locator('.drop-symbol').evaluate('node => getComputedStyle(node).backgroundColor') == 'rgba(128, 128, 128, 0.12)'
         assert page.locator('.room-actions button').count() == 1
@@ -252,8 +266,13 @@ with sync_playwright() as playwright:
         assert page.locator('.site-header .brand').inner_text() == 'Samewave'
         assert page.locator('.room-heading #my-device-avatar').is_visible()
         assert page.locator('.peer-panel #my-device-avatar').count() == 0
-        assert page.locator('.peer-panel h2').inner_text() == '已连接设备'
-        assert page.locator('#peer-list .empty').inner_text() == '暂无已连接设备'
+        assert page.locator('.peer-panel h2').inner_text() == '配对设备'
+        assert page.locator('#connected-peer-title').inner_text() == '已连接设备'
+        assert page.locator('#connected-peer-list .empty').inner_text() == '暂无已连接设备'
+        assert page.locator('#waiting-peer-group').is_hidden()
+        assert footer.is_visible()
+        assert footer.inner_text() == '为保护隐私，请仅向可信设备分享配对码。'
+        assert footer.evaluate("node => node.getBoundingClientRect().top >= document.querySelector('.room-grid').getBoundingClientRect().bottom - 1")
         heading = page.locator('.room-heading').bounding_box()
         identity = page.locator('.room-heading .identity-strip').bounding_box()
         code = page.locator('.room-heading-copy').bounding_box()
@@ -326,7 +345,10 @@ with sync_playwright() as playwright:
         page.locator('#room-language').click()
         assert page.locator('html').get_attribute('lang') == 'en'
         assert page.locator('.room-heading-copy > .tiny-label').inner_text() == 'Pairing code'
-        assert page.locator('.peer-panel h2').inner_text() == 'Connected devices'
+        assert page.locator('.peer-panel h2').inner_text() == 'Pairing devices'
+        assert page.locator('#connected-peer-title').inner_text() == 'Connected devices'
+        assert footer.inner_text() == 'For privacy, share codes only with trusted devices.'
+        assert footer.evaluate("node => { const r = document.createRange(); r.selectNodeContents(node); return r.getClientRects().length === 1; }")
         assert page.locator('.upload-panel h2').inner_text() == 'Share files'
         assert page.locator('#drop-zone strong').inner_text() == 'Drag files here'
         assert page.locator('#leave-room').inner_text() == 'Exit'
@@ -469,6 +491,32 @@ with sync_playwright() as playwright:
         assert page.locator('#connection-status').get_attribute('data-state') == 'waiting'
         assert '等待配对连接' in page.locator('#sent-files .file-row').first.inner_text()
         assert page.locator('#device-count').inner_text() == '在线状态待确认'
+        assert page.locator('#connected-peer-list .device-row').count() == 0
+        assert page.locator('#waiting-peer-list .device-row').count() == 3
+        # Simulate live signaling: ready peers move to the connected group.
+        # No change to the actual connection controller or the existing test transport.
+        page.evaluate("""() => {
+            const d = window.__demo;
+            d.state.ws = {readyState: WebSocket.OPEN, send(){}};
+            d.state.generation = 'grouping-test';
+            d.renderPeers();
+        }""")
+        assert page.locator('#connected-peer-list .device-row').count() == 2
+        assert page.locator('#waiting-peer-list .device-row').count() == 1
+        assert page.locator('#waiting-peer-list strong').inner_text() == 'Sky Owl'
+        assert page.locator('#waiting-peer-title').inner_text() == '等待连接'
+        assert '可直传' not in page.locator('#waiting-peer-list').inner_text()
+        page.evaluate("window.__demo.state.peers.get('peer-3').ready = true; window.__demo.renderPeers()")
+        assert page.locator('#connected-peer-list .device-row').count() == 3
+        assert page.locator('#waiting-peer-group').is_hidden()
+        page.evaluate("""() => {
+            const d = window.__demo;
+            d.state.peers.get('peer-3').ready = false;
+            d.state.ws = null; d.state.generation = '';
+            d.renderPeers();
+        }""")
+        assert page.locator('#connected-peer-list .device-row').count() == 0
+        assert page.locator('#waiting-peer-list .device-row').count() == 3
         page.locator('#toggle-diagnostics').click()
         assert page.locator('#diagnostics-panel').is_visible()
         # Ordinary diagnostics show a compact localized summary, not ICE
