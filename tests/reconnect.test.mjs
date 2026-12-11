@@ -4012,3 +4012,26 @@ test('full debug export requires explicit confirmation without affecting normal 
   await t.elements.get('copy-diagnostics').handlers.click[0]();
   assert.equal(JSON.parse(t.run('window.copied')).fullDebug,true);
 });
+
+
+test('failed selected host pair pauses ordinary file bytes and rejects persistent failure',async()=>{
+  const t=await linkedFilePeers({realRoutePolicy:true});
+  let checks=0;
+  t.a.pc.getStats=async()=>{
+    const stats=goodPathStats();
+    if(++checks>=3)stats.get('pair').state='failed';
+    return stats;
+  };
+  offerLargeFile(t);
+  await flushUntil(()=>[...t.sender.timers.values()].some(x=>x.ms===250));
+  assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,16);
+  routeTimer(t);
+  await flushUntil(()=>[...t.sender.timers.values()].some(x=>x.ms===250));
+  assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,16);
+  routeTimer(t);
+  await flushUntil(()=>t.receiver.state.jobs[0].status.includes('传输途中路径检查失败'));
+  assert.match(t.receiver.state.jobs[0].status,/pair-unavailable/);
+  assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,16);
+  assert.equal(t.receiver.savedBlobs.length,0);
+  assert.equal(t.sender.run('diagnosticsSnapshot().peers[0].transfer.pathRechecksFailed'),1);
+});

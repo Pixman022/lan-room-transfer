@@ -9,6 +9,12 @@ test('host ICE candidate is accepted with or without trailing attributes', () =>
   assert.equal(isHostCandidateLine(host.replace('typ host', 'typ srflx')), false);
   assert.equal(isHostCandidateLine(host.replace('typ host', 'typ relay')), false);
   assert.equal(isHostCandidateLine(''), false);
+  assert.equal(isHostCandidateLine(host.replace('typ host','typ relay')+' typ host'),false);
+  assert.equal(isHostCandidateLine(host.replace('typ host','typ srflx')+' generation 0 typ host'),false);
+  assert.equal(isHostCandidateLine(host.replace('typ host','typ host-extra')),false);
+  assert.equal(isHostCandidateLine(host+'\n'),false);
+  assert.equal(isHostCandidateLine(host+' generation 0\r\n'),false);
+  assert.equal(isHostCandidateLine('candidate:4 1 tcp 1518280447 device.local 9 typ host tcptype passive'),true);
 });
 
 const pair = (a, b, typeA = 'host', typeB = 'host') => assessPair(
@@ -265,4 +271,40 @@ test('ordinary host/host approval is not made dependent on reciprocal ready', as
   const verdict = await inspectSelectedPath(pc);
   assert.equal(verdict.allowed,true);
   assert.equal(verdict.code,'private-ipv4-host-pair');
+});
+
+
+test('explicit transport pair is authoritative and must be a successful nominated host pair',async()=>{
+  const stats=new Map([
+    ['t',{type:'transport',selectedCandidatePairId:'current'}],
+    ['old',{type:'candidate-pair',state:'succeeded',selected:true,nominated:true,localCandidateId:'l',remoteCandidateId:'r'}],
+    ['current',{type:'candidate-pair',state:'succeeded',nominated:true,localCandidateId:'l',remoteCandidateId:'r'}],
+    ['l',{type:'local-candidate',candidateType:'host',address:'pc.local'}],
+    ['r',{type:'remote-candidate',candidateType:'host',address:'phone.local'}],
+  ]);
+  const pc={getStats:async()=>stats,connectionState:'connected',iceConnectionState:'connected'};
+  const check=()=>inspectSelectedPath(pc,{channelOpen:true});
+  assert.equal((await check()).allowed,true);
+  for (const state of ['failed','in-progress','waiting','frozen',undefined]) {
+    stats.get('current').state=state;
+    assert.equal((await check()).allowed,false,state);
+  }
+  stats.get('current').state='succeeded';
+  stats.get('current').nominated=false;
+  assert.equal((await check()).allowed,false);
+  delete stats.get('current').nominated;
+  assert.equal((await check()).allowed,true,'transport-selected ID still supports omitted nomination');
+  stats.get('t').selectedCandidatePairId='missing';
+  assert.equal((await check()).code,'pair-unavailable','must not trust stale selected flag');
+  stats.get('t').selectedCandidatePairId='current';
+  stats.get('current').type='transport';
+  assert.equal((await check()).allowed,false);
+  stats.get('current').type='candidate-pair';
+  stats.get('r').type='local-candidate';
+  assert.equal((await check()).allowed,false);
+  stats.get('r').type='remote-candidate';
+  stats.delete('t');
+  assert.equal((await check()).allowed,true,'Firefox selected flag fallback retained');
+  stats.get('old').nominated=false;
+  assert.equal((await check()).allowed,false);
 });
