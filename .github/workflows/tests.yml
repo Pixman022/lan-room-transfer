@@ -31,7 +31,7 @@ jobs:
           python-version: '3.13'
       - name: Install UI harness and Chromium
         run: |
-          pip install -r requirements.txt 'playwright>=1.55,<2'
+          pip install -r requirements.txt 'playwright>=1.55,<2' 'zxing-cpp==3.2.1' Pillow
           python -m playwright install --with-deps chromium
       - name: Run desktop/mobile offline UI regression (mock P2P)
         run: python tests/offline_room_ui.py

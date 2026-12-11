@@ -59,6 +59,9 @@
             <button id="copy-room-link" class="copy-room-code" type="button" aria-label="复制房间链接" title="复制房间链接">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.1 0l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.1 0l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7"/></svg>
             </button>
+            <button id="show-room-qr" class="copy-room-code" type="button" aria-label="房间二维码" title="房间二维码" aria-haspopup="dialog" aria-controls="room-qr-dialog">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h4v4h-7v-3m7-4v1"/></svg>
+            </button>
           </div>
         </div>
         <div class="room-actions">
@@ -122,6 +125,13 @@
     <p class="feedback" id="feedback" role="status" aria-live="polite"></p>
     <p class="prototype-note" role="note">实验性大文件传输 · 无固定文件大小上限，受浏览器内存限制 · P2P 直传，不保证仅经过局域网</p>
   </main>
+  <dialog id="room-qr-dialog" class="room-qr-dialog" aria-labelledby="room-qr-title">
+    <h2 id="room-qr-title">房间二维码</h2>
+    <p id="room-qr-code" class="room-qr-code"></p>
+    <img id="room-qr-image" alt="扫描此二维码打开房间邀请链接" />
+    <p class="muted small">扫码后点击进入房间</p>
+    <button id="close-room-qr" class="primary wide" type="button" autofocus>关闭</button>
+  </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true" hidden>
     <span class="toast-icon" aria-hidden="true">✓</span>
     <span id="toast-message"></span>

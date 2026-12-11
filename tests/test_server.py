@@ -731,6 +731,19 @@ class SignallingTests(AioHTTPTestCase):
         self.assertIn("MIT License", await license_response.text())
         self.assertEqual((await self.client.get(prefix + "not-allowed.js")).status, 404)
 
+    async def test_pinned_qr_vendor_served_same_origin_only(self):
+        prefix = "/static/vendor/qrcode-generator/"
+        response = await self.client.get(prefix + "qrcode.mjs")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.content_type, "text/javascript")
+        self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+        self.assertIn("script-src 'self'", response.headers["Content-Security-Policy"])
+        self.assertIn("export const qrcode", await response.text())
+        license_response = await self.client.get(prefix + "LICENSE.txt")
+        self.assertEqual(license_response.status, 200)
+        self.assertIn("MIT License", await license_response.text())
+        self.assertEqual((await self.client.get(prefix + "other.js")).status, 404)
+
     async def test_stream_modules_served_same_origin(self):
         response = await self.client.get("/static/stream-protocol.js")
         self.assertEqual(response.status, 200)

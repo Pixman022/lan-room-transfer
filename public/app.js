@@ -623,7 +623,16 @@ function setEntryLoading(loading) {
   $('entry-button-arrow').hidden = loading;
   $('entry-button-label').textContent = loading ? '正在连接房间…' : '进入房间';
 }
+let roomQrRevision = 0;
+function closeRoomQr() {
+  roomQrRevision++;
+  const dialog = $('room-qr-dialog');
+  if (dialog.open) dialog.close();
+  $('room-qr-image').removeAttribute('src');
+  $('room-qr-code').textContent = '';
+}
 function showRoom(visible) {
+  if (!visible) closeRoomQr();
   $('room-screen').hidden = !visible;
   $('home-screen').hidden = visible;
   if (visible) setEntryLoading(false);
@@ -3419,6 +3428,34 @@ $('copy-room-link').onclick = async () => {
   try { await navigator.clipboard.writeText(link); showToast('房间链接已复制'); }
   catch { feedback(`房间链接：${link}`); }
 };
+// Encode the same invitation locally; no external QR image request.
+$('show-room-qr').onclick = async () => {
+  const code = state.code;
+  if (!code || $('room-screen').hidden) return;
+  const revision = ++roomQrRevision;
+  const current = () => revision === roomQrRevision && state.code === code && !$('room-screen').hidden;
+  try {
+    const link = createRoomShareLink(location.origin, code);
+    const { qrcode } = await import('./vendor/qrcode-generator/qrcode.mjs');
+    if (!current()) return;
+    const qr = qrcode(0, 'M');
+    qr.addData(link, 'Byte');
+    qr.make();
+    // Four-module white quiet zone; high contrast, no decorative logo.
+    $('room-qr-image').src = qr.createDataURL(6, 24);
+    $('room-qr-code').textContent = code;
+    if (!$('room-qr-dialog').open) $('room-qr-dialog').showModal();
+  } catch {
+    if (current()) {
+      closeRoomQr();
+      feedback('二维码生成失败，请复制房间链接', true);
+    }
+  }
+};
+$('close-room-qr').onclick = closeRoomQr;
+$('room-qr-dialog').addEventListener('close', () => {
+  if (!$('room-qr-dialog').open) closeRoomQr();
+});
 $('drop-zone').addEventListener('click', () => {
   const picker = $('send-files');
   picker.value = '';
@@ -3446,6 +3483,7 @@ window.addEventListener('beforeunload', event => {
   if (state.active) { event.preventDefault(); event.returnValue = ''; }
 });
 window.addEventListener('pagehide', () => {
+  closeRoomQr();
   // A tab/window close does not remove the logical device's shared files.
   // The controller republishes its existing File handles to surviving tabs
   // before its Web Lock is released; a mirror simply closes.

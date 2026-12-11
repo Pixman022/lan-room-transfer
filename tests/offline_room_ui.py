@@ -137,6 +137,10 @@ with sync_playwright() as playwright:
         assert page.locator('.room-title-line #copy-room-link').count() == 1
         assert page.locator('#copy-room-link').get_attribute('aria-label') == '复制房间链接'
         assert page.locator('#copy-room-link').is_visible()
+        assert page.locator('.room-title-line #show-room-qr').count() == 1
+        assert page.locator('#show-room-qr').get_attribute('aria-label') == '房间二维码'
+        assert page.locator('#show-room-qr').is_visible()
+        assert not page.locator('#room-qr-dialog').is_visible()
         assert page.locator('.room-title-line .chip').count() == 0
         assert page.locator('.room-actions #copy-code').count() == 0
         assert page.locator('.room-actions button').count() == 1
