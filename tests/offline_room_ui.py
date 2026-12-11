@@ -110,11 +110,16 @@ with sync_playwright() as playwright:
         assert page.locator('#home-guide-title').inner_text() == 'How to use'
         page.locator('#home-guide-close').click()
         page.locator('#home-language').click()
+        light_core = page.locator('.orbit-core').evaluate('node => getComputedStyle(node).backgroundImage')
         page.locator('#home-theme').click()
         assert page.locator('html').get_attribute('data-home-theme') == 'dark'
         assert_full_bleed_home()
         assert_code_surface()
+        assert page.locator('.orbit-core').evaluate('node => getComputedStyle(node).backgroundImage') != light_core
+        assert abs(page.locator('.orbit-core').bounding_box()['width'] - core['width']) < 1
+        page.screenshot(path=str(ROOT / 'docs' / f'{label}-home-dark.png'), full_page=True)
         page.locator('#home-theme').click()
+        assert page.locator('.orbit-core').evaluate('node => getComputedStyle(node).backgroundImage') == light_core
         assert page.locator('html').get_attribute('data-home-theme') == 'light'
         assert re.fullmatch(r'\d{4}', page.locator('#room-code-input').input_value())
         assert page.locator('#device-name').count() == 0

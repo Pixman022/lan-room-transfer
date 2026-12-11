@@ -295,8 +295,8 @@ html[data-home-theme="dark"] .orbit-moon {display:none;} html[data-home-theme="d
 html[data-home-theme="dark"] #home-device-avatar {filter:brightness(.86) saturate(1.13);}
 html[data-home-theme="dark"] .orbit-planet {filter:saturate(.65) brightness(.90);}
 html[data-home-theme="dark"] .orbit-halo {background:radial-gradient(ellipse at 39% 40%,rgba(219,139,142,.27),transparent 65%),radial-gradient(ellipse at 60% 57%,rgba(121,115,218,.48),transparent 67%),radial-gradient(circle,rgba(181,179,233,.24) 28%,transparent 70%);}
-html[data-home-theme="dark"] .orbit-core {background:radial-gradient(ellipse at 22% 17%,rgba(238,181,166,.48),transparent 46%),radial-gradient(ellipse at 15% 50%,rgba(193,113,120,.62),transparent 60%),radial-gradient(ellipse at 68% 20%,rgba(93,166,210,.64),transparent 53%),radial-gradient(ellipse at 83% 70%,rgba(133,109,211,.72),transparent 62%),radial-gradient(circle at 36% 28%,#62566e 0%,#494361 45%,#34294d 76%,#211f32 100%);box-shadow:inset -9px -17px 36px rgba(0,0,0,.30),inset 1px 1px 5px rgba(234,231,249,.28),0 12px 26px rgba(0,0,0,.28),0 0 12px 3px rgba(175,176,236,.13);}
-html[data-home-theme="dark"] #enter-room.orbit-enter {text-shadow:0 1px 4px rgba(0,0,0,.28);}
+html[data-home-theme="dark"] .orbit-core {background:radial-gradient(ellipse at 22% 17%,rgba(255,190,141,.82),transparent 46%),radial-gradient(ellipse at 15% 50%,rgba(231,91,123,.90),transparent 60%),radial-gradient(ellipse at 68% 20%,rgba(66,172,234,.88),transparent 53%),radial-gradient(ellipse at 83% 70%,rgba(148,89,234,.90),transparent 62%),radial-gradient(circle at 36% 28%,#b76da4 0%,#674b9f 45%,#422e76 76%,#281e45 100%);box-shadow:inset -9px -17px 36px rgba(0,0,0,.23),inset 1px 1px 5px rgba(255,235,246,.44),0 12px 26px rgba(0,0,0,.28),0 0 12px 3px rgba(175,176,236,.13);}
+html[data-home-theme="dark"] #enter-room.orbit-enter {text-shadow:0 1px 4px rgba(27,15,52,.65);}
 html[data-home-theme="dark"] .orbit-outer {--track:rgba(187,184,216,.12);}
 html[data-home-theme="dark"] .orbit-wide {--track:rgba(187,184,216,.16);}
 html[data-home-theme="dark"] .orbit-middle {--track:rgba(187,184,216,.20);}
