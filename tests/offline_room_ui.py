@@ -103,6 +103,8 @@ with sync_playwright() as playwright:
         page.locator('#home-help').click()
         assert page.locator('#home-guide').is_visible()
         assert page.locator('#home-guide li').count() == 3
+        assert page.locator('#home-guide li strong').first.inner_text() == '连接同一局域网'
+        assert 'P2P 直传不保证仅经过局域网' in page.locator('.orbit-guide-note').inner_text()
         page.keyboard.press('Escape')
         assert page.locator('#home-guide').is_hidden()
         page.locator('#home-language').click()
@@ -112,6 +114,7 @@ with sync_playwright() as playwright:
         assert page.locator('#entry-button-label').inner_text() == 'Enter'
         page.locator('#home-help').click()
         assert page.locator('#home-guide-title').inner_text() == 'How to use'
+        assert page.locator('#home-guide li strong').first.inner_text() == 'Connect to the same local network'
         page.locator('#home-guide-close').click()
         page.locator('#home-language').click()
         light_core = page.locator('.orbit-core').evaluate('node => getComputedStyle(node).backgroundImage')
@@ -163,10 +166,11 @@ with sync_playwright() as playwright:
         assert page.locator('#entry-loading-icon').is_hidden()
         assert page.locator('#entry-button-label').inner_text() == '进入'
         # Pairing status is already on the join button. Never repeat it above
-        # the existing transfer limitations; retain real errors.
+        # the page; retain real errors and put transfer limitations in Help.
         page.evaluate("feedback('正在配对…')")
         assert page.locator('#feedback').is_hidden()
-        assert page.locator('.prototype-note').is_visible()
+        assert page.locator('.prototype-note').count() == 0
+        assert page.locator('.prototype-chip').count() == 0
         page.evaluate("feedback('无法连接房间，请重试', true)")
         assert page.locator('#feedback').is_visible()
         assert '无法连接房间' in page.locator('#feedback').inner_text()
@@ -281,6 +285,31 @@ with sync_playwright() as playwright:
             assert_workspace_geometry(1600)
             page.set_viewport_size({'width': width, 'height': height})
         assert page.locator('#room-theme').is_visible()
+        assert page.locator('#room-language').is_visible()
+        assert page.locator('#room-help').is_visible()
+        assert page.locator('.prototype-chip').count() == 0
+        page.locator('#room-help').click()
+        assert page.locator('#home-guide li strong').first.inner_text() == '连接同一局域网'
+        page.locator('#home-guide-close').click()
+        page.locator('#room-language').click()
+        assert page.locator('html').get_attribute('lang') == 'en'
+        assert page.locator('.room-heading-copy > .tiny-label').inner_text() == 'Pairing code'
+        assert page.locator('.peer-panel h2').inner_text() == 'Connected devices'
+        assert page.locator('.upload-panel h2').inner_text() == 'Share files'
+        assert page.locator('#drop-zone strong').inner_text() == 'Drag files here'
+        assert page.locator('#leave-room').inner_text() == 'Exit'
+        assert page.locator('#peer-list .empty').inner_text() == 'No connected devices'
+        assert page.locator('#incoming-requests .empty').inner_text() == 'No files yet'
+        assert page.locator('#connection-status').inner_text() == 'Reconnecting'
+        assert page.locator('#room-theme').get_attribute('aria-label') == 'Switch to dark mode'
+        assert page.evaluate("localStorage.getItem('orbit-pair-language')") == 'en'
+        assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+        page.locator('#room-help').click()
+        assert page.locator('#home-guide li strong').first.inner_text() == 'Connect to the same local network'
+        page.locator('#home-guide-close').click()
+        page.locator('#room-language').click()
+        assert page.locator('html').get_attribute('lang') == 'zh-CN'
+        assert page.locator('.room-heading-copy > .tiny-label').inner_text() == '配对码'
         page.locator('#room-theme').click()
         assert page.locator('html').get_attribute('data-home-theme') == 'dark'
         assert page.locator('body').evaluate("node => getComputedStyle(node).colorScheme") == 'dark'
@@ -560,6 +589,22 @@ with sync_playwright() as playwright:
         assert page.locator('#incoming-requests .job-row .progress > div').first.get_attribute('style') == 'width: 50%;'
         assert '/s · 剩余约 ' in page.locator('#incoming-requests .job-row .transfer-rate').first.inner_text()
         assert page.locator('#incoming-requests .job-row .transfer-rate').count() == 1
+        # A live language switch re-renders the UI, but never rewrites file
+        # names, transfer status, queue identity, byte counts or pairing code.
+        snapshot = page.evaluate("JSON.stringify(window.__demo.state.jobs.map(j => [j.fileId,j.status,j.received]))")
+        page.locator('#room-language').click()
+        assert 'Receiving' in page.locator('#incoming-requests .job-row').first.inner_text()
+        assert '/s · About ' in page.locator('#incoming-requests .job-row .transfer-rate').first.inner_text()
+        assert page.locator('#incoming-requests .job-row button').first.inner_text() == 'Cancel'
+        assert page.locator('#sent-files .file-row button').first.inner_text() == 'Remove'
+        assert page.locator('#shared-count').inner_text() == '2 files'
+        assert page.locator('#request-count').inner_text() == '2 files'
+        assert page.locator('#incoming-requests .job-row .item-info strong').first.inner_text() == 'Design.pdf'
+        assert page.evaluate("JSON.stringify(window.__demo.state.jobs.map(j => [j.fileId,j.status,j.received]))") == snapshot
+        assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+        page.locator('#room-language').click()
+        assert '传输中' in page.locator('#incoming-requests .job-row').first.inner_text()
+        assert page.evaluate("JSON.stringify(window.__demo.state.jobs.map(j => [j.fileId,j.status,j.received]))") == snapshot
         page.evaluate('''() => {
             const d = window.__demo;
             const job = d.state.jobs[0];

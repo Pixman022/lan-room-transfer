@@ -61,6 +61,189 @@ const debugStartedAt = Date.now();
 const debugEvents = [];
 const $ = id => document.getElementById(id);
 let homeEnglish = false;
+let lastFeedbackText = '', lastToastText = '';
+// Presentation only. Keep protocol values and receive-job statuses canonical
+// so language changes never change retry, recovery or mirror behavior.
+const englishMessages = {
+  "配对码必须是 4–16 位字母或数字": "Enter a 4–16 character alphanumeric pairing code.",
+  "配对码需要 4–16 位字母或数字": "Enter a 4–16 character alphanumeric pairing code.",
+  "配对设备已达到上限": "The device limit has been reached.",
+  "配对操作过于频繁": "Too many pairing attempts. Try again later.",
+  "原配对已结束": "The previous connection has ended.",
+  "请先断开当前配对": "Disconnect before pairing again.",
+  "尚未完成配对": "Pairing is not complete.",
+  "设备名称需要为 1–40 个字符": "Device names must contain 1–40 characters.",
+  "设备名称长度应为 1–40 字符": "Device names must contain 1–40 characters.",
+  "设备名称无效": "Invalid device name.",
+  "正在配对…": "Pairing…",
+  "已断开配对，请重新连接": "Disconnected. Please pair again.",
+  "未知错误": "An unknown error occurred.",
+  "无法连接房间，请重试": "Could not connect. Please try again.",
+  "会话无法恢复": "The session could not be restored.",
+  "请求过于频繁，请稍后重试": "Too many requests. Try again later.",
+  "连接请求过于频繁，请稍后重试": "Too many connection requests. Try again later.",
+  "四位随机码已用完": "All four-digit codes are in use.",
+  "连接正在恢复，请稍后重试": "Reconnecting. Please try again shortly.",
+  "配对信息已同步": "Pairing information synchronized.",
+  "已断开配对": "Disconnected",
+  "自动恢复失败，请重新配对": "Could not reconnect. Please pair again.",
+  "正在恢复连接…": "Reconnecting…",
+  "当前浏览器不支持配对页面同步，请使用另一标签页": "This browser cannot synchronize pairing across tabs. Use another tab.",
+  "暂时无法同步，请重新配对": "Could not synchronize. Please pair again.",
+  "正在同步配对信息…": "Synchronizing pairing information…",
+  "未连接": "Disconnected",
+  "配对同步中断": "Pairing synchronization interrupted",
+  "正在恢复连接": "Reconnecting",
+  "已配对": "Paired",
+  "文件直连就绪": "Direct transfer ready",
+  "部分设备可直传": "Some devices ready",
+  "直连未就绪": "Direct connection not ready",
+  "配对同步中断，暂时无法修改设备名称": "Cannot rename while pairing synchronization is interrupted.",
+  "设备名称已修改": "Device name updated",
+  "协调服务暂不可用，正在等待恢复…": "Pairing service temporarily unavailable. Reconnecting…",
+  "无法连接协调服务，请检查地址与网络": "Could not reach the pairing service. Check the address and network.",
+  "原配对已结束，已使用原配对码建立新连接，正在重新建立 P2P 直连": "Previous connection ended. Establishing a new connection with the same pairing code…",
+  "连接已恢复，正在重建 P2P 直连": "Connection restored. Re-establishing direct connections…",
+  "已配对，等待设备 P2P 直连": "Paired. Waiting for direct connections.",
+  "目标设备连接已失效，已清理旧会话": "The device disconnected. Its previous session has been cleared.",
+  "重新协商失败": "Could not reconnect to the device.",
+  "反向协商失败": "Could not reconnect to the device.",
+  "可直传": "Ready",
+  "直连检查未通过": "Direct connection check failed",
+  "直连暂不可用": "Direct connection unavailable",
+  "正在恢复直连": "Reconnecting",
+  "等待直连": "Waiting for direct connection",
+  "在线状态待确认": "Online status unconfirmed",
+  "暂无已连接设备": "No connected devices",
+  "已分享": "Shared",
+  "等待配对连接": "Waiting for pairing",
+  "等待设备直连": "Waiting for direct connections",
+  "移除": "Remove",
+  "接收": "Receive",
+  "保存": "Save",
+  "清理缓存": "Clear cache",
+  "取消": "Cancel",
+  "重试": "Retry",
+  "清除记录": "Clear record",
+  "已保存": "Saved",
+  "已加入队列": "Queued",
+  "已接收": "Received",
+  "接收失败": "Receive failed",
+  "暂无文件": "No files yet",
+  "已离线设备": "Offline device",
+  "已撤回或离线的文件": "Withdrawn or offline files",
+  "检测流式支持": "Check streaming support",
+  "接收并保存（测试）": "Receive and save (test)",
+  "重新选择保存位置": "Choose another save location",
+  "排队中": "Queued",
+  "等待发送端": "Waiting for sender",
+  "发送端已响应，等待文件启动": "Sender responded. Waiting for transfer.",
+  "传输中": "Receiving",
+  "校验中": "Verifying",
+  "校验通过，点击保存": "Verified. Ready to save.",
+  "校验通过，已保存到设备": "Verified and saved",
+  "正在取消": "Cancelling",
+  "已取消": "Cancelled",
+  "已撤回": "Withdrawn",
+  "发送设备已离线": "Sender is offline",
+  "等待连接恢复后重新接收": "Waiting to reconnect and receive again",
+  "正在提交文件": "Saving file",
+  "正在终止流式接收": "Stopping streaming receive",
+  "文件提交或清理结果尚未确认": "File save or cleanup not confirmed",
+  "原配对已结束，请重新选择接收": "Previous connection ended. Select Receive again.",
+  "流式接收中断，请检查目标文件并重新选择保存位置": "Streaming receive interrupted. Check the destination and choose a save location again.",
+  "原下载数据不可用": "Previous download data unavailable",
+  "文件通道已断开": "File channel disconnected",
+  "文件通道错误": "File channel error",
+  "设备连接中断": "Device disconnected",
+  "文件校验初始化失败": "Could not initialize file verification",
+  "传输停滞超时": "Transfer timed out",
+  "文件大小不匹配": "File size mismatch",
+  "发送端缺少有效校验值，请双方刷新后重试": "Sender lacks a valid checksum. Refresh both devices and retry.",
+  "文件校验超时": "Verification timed out",
+  "文件 SHA-256 校验失败，已丢弃数据": "SHA-256 verification failed. Data discarded.",
+  "文件校验失败": "File verification failed",
+  "发送方读取失败": "Sender could not read the file",
+  "数据块超过允许大小": "Invalid data chunk size",
+  "设备直连状态已改变，已停止发送": "Direct connection changed. Transfer stopped.",
+  "设备连接断开": "Device disconnected",
+  "连接断开": "Connection lost",
+  "原文件已不可用，请重新选择发送": "Original file unavailable. Share it again.",
+  "上一笔传输尚未结束，请稍后重试": "Previous transfer still in progress. Try again shortly.",
+  "等待发送端超时": "Sender response timed out",
+  "发送端已响应，但未开始发送": "Sender responded but did not start transfer",
+  "文件请求发送失败": "Could not send file request",
+  "设备暂不可用": "Device temporarily unavailable",
+  "连接或文件来源已变化，请手动重试": "Connection or source changed. Retry manually.",
+  "连接已中断": "Connection interrupted",
+  "未确认写入清理，请检查目标文件": "Cleanup not confirmed. Check the destination file.",
+  "文件 SHA-256 或大小校验失败": "Checksum or file size verification failed",
+  "流式写入失败": "Streaming write failed",
+  "流式传输超时，请重新连接设备": "Streaming timed out. Reconnect the device.",
+  "流式写入超时": "Streaming write timed out",
+  "连接中断，请重新选择保存位置": "Connection interrupted. Choose a save location again.",
+  "已释放下载缓存": "Download cache cleared",
+  "已清除接收记录": "Receive record cleared",
+  "请重新选择流式保存位置": "Choose a save location again.",
+  "该文件已被撤回，无法重试": "This file was withdrawn and cannot be retried.",
+  "请先完成配对": "Pair your devices first.",
+  "一次请选择 1–20 个文件": "Choose 1–20 files at a time.",
+  "文件大小无效": "Invalid file size.",
+  "大文件已加入共享列表；传输可能因浏览器内存不足而失败": "Large files shared. Transfer may fail if browser memory is insufficient.",
+  "文件已加入共享列表": "Files added to shared list.",
+  "文件已分享，等待设备直连": "Files shared. Waiting for direct connections.",
+  "邀请链接已复制": "Invite link copied",
+  "无法生成邀请链接": "Could not create an invite link.",
+  "暂时无法获取新配对码": "Could not generate a new pairing code.",
+  "复制完整诊断": "Copy full diagnostics",
+  "复制诊断": "Copy diagnostics",
+  "标签页同步中断，连接状态待确认": "Tab synchronization interrupted. Connection unconfirmed.",
+  "设备在线状态待确认": "Device online status unconfirmed",
+  "如遇连接或接收问题，可复制脱敏诊断。": "If pairing or receiving fails, copy the privacy-filtered diagnostics.",
+  "完整调试报告含配对凭据、网络地址及文件名，请勿公开分享。": "Full debug reports include pairing credentials, network addresses and file names. Do not share publicly.",
+  "诊断已复制": "Diagnostics copied",
+  "复制受限，已尝试下载完整诊断 JSON": "Clipboard unavailable. Attempted to download full diagnostics JSON.",
+  "复制受限，已尝试下载脱敏诊断 JSON": "Clipboard unavailable. Attempted to download privacy-filtered diagnostics JSON.",
+  "无法复制或下载，请截图诊断区域": "Could not copy or download. Take a screenshot of the diagnostics.",
+  "暂时无进度": "No recent progress",
+  "等待进度同步": "Waiting for progress synchronization",
+  "正在估算速度…": "Estimating speed…",
+  "空文件（0 B）可能无法在部分设备保存；校验通过不代表已保存到本地": "Empty files (0 B) may not save on some devices. Verification does not mean the file is saved locally.",
+  "清理此文件的接收缓存？不会删除已保存到设备的文件；未保存的文件需要重新接收。": "Clear this file’s receive cache? Saved files stay on your device. Unsaved files must be received again.",
+  "写入清理结果未确认，请先检查目标文件。清除记录不会删除设备上的文件。确定清除？": "Cleanup is unconfirmed. Check the destination file first. Clearing the record will not delete saved files. Continue?",
+  "清除此接收记录？不会删除设备上的文件；仍在共享的文件可重新接收。": "Clear this receive record? Saved files remain on your device. Files still shared can be received again.",
+  "当前有文件正在传输，退出将中断此任务。确定退出？": "A file is being transferred. Exiting will interrupt it. Exit anyway?",
+  "完整调试报告含配对凭据、网络地址及文件名。请勿公开分享。确定复制或下载？": "The full debug report includes pairing credentials, network addresses and file names. Do not share publicly. Copy or download it?",
+  "已发送流式能力检测，请确认发送端也开启验收模式": "Streaming support check sent. Enable QA mode on the sender as well.",
+  "流式能力检测失败": "Streaming support check failed.",
+  "无法打开流式保存文件，请检查权限或选择普通接收": "Could not open the destination file. Check permissions or use ordinary Receive.",
+  "无法确认写入清理，请检查目标文件": "Cleanup could not be confirmed. Check the destination file.",
+  "文件来源或接收队列已改变，请重新选择": "The source or receive queue changed. Select the file again.",
+  "已发送保存请求，请查看接收状态": "Save request sent. Check receive status.",
+  "无法传递或打开保存授权，请重新选择保存位置": "Could not transfer or open save permission. Choose a save location again.",
+  "保存请求已失效，请重新选择保存位置": "Save request expired. Choose a save location again.",
+  "当前浏览器未授予跨标签写入权限，请重新选择或在传输标签页接收": "Cross-tab write access denied. Choose again or receive in the transfer tab.",
+  "无法验证跨标签写入权限，请重新选择保存位置": "Could not verify cross-tab write access. Choose a save location again."
+};
+const tr = (zh, en) => homeEnglish ? en : zh;
+function uiText(text) {
+  if (!homeEnglish) return text;
+  const value = String(text ?? '');
+  if (Object.hasOwn(englishMessages, value)) return englishMessages[value];
+  if (value.startsWith('失败：')) {
+    const reason = value.slice(3);
+    return 'Failed: ' + (englishMessages[reason] || (/^[\x20-\x7e]+$/.test(reason) ? reason : 'Transfer could not complete. Try again.'));
+  }
+  let match;
+  if ((match = /^连接中断，将在 (\d+) 秒后自动恢复…$/.exec(value))) return `Connection interrupted. Reconnecting in ${match[1]} s…`;
+  if ((match = /^连接已恢复，正在重新接收 (\d+) 个未完成文件$/.exec(value))) return `Connection restored. Receiving ${match[1]} unfinished files again.`;
+  if ((match = /^(.*) 分享了 (\d+) 个文件$/.exec(value))) return `${match[1]} shared ${match[2]} file(s).`;
+  if ((match = /^邀请链接：(.*)$/.exec(value))) return `Invite link: ${match[1]}`;
+  if ((match = /^恢复传输受阻，(\d+) 秒后自动重试（(\d+\/\d+)）$/.exec(value))) return `Receive interrupted. Retrying in ${match[1]} s (${match[2]})`;
+  if (value.startsWith('连接处理失败：')) return 'Connection failed. Check the network and try again.';
+  return value;
+}
+const fileCountText = n => tr(`${n} 个文件`, `${n} file${n === 1 ? '' : 's'}`);
 
 // Debug is deliberately explicit: logs contain room codes, credentials,
 // unredacted SDP/ICE candidates, browser-visible IPs and file names.
@@ -200,7 +383,7 @@ function roomViewSnapshot() {
       ...(job.streamMode ? {streamMode:true, streamSaved:job.streamSaved === true} : {}),
     })),
     diagnostics: diagnosticsSnapshot(),
-    feedback: $('feedback').textContent,
+    feedback: lastFeedbackText,
     feedbackError: $('feedback').classList.contains('error'),
   };
 }
@@ -594,7 +777,7 @@ const elem = (tag, className = '', content = '') => {
   return e;
 };
 function addButton(parent, text, action, cls = 'secondary small-button') {
-  const button = elem('button', cls, text);
+  const button = elem('button', cls, uiText(text));
   button.type = 'button';
   button.addEventListener('click', action);
   parent.append(button);
@@ -650,22 +833,22 @@ function receiveRateSnapshot(job, now = performance.now()) {
   return {bytesPerSecond:stalled ? 0 : meter.rate, stalled};
 }
 function receiveEtaText(seconds) {
-  if (seconds > 86400) return '超过 24 小时';
+  if (seconds > 86400) return tr('超过 24 小时', 'over 24 h');
   if (seconds >= 3600) {
     const minutes = Math.ceil(seconds / 60);
-    return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分钟`;
+    return tr(`${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分钟`, `${Math.floor(minutes / 60)} h ${minutes % 60} min`);
   }
-  if (seconds >= 60) return `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
-  return `${seconds} 秒`;
+  if (seconds >= 60) return tr(`${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`, `${Math.floor(seconds / 60)} min ${seconds % 60} s`);
+  return tr(`${seconds} 秒`, `${seconds} s`);
 }
 function receiveRateText(job) {
   if (!showsReceiveRate(job)) return '';
   const sample = receiveRateSnapshot(job);
-  if (sample?.stalled) return '暂时无进度';
+  if (sample?.stalled) return uiText('暂时无进度');
   const rate = sample?.bytesPerSecond;
-  if (!Number.isFinite(rate) || rate < 1) return mirroredRoom && !sample ? '等待进度同步' : '正在估算速度…';
+  if (!Number.isFinite(rate) || rate < 1) return uiText(mirroredRoom && !sample ? '等待进度同步' : '正在估算速度…');
   const seconds = Math.max(1, Math.ceil((job.size - job.received) / rate));
-  return `${job.streamMode ? '写入 ' : ''}${humanSize(Math.round(rate))}/s · 剩余约 ${receiveEtaText(seconds)}`;
+  return `${job.streamMode ? tr('写入 ', 'Writing ') : ''}${humanSize(Math.round(rate))}/s · ${tr('剩余约 ', 'About ')}${receiveEtaText(seconds)}${tr('', ' left')}`;
 }
 function stopReceiveRateTicker() {
   if (receiveRateTimer !== null) clearInterval(receiveRateTimer);
@@ -699,32 +882,17 @@ function pairingSignalMessage(text) {
   };
   return Object.hasOwn(labels,text) ? labels[text] : text;
 }
-function homeFeedbackText(text) {
-  if (!homeEnglish || $('home-screen').hidden) return text;
-  const labels = {
-    '配对码必须是 4–16 位字母或数字':'Enter a 4–16 character alphanumeric pairing code.',
-    '配对码需要 4–16 位字母或数字':'Enter a 4–16 character alphanumeric pairing code.',
-    '配对设备已达到上限':'This connection has reached its device limit.',
-    '配对操作过于频繁':'Too many pairing attempts. Try again later.',
-    '原配对已结束':'The previous connection has ended.',
-    '请先断开当前配对':'Disconnect before pairing again.',
-    '尚未完成配对':'Pairing is not complete.',
-    '设备名称需要为 1–40 个字符':'Device names must contain 1–40 characters.',
-    '正在配对…':'Pairing…',
-    '已断开配对，请重新连接':'Disconnected. Please pair again.',
-    '未知错误':'An unknown error occurred.',
-  };
-  return Object.hasOwn(labels,text) ? labels[text] : text;
-}
 function feedback(text, error = false) {
-  $('feedback').textContent = homeFeedbackText(text);
+  lastFeedbackText = text;
+  $('feedback').textContent = uiText(text);
   $('feedback').className = error ? 'feedback error' : 'feedback';
   scheduleRoomView();
 }
 let toastTimer = null;
 function showToast(message) {
   if (toastTimer !== null) clearTimeout(toastTimer);
-  $('toast-message').textContent = message;
+  lastToastText = message;
+  $('toast-message').textContent = uiText(message);
   $('toast').hidden = false;
   toastTimer = setTimeout(() => {
     $('toast').hidden = true;
@@ -743,7 +911,7 @@ function showRoom(visible) {
   $('home-screen').hidden = visible;
   if (visible) setEntryLoading(false);
   else sizeHomeCode();
-  if (document.documentElement) document.documentElement.lang = !visible && homeEnglish ? 'en' : 'zh-CN';
+  if (document.documentElement) document.documentElement.lang = homeEnglish ? 'en' : 'zh-CN';
   updateConnectionSummary();
 }
 // Presence is confirmed by room signalling, not by a cached P2P flag.
@@ -754,25 +922,25 @@ function roomPresenceConfirmed() {
 function updateConnectionSummary() {
   const status = $('connection-status');
   if ($('room-screen').hidden) {
-    status.textContent = '未连接';
+    status.textContent = uiText('未连接');
     status.dataset.state = 'offline';
     return;
   }
   if (mirrorActionsUnavailable()) {
-    status.textContent = '配对同步中断';
+    status.textContent = uiText('配对同步中断');
     status.dataset.state = 'offline';
     return;
   }
   if (!roomPresenceConfirmed()) {
-    status.textContent = '正在恢复连接';
+    status.textContent = uiText('正在恢复连接');
     status.dataset.state = 'waiting';
     return;
   }
   const peers = [...state.peers.values()];
   const ready = peers.filter(peer => peer.ready).length;
-  status.textContent = !peers.length ? '已配对'
+  status.textContent = uiText(!peers.length ? '已配对'
     : ready === peers.length ? '文件直连就绪'
-      : ready ? '部分设备可直传' : '直连未就绪';
+      : ready ? '部分设备可直传' : '直连未就绪');
   status.dataset.state = !peers.length ? 'room' : ready === peers.length ? 'ready' : 'waiting';
 }
 function sendSignal(to, signal) {
@@ -851,7 +1019,7 @@ function beginDeviceNameEdit(labelId) {
   if (label.contentEditable === 'plaintext-only') return;
   label.contentEditable = 'plaintext-only';
   label.setAttribute('role', 'textbox');
-  label.setAttribute('aria-label', labelId === 'home-device-label' && homeEnglish ? 'Edit device name, Enter to save, Escape to cancel' : '编辑设备名称，回车保存，Esc 取消');
+  label.setAttribute('aria-label', tr('编辑设备名称，回车保存，Esc 取消', 'Edit device name, Enter to save, Escape to cancel'));
   label.focus();
   const range = document.createRange?.();
   const selection = window.getSelection?.();
@@ -870,7 +1038,7 @@ function finishDeviceNameEdit(labelId, cancel = false) {
   label.removeAttribute('aria-label');
   const previousName = deviceName();
   if (!cancel && saveDeviceName(nextName) && deviceName() !== previousName) {
-    showToast(labelId === 'home-device-label' && homeEnglish ? 'Device name updated' : '设备名称已修改');
+    showToast('设备名称已修改');
   }
   updateDeviceAvatar();
 }
@@ -2805,7 +2973,7 @@ function shareFiles(files, ownerTabId = localRoomTabId) {
   renderSentFiles();
   const ready = [...state.peers.values()].filter(peer => peer.ready).length;
   feedback(files.some(file => file.size > LARGE_FILE_WARNING_BYTES)
-    ? '大文件已加入共享列表；实验性传输可能因浏览器内存不足而失败'
+    ? '大文件已加入共享列表；传输可能因浏览器内存不足而失败'
     : ready ? '文件已加入共享列表' : '文件已分享，等待设备直连');
 }
 function withdrawSharedFile(offerId, fileId) {
@@ -2877,10 +3045,11 @@ function renderPeers() {
   list.replaceChildren();
   const peers = [...state.peers.values()];
   const present = roomPresenceConfirmed();
+  const readyCount = peers.filter(p => p.ready).length;
   $('device-count').textContent = present
-    ? `${peers.length} 台在线 · ${peers.filter(p => p.ready).length} 台可直传`
-    : $('room-screen').hidden ? '0 台' : '在线状态待确认';
-  if (!peers.length) list.append(elem('p', 'empty', '暂无已连接设备'));
+    ? tr(`${peers.length} 台在线 · ${readyCount} 台可直传`, `${peers.length} online · ${readyCount} ready`)
+    : $('room-screen').hidden ? tr('0 台', '0 devices') : uiText('在线状态待确认');
+  if (!peers.length) list.append(elem('p', 'empty', uiText('暂无已连接设备')));
   for (const peer of peers) {
     const row = elem('div', 'device-row');
     const avatar = elem('div', 'device-icon');
@@ -2889,7 +3058,7 @@ function renderPeers() {
     row.append(avatar);
     const info = elem('div', 'item-info');
     info.append(elem('strong', '', peerDisplayName(peer)), elem('span', '', !present
-      ? '在线状态待确认' : peer.ready ? '可直传' : `在线 · ${peerReadinessText(peer)}`));
+      ? uiText('在线状态待确认') : peer.ready ? uiText('可直传') : tr('在线', 'Online') + ' · ' + uiText(peerReadinessText(peer))));
     row.append(info);
     list.append(row);
   }
@@ -3195,21 +3364,24 @@ function renderDiagnostics() {
   root.replaceChildren();
   const current = roomPresenceConfirmed();
   const full = FULL_DEBUG && !mirroredRoom;
-  $('copy-diagnostics').textContent = full ? '复制完整诊断' : '复制诊断';
+  $('copy-diagnostics').textContent = uiText(full ? '复制完整诊断' : '复制诊断');
   if (mirrorActionsUnavailable()) {
-    root.append(elem('p','diagnostic-line','标签页同步中断，连接状态待确认'));
+    root.append(elem('p','diagnostic-line',uiText('标签页同步中断，连接状态待确认')));
   }
-  const roomEntry = ({created:'已创建',joined:'已加入',resumed:'已恢复'})[data.roomEntry] || '未进入';
-  root.append(elem('p','diagnostic-line', `配对连接：${data.signal === 'unknown' ? '待确认' : current ? '已连接' : '未就绪'} · 配对状态：${roomEntry}`));
+  const roomEntry = tr(({created:'已创建',joined:'已加入',resumed:'已恢复'})[data.roomEntry] || '未进入',
+    ({created:'Created',joined:'Joined',resumed:'Restored'})[data.roomEntry] || 'Not paired');
+  const connection = data.signal === 'unknown' ? tr('待确认','Unconfirmed') : current ? tr('已连接','Connected') : tr('未就绪','Not ready');
+  root.append(elem('p','diagnostic-line', tr(`配对连接：${connection} · 配对状态：${roomEntry}`, `Connection: ${connection} · Pairing: ${roomEntry}`)));
+  const direct = data.peers.filter(peer=>peer.canTransfer).length;
   root.append(elem('p','diagnostic-line',current
-    ? `在线设备：${data.peerCount} 台 · 可直传：${data.peers.filter(peer=>peer.canTransfer).length} 台`
-    : '设备在线状态待确认'));
+    ? tr(`在线设备：${data.peerCount} 台 · 可直传：${direct} 台`, `Online: ${data.peerCount} · Ready: ${direct}`)
+    : uiText('设备在线状态待确认')));
   if (data.signalErrors || data.signalKeepalive.timeouts) {
-    root.append(elem('p','diagnostic-line',`连接异常：${data.signalErrors} 次 · 心跳超时：${data.signalKeepalive.timeouts} 次`));
+    root.append(elem('p','diagnostic-line',tr(`连接异常：${data.signalErrors} 次 · 心跳超时：${data.signalKeepalive.timeouts} 次`, `Connection errors: ${data.signalErrors} · Timeouts: ${data.signalKeepalive.timeouts}`)));
   }
-  root.append(elem('p','diagnostic-line',full
+  root.append(elem('p','diagnostic-line',uiText(full
     ? '完整调试报告含配对凭据、网络地址及文件名，请勿公开分享。'
-    : '如遇连接或接收问题，可复制脱敏诊断。'));
+    : '如遇连接或接收问题，可复制脱敏诊断。')));
   if (!QA_MODE && !FULL_DEBUG) return;
   root.append(elem('p', 'diagnostic-line',
     `信令：${data.signal} · 配对状态：${data.roomEntry || '未进入'} · 心跳响应 ${data.signalKeepalive.acksReceived}/${data.signalKeepalive.sent} · 超时 ${data.signalKeepalive.timeouts} · 断开 ${data.signalKeepalive.disconnects} · 自动重连 ${data.signalKeepalive.reconnectsScheduled}`));
@@ -3242,7 +3414,7 @@ $('toggle-diagnostics').addEventListener('click', () => {
 $('copy-diagnostics').addEventListener('click', async () => {
   const reportData = await buildDiagnosticsReport();
   const full = reportData.fullDebug === true;
-  if (full && !confirm('完整调试报告含配对凭据、网络地址及文件名。请勿公开分享。确定复制或下载？')) return;
+  if (full && !confirm(uiText('完整调试报告含配对凭据、网络地址及文件名。请勿公开分享。确定复制或下载？'))) return;
   const report = JSON.stringify(reportData, null, 2);
   try { await navigator.clipboard.writeText(report); showToast('诊断已复制'); }
   catch {
@@ -3264,7 +3436,7 @@ function renderSentFiles() {
   const container = $('sent-files');
   container.replaceChildren();
   const shared = state.ownOffers.flatMap(offer => offer.files.map(file => ({ ...file, offerId: offer.offerId })));
-  $('shared-count').textContent = `${shared.length} 个文件`;
+  $('shared-count').textContent = fileCountText(shared.length);
   container.hidden = shared.length === 0;
   const present = roomPresenceConfirmed();
   for (const file of shared.slice().reverse()) {
@@ -3272,7 +3444,7 @@ function renderSentFiles() {
     line.append(elem('span', 'file-icon', '↑'));
     const info = elem('div', 'item-info');
     const count = [...state.peers.values()].filter(peer => peer.ready).length;
-    info.append(elem('strong', '', file.name), elem('span', '', `${humanSize(file.size)} · 已分享 · ${!present ? '等待配对连接' : count ? `可供 ${count} 台设备接收` : '等待设备直连'}`));
+    info.append(elem('strong', '', file.name), elem('span', '', `${humanSize(file.size)} · ${uiText('已分享')} · ${!present ? uiText('等待配对连接') : count ? tr(`可供 ${count} 台设备接收`, `Available to ${count} device(s)`) : uiText('等待设备直连')}`));
     line.append(info);
     const button = addButton(line, '移除',
       () => withdrawSharedFile(file.offerId, file.id), 'quiet-button small-button');
@@ -3297,7 +3469,7 @@ function renderRoomFiles() {
     const info = elem('div', 'item-info');
     info.append(elem('strong', '', file.name));
     if (job) {
-      info.append(elem('span', '', `${job.status} · ${humanSize(job.received)} / ${humanSize(job.size)}`));
+      info.append(elem('span', '', `${uiText(job.status)} · ${humanSize(job.received)} / ${humanSize(job.size)}`));
       const progress = elem('div', 'progress');
       const bar = elem('div');
       bar.style.width = `${job.size ? Math.min(100, job.received / job.size * 100) : (job.url || job.streamSaved ? 100 : 0)}%`;
@@ -3309,7 +3481,7 @@ function renderRoomFiles() {
         receiveRateLabel = {job,node:rate};
       }
       if (job.url && job.size === 0) {
-        info.append(elem('span', '', '空文件（0 B）可能无法在部分设备保存；校验通过不代表已保存到本地'));
+        info.append(elem('span', '', uiText('空文件（0 B）可能无法在部分设备保存；校验通过不代表已保存到本地')));
       }
     } else {
       info.append(elem('span', '', humanSize(file.size)));
@@ -3327,14 +3499,14 @@ function renderRoomFiles() {
         } else addButton(actions,'检测流式支持',()=>detectStreamCapability(offer),'secondary small-button');
       }
     } else if (job?.streamSaved) {
-      actions.append(elem('span','chip ready','已保存'));
+      actions.append(elem('span','chip ready',uiText('已保存')));
     } else if (job?.url) {
-      const link = elem('a', 'download-link', '保存');
+      const link = elem('a', 'download-link', uiText('保存'));
       link.href = job.url;
       link.download = job.name;
       actions.append(link);
       const release = addButton(actions, '清理缓存', () => {
-        if (confirm('清理此文件的接收缓存？不会删除已保存到设备的文件；未保存的文件需要重新接收。')) {
+        if (confirm(uiText('清理此文件的接收缓存？不会删除已保存到设备的文件；未保存的文件需要重新接收。'))) {
           releaseDownloadCache(job);
         }
       }, 'secondary small-button');
@@ -3359,14 +3531,14 @@ function renderRoomFiles() {
       }
     } else if (!job) {
       actions.append(elem('span', file.status === 'complete' ? 'chip ready' : 'chip',
-        ({ queued: '已加入队列', complete: '已接收', failed: '接收失败' })[file.status] || file.status));
+        uiText(({ queued: '已加入队列', complete: '已接收', failed: '接收失败' })[file.status] || file.status)));
     }
     if (job && canClearReceiveRecord(job)) {
       const clear = addButton(actions,'清除记录',()=>{
         const warning = job.status.includes('未确认写入清理')
           ? '写入清理结果未确认，请先检查目标文件。清除记录不会删除设备上的文件。确定清除？'
           : '清除此接收记录？不会删除设备上的文件；仍在共享的文件可重新接收。';
-        if (confirm(warning)) clearReceiveRecord(job);
+        if (confirm(uiText(warning))) clearReceiveRecord(job);
       },'quiet-button small-button');
       clear.disabled = mirrorActionsUnavailable();
     }
@@ -3387,8 +3559,8 @@ function renderRoomFiles() {
       offer.files.map(file => ({ offer, file })));
     const group = elem('div', 'request');
     const top = elem('div', 'request-head');
-    top.append(elem('strong', '', peer ? peerDisplayName(peer) : '已离线设备'),
-      elem('small', '', `${entries.length} 个文件`));
+    top.append(elem('strong', '', peer ? peerDisplayName(peer) : uiText('已离线设备')),
+      elem('small', '', fileCountText(entries.length)));
     group.append(top);
     for (const { offer, file } of entries) {
       const job = jobsByFile.get(`${offer.peerId}:${offer.offerId}:${file.id}`);
@@ -3399,7 +3571,7 @@ function renderRoomFiles() {
     const pending = entries.filter(({ file }) => file.status === 'pending');
     if (pending.length) {
       const foot = elem('div', 'request-footer');
-      const button = addButton(foot, `接收全部 (${pending.length})`,
+      const button = addButton(foot, tr(`接收全部 (${pending.length})`, `Receive all (${pending.length})`),
         () => pending.forEach(({ offer, file }) => acceptFile(offer, file)),
         'primary small-button');
       button.disabled = mirrorActionsUnavailable() || !peer?.ready;
@@ -3414,8 +3586,8 @@ function renderRoomFiles() {
   if (olderJobs.length) {
     const group = elem('div', 'request');
     const top = elem('div', 'request-head');
-    top.append(elem('strong', '', '已撤回或离线的文件'),
-      elem('small', '', `${olderJobs.length} 个文件`));
+    top.append(elem('strong', '', uiText('已撤回或离线的文件')),
+      elem('small', '', fileCountText(olderJobs.length)));
     group.append(top);
     for (const job of [...olderJobs].reverse()) appendFileRow(group, job, null, job);
     root.append(group);
@@ -3423,8 +3595,8 @@ function renderRoomFiles() {
 
   // Count currently shared remote files separately from retained history.
   // A job still attached to a share is counted once, not twice.
-  $('request-count').textContent = `${sharedCount} 个文件${olderJobs.length ? ` · ${olderJobs.length} 条历史` : ''}`;
-  if (!sharedCount && !olderJobs.length) root.append(elem('p', 'empty', '暂无文件'));
+  $('request-count').textContent = fileCountText(sharedCount) + (olderJobs.length ? tr(` · ${olderJobs.length} 条历史`, ` · ${olderJobs.length} history`) : '');
+  if (!sharedCount && !olderJobs.length) root.append(elem('p', 'empty', uiText('暂无文件')));
   syncReceiveRateTicker();
   qaRender();
 }
@@ -3598,7 +3770,7 @@ function leaveRoomLocally() {
 function leaveRoomEverywhere() {
   const code = mirroredRoom?.code || state.code;
   if (!code) return;
-  if (state.active && !confirm('当前有文件正在传输，退出将中断此任务。确定退出？')) return;
+  if (state.active && !confirm(uiText('当前有文件正在传输，退出将中断此任务。确定退出？'))) return;
   // Persistent room-scoped revision closes tabs delayed by background
   // throttling and prevents their queued Web Lock from reviving this room.
   try { window.localStorage.setItem(roomExitKey(code), crypto.randomUUID()); }
@@ -3694,19 +3866,33 @@ if (document.documentElement && typeof document.querySelectorAll === 'function')
     const langLabel = homeEnglish ? '切换为中文' : 'Switch to English';
     const dark = root.dataset.homeTheme === 'dark';
     const themeLabel = homeEnglish ? (dark ? 'Switch to light mode' : 'Switch to dark mode') : (dark ? '切换浅色模式' : '切换深色模式');
-    $('home-language').setAttribute('aria-label', langLabel); $('home-language').title = langLabel;
-    $('home-theme').setAttribute('aria-label', themeLabel); $('home-theme').title = themeLabel;
-    const roomThemeLabel = dark ? '切换浅色模式' : '切换深色模式';
-    $('room-theme').setAttribute('aria-label', roomThemeLabel); $('room-theme').title = roomThemeLabel;
-    root.lang = !$('home-screen').hidden && homeEnglish ? 'en' : 'zh-CN';
+    for (const id of ['home-language', 'room-language']) {
+      $(id).setAttribute('aria-label', langLabel); $(id).title = langLabel;
+    }
+    for (const id of ['home-theme', 'room-theme']) {
+      $(id).setAttribute('aria-label', themeLabel); $(id).title = themeLabel;
+    }
+    root.lang = homeEnglish ? 'en' : 'zh-CN';
     document.title = homeEnglish ? 'Samewave — Local network file sharing' : 'Samewave — 局域网文件互传';
     setEntryLoading(Boolean($('enter-room').disabled));
   };
-  $('home-language').onclick = () => {
+  const refreshLocalizedWorkspace = () => {
+    $('feedback').textContent = uiText(lastFeedbackText);
+    $('toast-message').textContent = uiText(lastToastText);
+    updateConnectionSummary();
+    if (!$('room-screen').hidden) {
+      renderPeers();
+      renderRoomFiles();
+    }
+  };
+  const toggleLanguage = () => {
     homeEnglish = !homeEnglish;
     try { window.localStorage.setItem('orbit-pair-language', homeEnglish ? 'en' : 'zh'); } catch {}
     applyHomePresentation();
+    refreshLocalizedWorkspace();
   };
+  $('home-language').onclick = toggleLanguage;
+  $('room-language').onclick = toggleLanguage;
   const toggleTheme = () => {
     root.dataset.homeTheme = root.dataset.homeTheme === 'dark' ? 'light' : 'dark';
     try { window.localStorage.setItem('orbit-pair-theme', root.dataset.homeTheme); } catch {}
@@ -3714,7 +3900,9 @@ if (document.documentElement && typeof document.querySelectorAll === 'function')
   };
   $('home-theme').onclick = toggleTheme;
   $('room-theme').onclick = toggleTheme;
-  $('home-help').onclick = () => { if (!guide.open) guide.showModal(); };
+  const openGuide = () => { if (!guide.open) guide.showModal(); };
+  $('home-help').onclick = openGuide;
+  $('room-help').onclick = openGuide;
   $('home-guide-close').onclick = () => guide.close();
   guide.addEventListener('click', event => {
     if (event.target !== guide) return;
@@ -3722,4 +3910,5 @@ if (document.documentElement && typeof document.querySelectorAll === 'function')
     if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) guide.close();
   });
   applyHomePresentation();
+  refreshLocalizedWorkspace();
 }

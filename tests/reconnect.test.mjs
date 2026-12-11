@@ -2657,7 +2657,9 @@ test('pairing hides duplicate non-error status while keeping error and room feed
   assert.match(html, /id="enter-room"[^>]*aria-busy/);
   assert.match(html, /id="entry-button-label">进入/);
   assert.match(html, /id="feedback"[^>]*role="status"/);
-  assert.match(html, /class="prototype-note"/);
+  assert.doesNotMatch(html, /class="prototype-note"|class="prototype-chip"|技术原型|实验性大文件传输/);
+  assert.match(html, /连接同一局域网<\/strong>/);
+  assert.match(html, /P2P 直传不保证仅经过局域网/);
   const t = harness();
   t.run("feedback('正在配对…')");
   assert.equal(t.elements.get('feedback').className, 'feedback');
@@ -4026,4 +4028,20 @@ test('failed selected host pair pauses ordinary file bytes and rejects persisten
   assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,16);
   assert.equal(t.receiver.savedBlobs.length,0);
   assert.equal(t.sender.run('diagnosticsSnapshot().peers[0].transfer.pathRechecksFailed'),1);
+});
+
+
+test('English presentation keeps canonical feedback and transfer status unchanged', () => {
+  const t = harness();
+  t.run("homeEnglish = true; feedback('已配对，等待设备 P2P 直连')");
+  assert.equal(t.elements.get('feedback').textContent, 'Paired. Waiting for direct connections.');
+  assert.equal(t.run('roomViewSnapshot().feedback'), '已配对，等待设备 P2P 直连');
+  t.run("showToast('设备名称已修改')");
+  assert.equal(t.elements.get('toast-message').textContent, 'Device name updated');
+  assert.equal(t.run("uiText('传输中')"), 'Receiving');
+  assert.equal(t.run("uiText('失败：文件大小不匹配')"), 'Failed: File size mismatch');
+  assert.equal(t.run("uiText('蓝色设备 分享了 2 个文件')"), '蓝色设备 shared 2 file(s).');
+  assert.equal(t.run("uiText('邀请链接：https://test.example/#room=0007')"), 'Invite link: https://test.example/#room=0007');
+  t.run("homeEnglish = false");
+  assert.equal(t.run("uiText('传输中')"), '传输中');
 });
