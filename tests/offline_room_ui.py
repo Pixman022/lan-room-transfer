@@ -208,9 +208,31 @@ with sync_playwright() as playwright:
         assert page.locator('.room-actions button').count() == 1
         assert page.locator('.room-actions button').inner_text() == '退出'
         assert page.locator('.site-header .brand').inner_text() == 'Samewave'
-        assert page.locator('.peer-panel #my-device-avatar').is_visible()
+        assert page.locator('.room-heading #my-device-avatar').is_visible()
+        assert page.locator('.peer-panel #my-device-avatar').count() == 0
+        assert page.locator('.peer-panel h2').inner_text() == '已连接设备'
+        assert page.locator('#peer-list .empty').inner_text() == '暂无已连接设备'
+        heading = page.locator('.room-heading').bounding_box()
+        identity = page.locator('.room-heading .identity-strip').bounding_box()
+        code = page.locator('.room-heading-copy').bounding_box()
+        exit_action = page.locator('.room-actions').bounding_box()
+        assert heading and identity and code and exit_action
+        assert abs(code['x'] + code['width'] / 2 - width / 2) <= 2
+        assert identity['x'] + identity['width'] <= code['x'] + 1
+        assert code['x'] + code['width'] <= exit_action['x'] + 1
+        assert abs(identity['y'] + identity['height']/2 - code['y'] - code['height']/2) <= 2
+        assert abs(exit_action['y'] + exit_action['height']/2 - code['y'] - code['height']/2) <= 2
+        assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
         assert page.locator('#my-device-avatar').evaluate("node => getComputedStyle(node).fontSize === '0px' && getComputedStyle(node).backgroundImage.includes('radial-gradient')")
-        assert page.locator('#my-device-avatar').evaluate("node => getComputedStyle(node).width === '48px' && getComputedStyle(node).height === '48px'")
+        avatar_size = '36px' if width <= 600 else '48px'
+        assert page.locator('#my-device-avatar').evaluate("node => getComputedStyle(node).width") == avatar_size
+        assert page.locator('#my-device-avatar').evaluate("node => getComputedStyle(node).height") == avatar_size
+        # The longest supported pairing code remains centered without overflow.
+        page.locator('#room-name').evaluate("node => node.textContent = 'ABCDEFGHIJKLMNOP'")
+        long_code = page.locator('.room-heading-copy').bounding_box()
+        assert long_code and abs(long_code['x'] + long_code['width']/2 - width/2) <= 2
+        assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+        page.locator('#room-name').evaluate("node => node.textContent = 'HOME2026'")
         assert page.locator('#room-screen .identity-strip').evaluate("node => getComputedStyle(node, '::before').content === 'none'")
         assert page.locator('#room-screen .room-grid').evaluate("node => getComputedStyle(node).gridTemplateColumns.split(' ').length") == (2 if width > 860 else 1)
         assert page.locator('#room-theme').is_visible()

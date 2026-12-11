@@ -364,22 +364,25 @@ body:has(#room-screen:not([hidden])) .top-status {gap:12px;}
 body:has(#room-screen:not([hidden])) .prototype-chip {border:0;background:transparent;}
 body:has(#room-screen:not([hidden])) .connection-status {background:var(--home-code-surface);color:var(--home-muted);font-weight:550;}
 main.app-shell:has(#room-screen:not([hidden])) {max-width:1240px;padding-inline:clamp(18px,4vw,46px);padding-bottom:16px;}
-#room-screen .room-heading {padding:26px 0 28px;}
+#room-screen .room-heading {display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:16px;padding:26px 0 28px;}
+#room-screen .room-heading-copy {justify-self:center;max-width:min(44vw,420px);}
+#room-screen .room-actions {justify-self:end;width:auto;flex-wrap:nowrap;}
 #room-screen .room-title-line {background:var(--home-code-surface);border-radius:999px;padding:6px 10px 6px 18px;backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);}
 #room-screen .room-title-line h1 {font-size:clamp(23px,2.3vw,32px);font-variant-numeric:tabular-nums;font-weight:740;}
-#room-screen .room-heading-copy > .tiny-label {padding-left:17px;margin-bottom:6px;}
+#room-screen .room-heading-copy > .tiny-label {text-align:center;margin-bottom:6px;}
 #room-screen .room-actions .quiet-button {border:0;background:var(--home-code-surface);border-radius:999px;padding:10px 20px;}
 #room-screen .room-grid {grid-template-columns:minmax(0,.85fr) minmax(0,1.35fr);gap:22px;}
 #room-screen .stack {min-width:0;gap:16px;}
 #room-screen .panel {min-width:0;border:1px solid var(--line);border-radius:24px;background:var(--paper);box-shadow:var(--shadow);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);}
 #room-screen .panel h2 {font-size:16px;font-weight:650;}
 #room-screen .peer-panel {min-height:0;}
-#room-screen .identity-strip {min-height:0;padding:8px 8px 18px;margin:0 0 18px;border-bottom:1px solid var(--line);}
-#room-screen .identity-main {flex-direction:column;gap:10px;width:100%;text-align:center;}
-#room-screen .identity-copy {display:flex;flex-direction:column;align-items:center;max-width:100%;}
+#room-screen .identity-strip {min-width:0;min-height:0;padding:0;margin:0;align-items:flex-start;}
+#room-screen .identity-main {gap:10px;width:100%;min-width:0;text-align:left;}
+#room-screen .identity-copy {display:flex;flex-direction:column;align-items:flex-start;min-width:0;max-width:100%;}
+#room-screen .identity-copy .device-name-line {max-width:100%;}
 #room-screen .identity-copy .tiny-label {order:2;margin:0;font-size:11px;}
 #room-screen .identity-copy strong {font-size:17px;font-weight:630;}
-#room-screen .identity-copy .device-name-text {max-width:min(50vw,240px);}
+#room-screen .identity-copy .device-name-text {max-width:240px;min-width:0;}
 #room-screen .avatar-lg {width:48px;height:48px;}
 #room-screen #my-device-avatar {font-size:0;border:0;background:var(--tint-lilac);box-shadow:inset 1px 1px 3px rgba(255,255,255,.9),inset -4px -6px 10px rgba(98,77,144,.19),0 6px 16px rgba(116,89,147,.19);}
 #room-screen .device-list {grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}
@@ -415,8 +418,19 @@ html[data-home-theme="dark"] #room-screen .drop-symbol {filter:brightness(.92);}
   body:has(#room-screen:not([hidden])) .top-status {gap:8px;}
   body:has(#room-screen:not([hidden])) .connection-status {padding:5px 8px;font-size:11px;}
   main.app-shell:has(#room-screen:not([hidden])) {padding-inline:14px;}
-  #room-screen .room-heading {padding:12px 0 20px;}
-  #room-screen .room-actions .quiet-button {padding:9px 14px;}
+  #room-screen .room-heading {grid-template-columns:minmax(0,1fr) minmax(0,50%) minmax(0,1fr);gap:6px;padding:12px 0 20px;}
+  #room-screen .room-heading-copy {max-width:100%;}
+  #room-screen .room-title-line {gap:3px;padding:5px 6px 5px 10px;}
+  #room-screen .room-title-line h1 {font-size:clamp(16px,4.4vw,22px);}
+  #room-screen .room-title-line .copy-room-code {width:24px;height:30px;flex:0 0 24px;}
+  #room-screen .room-title-line .copy-room-code svg {width:15px;height:15px;}
+  #room-screen .identity-main {flex-direction:column;align-items:flex-start;gap:5px;}
+  #room-screen .identity-copy strong {font-size:12px;}
+  #room-screen .identity-copy .device-name-line {gap:2px;}
+  #room-screen .identity-copy .edit-name-button {flex:0 0 22px;width:22px;height:26px;}
+  #room-screen .identity-copy .edit-name-button svg {width:14px;height:14px;}
+  #room-screen .avatar-lg {width:36px;height:36px;}
+  #room-screen .room-actions .quiet-button {padding:9px 10px;white-space:nowrap;}
   #room-screen .panel {padding:17px;border-radius:20px;}
   #room-screen .device-list {grid-template-columns:repeat(2,minmax(0,1fr));}
   #room-screen .drop-zone {min-height:154px;}
@@ -427,7 +441,5 @@ html[data-home-theme="dark"] #room-screen .drop-symbol {filter:brightness(.92);}
   body:has(#room-screen:not([hidden])) .brand {font-size:17px;gap:6px;}
   body:has(#room-screen:not([hidden])) .brand .orbit-brand-mark {width:26px;height:26px;}
   body:has(#room-screen:not([hidden])) .top-status {gap:5px;}
-  #room-screen .room-heading {gap:9px;}
-  #room-screen .room-actions {width:auto;}
   #room-screen .job-actions {max-width:none;}
 }

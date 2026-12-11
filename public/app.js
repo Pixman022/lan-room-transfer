@@ -2880,7 +2880,7 @@ function renderPeers() {
   $('device-count').textContent = present
     ? `${peers.length} 台在线 · ${peers.filter(p => p.ready).length} 台可直传`
     : $('room-screen').hidden ? '0 台' : '在线状态待确认';
-  if (!peers.length) list.append(elem('p', 'empty', '暂无其他设备'));
+  if (!peers.length) list.append(elem('p', 'empty', '暂无已连接设备'));
   for (const peer of peers) {
     const row = elem('div', 'device-row');
     const avatar = elem('div', 'device-icon');
