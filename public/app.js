@@ -223,17 +223,49 @@ const englishMessages = {
   "无法传递或打开保存授权，请重新选择保存位置": "Could not transfer or open save permission. Choose a save location again.",
   "保存请求已失效，请重新选择保存位置": "Save request expired. Choose a save location again.",
   "当前浏览器未授予跨标签写入权限，请重新选择或在传输标签页接收": "Cross-tab write access denied. Choose again or receive in the transfer tab.",
-  "无法验证跨标签写入权限，请重新选择保存位置": "Could not verify cross-tab write access. Choose a save location again."
+  "无法验证跨标签写入权限，请重新选择保存位置": "Could not verify cross-tab write access. Choose a save location again.",
+  "操作失败，请重试": "Something went wrong. Try again.",
+  "无法完成配对，请检查网络后重试": "Could not pair. Check your network and try again.",
+  "配对请求无效，请刷新后重试": "Invalid pairing request. Refresh and try again.",
+  "连接处理失败，请检查网络后重试": "Connection failed. Check your network and try again.",
+  "对端支持流式接收，可选择接收并保存": "The other device supports streaming. Choose Receive and save.",
+  "无法自动复制，请手动复制邀请链接": "Could not copy automatically. Copy the invite link manually.",
+  "无效的网站地址": "Invalid website address.",
+  "流式请求发送失败": "Could not send streaming request",
+  "流式文件启动信息不匹配": "Streaming file start information did not match",
+  "发送端流式传输失败": "Sender streaming transfer failed",
+  "流式数据块或写入额度无效": "Invalid streaming data or write allowance",
+  "写入确认发送失败": "Could not acknowledge written data",
+  "标签页关闭，请检查目标文件": "Tab closed. Check the destination file.",
+  "等待接收端写入额度超时": "Receiver write allowance timed out",
+  "文件数据块大小不匹配": "File chunk size mismatch",
+  "传输未完成，请重试": "Transfer could not complete. Try again.",
+  "文件已移除": "File removed",
+  "无法连接，请重试": "Could not connect. Please try again."
 };
 const tr = (zh, en) => homeEnglish ? en : zh;
-function uiText(text) {
-  if (!homeEnglish) return text;
+// Keep messages language-neutral in snapshots; normalize known translated
+// text from earlier tabs as well. File and device names are not translated.
+const chineseMessages = Object.fromEntries(Object.entries(englishMessages).reverse().map(([zh,en]) => [en,zh]));
+function canonicalUiText(text) {
   const value = String(text ?? '');
-  if (Object.hasOwn(englishMessages, value)) return englishMessages[value];
+  if (Object.hasOwn(chineseMessages, value)) return chineseMessages[value];
+  if (value.startsWith('Invite link: ')) return '邀请链接：' + value.slice('Invite link: '.length);
+  if (value.startsWith('Failed: ')) return '失败：' + canonicalUiText(value.slice('Failed: '.length));
+  return value;
+}
+function uiText(text) {
+  const value = canonicalUiText(text);
   if (value.startsWith('失败：')) {
-    const reason = value.slice(3);
-    return 'Failed: ' + (englishMessages[reason] || (/^[\x20-\x7e]+$/.test(reason) ? reason : 'Transfer could not complete. Try again.'));
+    const reason = canonicalUiText(value.slice(3));
+    const known = Object.hasOwn(englishMessages, reason) ? reason
+      : reason.startsWith('文件校验失败：') ? '文件校验失败'
+      : reason.includes('路径检查失败') ? '直连检查未通过'
+      : '传输未完成，请重试';
+    return tr('失败：' + known, 'Failed: ' + englishMessages[known]);
   }
+  if (!homeEnglish) return value;
+  if (Object.hasOwn(englishMessages, value)) return englishMessages[value];
   let match;
   if ((match = /^连接中断，将在 (\d+) 秒后自动恢复…$/.exec(value))) return `Connection interrupted. Reconnecting in ${match[1]} s…`;
   if ((match = /^连接已恢复，正在重新接收 (\d+) 个未完成文件$/.exec(value))) return `Connection restored. Receiving ${match[1]} unfinished files again.`;
@@ -438,7 +470,7 @@ function updateMirrorControls() {
 function sendMirrorAction(action) {
   if (!mirroredRoom) return;
   if (mirrorActionsUnavailable()) {
-    feedback('连接正在恢复，请稍后重试', true);
+    notify('连接正在恢复，请稍后重试', 'error');
     return;
   }
   mirroredRoom.channel.postMessage({ type: 'action', tabId: localRoomTabId, action });
@@ -539,7 +571,7 @@ function applyMirroredView(view) {
   renderDiagnostics();
   updateMirrorControls();
   $('qa-panel').hidden = true;
-  feedback(view.feedback || '配对信息已同步', view.feedbackError);
+  feedback(view.feedback || '', view.feedbackError);
 }
 function closeMirroredRoom() {
   if (!mirroredRoom) return;
@@ -575,7 +607,7 @@ function awaitRoomTakeover(mirror) {
     if (readRoomExitRevision(mirror.code) !== mirror.exitRevision) {
       closeMirroredRoom();
       currentRoomExitRevision = null;
-      feedback('已断开配对');
+      feedback(''); notify('已断开配对');
       return;
     }
     return new Promise(release => {
@@ -585,7 +617,7 @@ function awaitRoomTakeover(mirror) {
   }).catch(error => {
     if (error?.name !== 'AbortError') {
       trace('room.tab.takeover.failed', { error: String(error) });
-      if (mirroredRoom === mirror) feedback('自动恢复失败，请重新配对', true);
+      if (mirroredRoom === mirror) notify('自动恢复失败，请重新配对', 'error');
     }
   });
 }
@@ -656,7 +688,7 @@ function promoteMirroredRoom(mirror) {
 async function openMirroredRoom(code) {
   if (!window.BroadcastChannel) {
     setEntryLoading(false);
-    feedback('当前浏览器不支持配对页面同步，请使用另一标签页', true);
+    notify('当前浏览器不支持配对页面同步，请使用另一标签页', 'error');
     return;
   }
   const channel = new BroadcastChannel(roomChannelName(code));
@@ -686,7 +718,7 @@ async function openMirroredRoom(code) {
       if (!connected && mirroredRoom === mirror) {
         closeMirroredRoom();
         setEntryLoading(false);
-        feedback('暂时无法同步，请重新配对', true);
+        notify('暂时无法同步，请重新配对', 'error');
       }
       resolve();
     }, 6000);
@@ -695,6 +727,9 @@ async function openMirroredRoom(code) {
       if (data.type === 'snapshot' && data.view?.code === code) {
         if (!connected) { connected = true; clearTimeout(mirror.entryTimeout); resolve(); }
         applyMirroredView(data.view);
+      } else if (data.type === 'notice' && data.code === code && connected &&
+          typeof data.message === 'string' && ['success','info','warning','error'].includes(data.tone)) {
+        showToast(data.message, data.tone);
       } else if (data.type === 'handoff' && data.code === code) {
         updateMirrorResources(mirror, data);
       } else if (data.type === 'pending' && data.code === code) {
@@ -880,24 +915,44 @@ function pairingSignalMessage(text) {
     '房间操作过于频繁':'配对操作过于频繁',
     '尚未加入房间':'尚未完成配对',
   };
-  return Object.hasOwn(labels,text) ? labels[text] : text;
+  const value = canonicalUiText(text);
+  if (Object.hasOwn(labels, value)) return labels[value];
+  if (Object.hasOwn(englishMessages, value)) return value;
+  return '配对请求无效，请刷新后重试';
 }
+// Reserve page feedback for ongoing reconnection and the manually copyable
+// invitation URL. One-shot events use the single replaceable toast.
 function feedback(text, error = false) {
-  lastFeedbackText = text;
-  $('feedback').textContent = uiText(text);
+  lastFeedbackText = canonicalUiText(text);
+  $('feedback').textContent = uiText(lastFeedbackText);
   $('feedback').className = error ? 'feedback error' : 'feedback';
   scheduleRoomView();
 }
 let toastTimer = null;
-function showToast(message) {
+function showToast(message, tone = 'success') {
   if (toastTimer !== null) clearTimeout(toastTimer);
-  lastToastText = message;
-  $('toast-message').textContent = uiText(message);
-  $('toast').hidden = false;
+  lastToastText = canonicalUiText(message);
+  const toast = $('toast');
+  toast.dataset.tone = tone;
+  toast.setAttribute('aria-live', tone === 'error' ? 'assertive' : 'polite');
+  $('toast-icon').textContent = tone === 'success' ? '✓' : tone === 'info' ? 'i' : '!';
+  $('toast-message').textContent = uiText(lastToastText);
+  toast.hidden = false;
   toastTimer = setTimeout(() => {
-    $('toast').hidden = true;
+    toast.hidden = true;
+    lastToastText = '';
+    $('toast-message').textContent = '';
     toastTimer = null;
-  }, 2400);
+  }, tone === 'success' ? 2400 : tone === 'warning' ? 5000 : 3600);
+}
+// Send a transient notice only once to other tabs of this device rather
+// than repeating it in every heartbeat snapshot.
+function notify(message, tone = 'info') {
+  const text = canonicalUiText(message);
+  showToast(text, tone);
+  if (ownerRoomChannel && !mirroredRoom && state.code === ownerRoomChannel.code) {
+    ownerRoomChannel.channel.postMessage({type:'notice', code:state.code, message:text, tone});
+  }
 }
 function setEntryLoading(loading) {
   $('enter-room').disabled = loading;
@@ -988,15 +1043,16 @@ function updateDeviceAvatar() {
   $('home-device-label').textContent = deviceName();
   paintDeviceAvatar($('my-device-avatar'), deviceName());
   $('my-device-label').textContent = deviceName();
+  $('my-device-label').title = deviceName();
 }
 function saveDeviceName(rawName) {
   if (mirrorActionsUnavailable()) {
-    feedback('配对同步中断，暂时无法修改设备名称', true);
+    notify('配对同步中断，暂时无法修改设备名称', 'error');
     return null;
   }
   const name = String(rawName ?? '').replace(/\s+/g, ' ').trim();
   if (!name || name.length > 40) {
-    feedback('设备名称需要为 1–40 个字符', true);
+    notify('设备名称需要为 1–40 个字符', 'error');
     return null;
   }
   const changed = name !== currentDeviceName;
@@ -1182,7 +1238,7 @@ function connect(action) {
     err => {
       trace('websocket.message.handler.error', { error: String(err), stack: err?.stack });
       recordSignalError(err.message);
-      feedback(`连接处理失败：${err.message}`, true);
+      notify('连接处理失败，请检查网络后重试', 'error');
     },
   );
   ws.addEventListener('message', event => {
@@ -1198,7 +1254,8 @@ function connect(action) {
   });
   ws.addEventListener('error', event => {
     trace('websocket.error', { type: event.type, readyState: ws.readyState });
-    feedback(state.code ? '协调服务暂不可用，正在等待恢复…' : '无法连接协调服务，请检查地址与网络', true);
+    if (state.code) feedback('协调服务暂不可用，正在等待恢复…', true);
+    else notify('无法连接协调服务，请检查地址与网络', 'error');
   });
 }
 async function handleServer(msg) {
@@ -1213,7 +1270,7 @@ async function handleServer(msg) {
       break;
     case 'error':
       recordSignalError(msg.message);
-      feedback(pairingSignalMessage(msg.message || '未知错误'), true);
+      notify(pairingSignalMessage(msg.message || '未知错误'), 'error');
       // On reconnect, the prior room code remains set but welcome has not
       // arrived yet. Close the rejected socket so the retry loop can continue.
       if (!state.generation && state.ws) {
@@ -1251,9 +1308,10 @@ async function handleServer(msg) {
       if (msg.name !== currentDeviceName) {
         state.ws?.send(JSON.stringify({ type: 'rename', name: currentDeviceName }));
       }
-      feedback(restored && msg.created === true
+      feedback('');
+      if (restored) notify(msg.created === true
         ? '原配对已结束，已使用原配对码建立新连接，正在重新建立 P2P 直连'
-        : restored ? '连接已恢复，正在重建 P2P 直连' : '已配对，等待设备 P2P 直连');
+        : '连接已恢复，正在重建 P2P 直连');
       for (const other of msg.peers) await createPeer(other.id, other.name, true, other.generation);
       renderPeers(); renderRoomFiles(); renderSentFiles(); break;
     }
@@ -1264,7 +1322,7 @@ async function handleServer(msg) {
       dropPeer(msg.id, msg.generation);
       break;
     case 'peer-unavailable':
-      if (dropPeer(msg.id, msg.generation)) feedback('目标设备连接已失效，已清理旧会话');
+      if (dropPeer(msg.id, msg.generation)) notify('目标设备连接已失效，已清理旧会话');
       break;
     case 'peer-name': {
       const peer = state.peers.get(msg.id);
@@ -1353,7 +1411,7 @@ function schedulePeerTimeout(peer, delay = PEER_CONNECT_TIMEOUT_MS) {
       peer.reason = '正在重新协商直连';
       renderPeers();
       void createPeer(peer.id, peer.name, true, peer.generation, peer.attempt + 1, true)
-        .catch(err => { recordSignalError(err.message); feedback('重新协商失败', true); });
+        .catch(err => { recordSignalError(err.message); notify('重新协商失败', 'error'); });
     } else if (peer.initiator && peer.attempt === PEER_PRIMARY_ATTEMPTS) {
       // After two normal attempts, let the original answerer offer.
       // Keep two bounded attempts for each direction rather than waiting for
@@ -1366,7 +1424,7 @@ function schedulePeerTimeout(peer, delay = PEER_CONNECT_TIMEOUT_MS) {
           sendSignal(next.id, { type: 'retry', attempt: PEER_PRIMARY_ATTEMPTS + 1 });
           renderPeers();
         })
-        .catch(err => { recordSignalError(err.message); feedback('反向协商失败', true); });
+        .catch(err => { recordSignalError(err.message); notify('反向协商失败', 'error'); });
     } else if (!peer.initiator && peer.attempt > 0 &&
                peer.attempt < PEER_MAX_ATTEMPTS &&
                peer.attempt !== PEER_PRIMARY_ATTEMPTS &&
@@ -1841,7 +1899,7 @@ async function receiveChannel(peer, data) {
     }
     state.offers.set(key, offer);
     renderRoomFiles();
-    feedback(`${peerDisplayName(peer)} 分享了 ${msg.files.length} 个文件`);
+    notify(`${peerDisplayName(peer)} 分享了 ${msg.files.length} 个文件`);
     // Closing the previous transport tab loses its active DataChannel. Once
     // the new controller has re-established a verified P2P channel and the
     // original source reannounces its offer, restart pending transfers from
@@ -1867,7 +1925,7 @@ async function receiveChannel(peer, data) {
         msg.headerBytes === STREAM_HEADER_BYTES) {
       peer.streamReceiveVersion = STREAM_VERSION;
       renderRoomFiles();
-      feedback('对端支持流式接收，可选择接收并保存');
+      notify('对端支持流式接收，可选择接收并保存');
     }
   } else if (['stream-request-ack', 'stream-start', 'stream-end', 'stream-error', 'stream-canceled'].includes(msg.kind)) {
     handleStreamReceiveControl(peer, msg);
@@ -2224,8 +2282,8 @@ function detectStreamCapability(offer) {
   if (!peer) return;
   peer.streamHelloRequested = true;
   if (sendPeer(peer, {kind:'stream-hello', version:STREAM_VERSION})) {
-    feedback('已发送流式能力检测，请确认发送端也开启验收模式');
-  } else feedback('流式能力检测失败', true);
+    notify('已发送流式能力检测，请确认发送端也开启验收模式');
+  } else notify('流式能力检测失败', 'error');
 }
 function streamTarget(offer, file) {
   const peer = streamPeer(offer);
@@ -2274,15 +2332,15 @@ async function openStreamWriter(handle, offer, file, current) {
     if (current() && startStreamReceive(offer,file,writable)) return true;
   } catch (err) {
     if (!writable) {
-      if (err?.name !== 'AbortError') feedback('无法打开流式保存文件，请检查权限或选择普通接收',true);
+      if (err?.name !== 'AbortError') notify('无法打开流式保存文件，请检查权限或选择普通接收', 'error');
       return false;
     }
   }
   if (writable) {
     try { await writable.abort(); }
-    catch { feedback('无法确认写入清理，请检查目标文件',true); return false; }
+    catch { notify('无法确认写入清理，请检查目标文件', 'error'); return false; }
   }
-  feedback('文件来源或接收队列已改变，请重新选择',true);
+  notify('文件来源或接收队列已改变，请重新选择', 'error');
   return false;
 }
 async function chooseStreamFile(offer, file) {
@@ -2302,7 +2360,7 @@ async function chooseStreamFile(offer, file) {
     if (mirror) {
       const fresh = mirrorStreamTicket(offer,file);
       if (!fresh || Object.keys(ticket).some(key=>ticket[key]!==fresh[key])) {
-        feedback('文件来源或接收队列已改变，请重新选择',true); return;
+        notify('文件来源或接收队列已改变，请重新选择', 'error'); return;
       }
       if (!handle || handle.kind !== 'file') throw Error('invalid file handle');
       // A one-shot same-origin structured clone, not a snapshot, IndexedDB
@@ -2310,12 +2368,12 @@ async function chooseStreamFile(offer, file) {
       const channel = new BroadcastChannel(streamSaveChannelName(ticket.code,ticket.ownerTabId));
       try { channel.postMessage({kind:'stream-save',...ticket,handle}); }
       finally { channel.close(); }
-      feedback('已发送保存请求，请查看接收状态');
+      notify('已发送保存请求，请查看接收状态');
     } else {
       await openStreamWriter(handle,offer,file,()=>current() && streamTarget(offer,file)?.peer===target.peer);
     }
   } catch (err) {
-    if (err?.name !== 'AbortError') feedback('无法传递或打开保存授权，请重新选择保存位置',true);
+    if (err?.name !== 'AbortError') notify('无法传递或打开保存授权，请重新选择保存位置', 'error');
   } finally {
     setStreamPickerPending(false);
   }
@@ -2333,7 +2391,7 @@ async function acceptDelegatedStreamSave(owner, message) {
       message.exitRevision !== readRoomExitRevision(owner.code) ||
       !handle || handle.kind !== 'file' || typeof handle.queryPermission !== 'function' ||
       typeof handle.createWritable !== 'function') {
-    feedback('保存请求已失效，请重新选择保存位置',true);
+    notify('保存请求已失效，请重新选择保存位置', 'error');
     broadcastRoomView(); return;
   }
   // Consume the revision before any await. Competing tabs and replays
@@ -2347,12 +2405,12 @@ async function acceptDelegatedStreamSave(owner, message) {
     // Never request permission from a background tab, and never silently
     // use a different save mode. The initiating tab supplied the grant.
     if (await handle.queryPermission({mode:'readwrite'}) !== 'granted') {
-      feedback('当前浏览器未授予跨标签写入权限，请重新选择或在传输标签页接收',true); return;
+      notify('当前浏览器未授予跨标签写入权限，请重新选择或在传输标签页接收', 'error'); return;
     }
-    if (!current()) { feedback('保存请求已失效，请重新选择保存位置',true); return; }
+    if (!current()) { notify('保存请求已失效，请重新选择保存位置', 'error'); return; }
     await openStreamWriter(handle,offer,file,current);
   } catch {
-    feedback('无法验证跨标签写入权限，请重新选择保存位置',true);
+    notify('无法验证跨标签写入权限，请重新选择保存位置', 'error');
   } finally {
     setStreamPickerPending(false);
   }
@@ -2573,7 +2631,7 @@ function restartHandoffReceives(offer) {
     restored += 1;
   }
   if (restored) {
-    feedback(`连接已恢复，正在重新接收 ${restored} 个未完成文件`);
+    notify(`连接已恢复，正在重新接收 ${restored} 个未完成文件`);
     renderRoomFiles();
     startNext();
   }
@@ -2756,7 +2814,7 @@ function forgetReceiveRecord(job, message) {
   const file = offer?.files.find(item => item.id === job.fileId &&
     item.name === job.name && item.size === job.size);
   if (file) file.status = 'pending';
-  feedback(message);
+  notify(message, 'success');
   // Immediate release notification also protects a follower taking over
   // before it receives the next normal snapshot.
   broadcastRoomHandoff(roomJobKey(job));
@@ -2783,7 +2841,7 @@ function clearReceiveRecord(job) {
   forgetReceiveRecord(job, '已清除接收记录');
 }
 function retryJob(job) {
-  if (job.streamMode) { feedback('请重新选择流式保存位置',true); return; }
+  if (job.streamMode) { notify('请重新选择流式保存位置', 'error'); return; }
   if (mirroredRoom) {
     sendMirrorAction({ kind: 'retry', peerId: job.peerId, offerId: job.offerId, fileId: job.fileId });
     return;
@@ -2793,7 +2851,7 @@ function retryJob(job) {
   const file = offer?.files.find(f => f.id === job.fileId);
   if (!file) {
     job.status = '已撤回';
-    feedback('该文件已被撤回，无法重试', true);
+    notify('该文件已被撤回，无法重试', 'error');
     renderRoomFiles();
     return;
   }
@@ -2947,14 +3005,14 @@ function syncSharedOffers(peer) {
   }
 }
 function shareFiles(files, ownerTabId = localRoomTabId) {
-  if (mirroredRoom) {
-    if (files.length) sendMirrorAction({ kind: 'share', files });
-    return;
-  }
-  if (!state.code) { feedback('请先完成配对', true); return; }
-  if (!files.length || files.length > MAX_FILES) { feedback('一次请选择 1–20 个文件', true); return; }
+  if (!state.code) { notify('请先完成配对', 'error'); return; }
+  if (!files.length || files.length > MAX_FILES) { notify('一次请选择 1–20 个文件', 'error'); return; }
   if (files.some(file => !Number.isSafeInteger(file.size) || file.size < 0)) {
-    feedback('文件大小无效', true); return;
+    notify('文件大小无效', 'error'); return;
+  }
+  if (mirroredRoom) {
+    sendMirrorAction({ kind: 'share', files });
+    return;
   }
   const offerId = crypto.randomUUID();
   const fileMap = new Map();
@@ -2972,9 +3030,9 @@ function shareFiles(files, ownerTabId = localRoomTabId) {
   for (const peer of state.peers.values()) syncSharedOffers(peer);
   renderSentFiles();
   const ready = [...state.peers.values()].filter(peer => peer.ready).length;
-  feedback(files.some(file => file.size > LARGE_FILE_WARNING_BYTES)
-    ? '大文件已加入共享列表；传输可能因浏览器内存不足而失败'
-    : ready ? '文件已加入共享列表' : '文件已分享，等待设备直连');
+  const large = files.some(file => file.size > LARGE_FILE_WARNING_BYTES);
+  notify(large ? '大文件已加入共享列表；传输可能因浏览器内存不足而失败'
+    : ready ? '文件已加入共享列表' : '文件已分享，等待设备直连', large ? 'warning' : 'success');
 }
 function withdrawSharedFile(offerId, fileId) {
   if (mirroredRoom) {
@@ -3057,7 +3115,9 @@ function renderPeers() {
     paintDeviceAvatar(avatar, peer.name);
     row.append(avatar);
     const info = elem('div', 'item-info');
-    info.append(elem('strong', '', peerDisplayName(peer)), elem('span', '', !present
+    const nameLabel = elem('strong', '', peerDisplayName(peer));
+    nameLabel.title = nameLabel.textContent;
+    info.append(nameLabel, elem('span', '', !present
       ? uiText('在线状态待确认') : peer.ready ? uiText('可直传') : tr('在线', 'Online') + ' · ' + uiText(peerReadinessText(peer))));
     row.append(info);
     list.append(row);
@@ -3427,8 +3487,8 @@ $('copy-diagnostics').addEventListener('click', async () => {
       link.download = full ? 'lan-room-ice-debug.json' : 'lan-room-ice-diagnostics.json';
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      feedback(full ? '复制受限，已尝试下载完整诊断 JSON' : '复制受限，已尝试下载脱敏诊断 JSON');
-    } catch { feedback('无法复制或下载，请截图诊断区域', true); }
+      notify(full ? '复制受限，已尝试下载完整诊断 JSON' : '复制受限，已尝试下载脱敏诊断 JSON', 'warning');
+    } catch { notify('无法复制或下载，请截图诊断区域', 'error'); }
   }
 });
 function renderSentFiles() {
@@ -3708,7 +3768,7 @@ $('enter-room').onclick = async () => {
       if (acquired) releaseRoomTab(false);
       currentRoomExitRevision = null;
       setEntryLoading(false);
-      feedback('已断开配对，请重新连接');
+      feedback(''); notify('已断开配对，请重新连接');
       return;
     }
     if (!acquired) {
@@ -3723,14 +3783,16 @@ $('enter-room').onclick = async () => {
   } catch (e) {
     releaseRoomTab();
     setEntryLoading(false);
-    feedback(e.message, true);
+    feedback('');
+    const message = canonicalUiText(e?.message);
+    notify(Object.hasOwn(englishMessages, message) ? message : '无法完成配对，请检查网络后重试', 'error');
   }
 };
 function leaveRoomLocally() {
   if (mirroredRoom) {
     closeMirroredRoom();
     currentRoomExitRevision = null;
-    feedback('已断开配对');
+    feedback(''); notify('已断开配对');
     return;
   }
   if (!state.code && !ownerRoomChannel) return;
@@ -3765,7 +3827,7 @@ function leaveRoomLocally() {
   state.generation = ''; state.lastRoomEntry = null;
   currentRoomExitRevision = null;
   setEntryLoading(false);
-  showRoom(false); renderPeers(); renderSentFiles(); feedback('已断开配对');
+  showRoom(false); renderPeers(); renderSentFiles(); feedback(''); notify('已断开配对');
 }
 function leaveRoomEverywhere() {
   const code = mirroredRoom?.code || state.code;
@@ -3792,9 +3854,15 @@ $('copy-room-link').onclick = async () => {
   if (!state.code) return;
   let link;
   try { link = createRoomShareLink(location.origin, state.code); }
-  catch { feedback('无法生成邀请链接', true); return; }
-  try { await navigator.clipboard.writeText(link); showToast('邀请链接已复制'); }
-  catch { feedback(`邀请链接：${link}`); }
+  catch { notify('无法生成邀请链接', 'error'); return; }
+  try {
+    await navigator.clipboard.writeText(link);
+    if (lastFeedbackText.startsWith('邀请链接：')) feedback('');
+    showToast('邀请链接已复制');
+  } catch {
+    feedback(`邀请链接：${link}`);
+    showToast('无法自动复制，请手动复制邀请链接', 'warning');
+  }
 };
 $('drop-zone').addEventListener('click', () => {
   const picker = $('send-files');

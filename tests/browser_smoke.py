@@ -380,7 +380,7 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
     a.wait_for_function("""() =>
         window.__smokeWebSockets.length >= 2 &&
         window.__smokeWebSockets.at(-1).readyState === WebSocket.OPEN &&
-        document.getElementById('feedback').textContent.includes('原配对已结束')
+        document.getElementById('toast-message').textContent.includes('原配对已结束')
     """, timeout=15000)
     assert '配对状态：已创建' in a.locator('#diagnostics-content').inner_text()
     assert a.locator('#room-name').inner_text() == 'HOME2026'

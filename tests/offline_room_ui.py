@@ -165,15 +165,29 @@ with sync_playwright() as playwright:
         assert page.locator('#enter-room').is_enabled()
         assert page.locator('#entry-loading-icon').is_hidden()
         assert page.locator('#entry-button-label').inner_text() == '进入'
-        # Pairing status is already on the join button. Never repeat it above
-        # the page; retain real errors and put transfer limitations in Help.
+        # Validation is a localized, temporary toast, not a page-level error.
+        page.locator('#edit-home-device-name').click()
+        page.locator('#home-device-label').fill('')
+        page.locator('#home-device-label').press('Enter')
+        assert page.locator('#home-device-label').inner_text() == 'Coral Fox'
+        assert page.locator('#toast-message').inner_text() == '设备名称需要为 1–40 个字符'
+        assert page.locator('#toast').get_attribute('data-tone') == 'error'
+        assert page.locator('#feedback').is_hidden()
+        page.locator('#home-language').click()
+        assert page.locator('#toast-message').inner_text() == 'Device names must contain 1–40 characters.'
+        page.locator('#home-language').click()
+        assert page.locator('#toast-message').inner_text() == '设备名称需要为 1–40 个字符'
+        page.locator('#toast').wait_for(state='hidden', timeout=5000)
+        assert page.locator('#toast-message').inner_text() == ''
+        page.locator('#room-code-input').fill('12')
+        page.locator('#enter-room').click()
+        assert page.locator('#toast-message').inner_text() == '配对码需要 4–16 位字母或数字'
+        assert page.locator('#feedback').is_hidden()
+        # Pairing progress remains in the Enter button.
         page.evaluate("feedback('正在配对…')")
         assert page.locator('#feedback').is_hidden()
         assert page.locator('.prototype-note').count() == 0
         assert page.locator('.prototype-chip').count() == 0
-        page.evaluate("feedback('无法连接房间，请重试', true)")
-        assert page.locator('#feedback').is_visible()
-        assert '无法连接房间' in page.locator('#feedback').inner_text()
         page.evaluate("feedback('')")
         assert page.locator('#feedback').is_hidden()
         # Header status uses distinct offline/waiting/ready color dots.
@@ -201,10 +215,12 @@ with sync_playwright() as playwright:
             document.getElementById('my-device-label').textContent = 'Coral Fox';
             d.renderPeers();
         }''')
-        # Room feedback must remain visible when the room screen is active.
-        page.evaluate("feedback('已配对')")
+        # Only an ongoing state (or an actionable invite fallback) may stay.
+        page.evaluate("feedback('正在恢复连接…')")
         assert page.locator('#feedback').is_visible()
-        assert page.locator('#feedback').inner_text() == '已配对'
+        assert page.locator('#feedback').inner_text() == '正在恢复连接…'
+        page.evaluate("feedback('')")
+        assert page.locator('#feedback').is_hidden()
         # A single icon copies the invite URL, not the raw pairing code.
         assert page.locator('#copy-code').count() == 0
         assert page.locator('.room-title-line button').count() == 1
@@ -241,9 +257,16 @@ with sync_playwright() as playwright:
         assert abs(exit_action['y'] + exit_action['height']/2 - code['y'] - code['height']/2) <= 2
         assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
         assert page.locator('#my-device-avatar').evaluate("node => getComputedStyle(node).fontSize === '0px' && getComputedStyle(node).backgroundImage.includes('radial-gradient')")
-        avatar_size = '36px' if width <= 600 else '48px'
+        avatar_size = '24px' if width <= 370 else '26px' if width <= 600 else '48px'
         assert page.locator('#my-device-avatar').evaluate("node => getComputedStyle(node).width") == avatar_size
         assert page.locator('#my-device-avatar').evaluate("node => getComputedStyle(node).height") == avatar_size
+        avatar_box = page.locator('#my-device-avatar').bounding_box()
+        name_box = page.locator('#my-device-label').bounding_box()
+        assert avatar_box and name_box
+        assert name_box['x'] >= avatar_box['x'] + avatar_box['width'] - 1
+        assert name_box['y'] + name_box['height']/2 <= avatar_box['y'] + avatar_box['height'] + 1
+        if width <= 600:
+            assert page.locator('#my-device-label').evaluate("node => getComputedStyle(node).whiteSpace") == 'nowrap'
         # The longest supported pairing code remains centered without overflow.
         page.locator('#room-name').evaluate("node => node.textContent = 'ABCDEFGHIJKLMNOP'")
         long_code = page.locator('.room-heading-copy').bounding_box()
@@ -452,7 +475,19 @@ with sync_playwright() as playwright:
         assert page.locator('#peer-list .device-icon').first.inner_text() == ''
         assert page.locator('#peer-list .device-icon').first.evaluate("node => node.style.backgroundImage === (() => { const el = document.createElement('div'); el.style.backgroundImage = deviceAvatar('Amber Bear'); return el.style.backgroundImage; })()")
         assert page.locator('#peer-list .device-icon').evaluate_all("nodes => nodes.every(n => getComputedStyle(n).backgroundImage.includes('radial-gradient'))")
-        assert page.locator('#peer-list .device-icon').evaluate_all("nodes => nodes.every(node => getComputedStyle(node).width === '40px' && getComputedStyle(node).height === '40px')")
+        peer_size = '28px' if width <= 370 else '30px' if width <= 600 else '40px'
+        assert page.locator('#peer-list .device-icon').evaluate_all(f"nodes => nodes.every(node => getComputedStyle(node).width === '{peer_size}' && getComputedStyle(node).height === '{peer_size}')")
+        if width <= 600:
+            assert page.locator('#peer-list .device-row').evaluate_all("""nodes => nodes.every(row => {
+                const avatar = row.querySelector('.device-icon').getBoundingClientRect();
+                const name = row.querySelector('strong').getBoundingClientRect();
+                return getComputedStyle(row).flexDirection === 'row' &&
+                    getComputedStyle(row.querySelector('strong')).whiteSpace === 'nowrap' &&
+                    name.left >= avatar.right - 1 && name.top < avatar.bottom;
+            })""")
+        page.evaluate("shareFiles(Array.from({length:21},()=>({size:1,name:'test.txt'})))")
+        assert page.locator('#toast-message').inner_text() == '一次请选择 1–20 个文件'
+        assert page.locator('#feedback').is_hidden()
         page.locator('#edit-device-name').click()
         assert page.locator('#my-device-label').get_attribute('contenteditable') == 'plaintext-only'
         page.locator('#my-device-label').fill('Not saved')

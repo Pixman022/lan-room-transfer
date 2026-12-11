@@ -148,14 +148,17 @@ function harness({debug = false, realRoutePolicy = false, realChecksum = false, 
   });
   vm.runInContext(appSource, context, {filename:'app.js'});
   const run = expression => vm.runInContext(expression, context);
-  return {state: run('state'), run, timers, intervals, elements, FakeWebSocket, FakeRTCPeerConnection, debugMessages, savedBlobs, revokedUrls};
+  return {state: run('state'), run, timers, intervals, elements, FakeWebSocket, FakeRTCPeerConnection, debugMessages, savedBlobs, revokedUrls,
+    // Keep controller timing assertions independent of presentation-only toasts.
+    get transportTimers() { return new Map([...timers].filter(([id]) => id !== run('toastTimer'))); },
+  };
 }
 const join = async (t, socket, generation='gen-1') => {
   socket.open();
   await t.run('handleServer({type:"welcome",code:"5832",id:"local-id",token:"local-token",generation:"' + generation + '",name:"Amber Fox",peers:[]})');
 };
 const fireNextTimer = t => {
-  const [id, timer] = t.timers.entries().next().value;
+  const [id, timer] = t.transportTimers.entries().next().value;
   t.timers.delete(id);
   timer.cb();
 };
@@ -695,7 +698,7 @@ function goodPathStats(remoteType='host') {
   ]);
 }
 function routeTimer(t) {
-  const found=[...t.sender.timers.entries()].find(([, timer])=>timer.ms===250);
+  const found=[...t.sender.transportTimers.entries()].find(([, timer])=>timer.ms===250);
   assert.ok(found,'expected 250 ms fail-closed route recheck wait');
   const [id, timer]=found;
   t.sender.timers.delete(id);
@@ -717,7 +720,7 @@ test('a missing selected-pair getStats sample pauses file bytes, then recovers s
   let checks=0;
   t.a.pc.getStats=async()=>++checks===3?new Map():goodPathStats();
   const original=offerLargeFile(t);
-  await flushUntil(()=>[...t.sender.timers.values()].some(x=>x.ms===250));
+  await flushUntil(()=>[...t.sender.transportTimers.values()].some(x=>x.ms===250));
   assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,16,
     'file bytes must pause at the failed checkpoint');
   // The linked fake DataChannel delivers events on the next event-loop turn.
@@ -739,7 +742,7 @@ test('an unsafe selected candidate immediately stops transfer without retrying o
   assert.match(t.receiver.state.jobs[0].status,/non-host/);
   assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,16,
     'route denial must stop the remaining chunks');
-  assert.equal(t.sender.timers.size,1,'no route-check retry timer on unsafe candidate');
+  assert.equal(t.sender.transportTimers.size,1,'no route-check retry timer on unsafe candidate');
   assert.equal(t.receiver.savedBlobs.length,0,'partial received file is never saved');
   assert.equal(t.sender.run('diagnosticsSnapshot().peers[0].transfer.pathRechecksRetried'),0);
   assert.equal(t.sender.run('diagnosticsSnapshot().peers[0].transfer.pathRechecksFailed'),1);
@@ -750,10 +753,10 @@ test('persistent absent ICE statistics fail closed after only two paused recheck
   let checks=0;
   t.a.pc.getStats=async()=>++checks>=3?new Map():goodPathStats();
   offerLargeFile(t);
-  await flushUntil(()=>[...t.sender.timers.values()].some(x=>x.ms===250));
+  await flushUntil(()=>[...t.sender.transportTimers.values()].some(x=>x.ms===250));
   assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,16);
   routeTimer(t);
-  await flushUntil(()=>[...t.sender.timers.values()].some(x=>x.ms===250));
+  await flushUntil(()=>[...t.sender.transportTimers.values()].some(x=>x.ms===250));
   assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,16);
   routeTimer(t);
   await flushUntil(()=>t.receiver.state.jobs[0].status.includes('传输途中路径检查失败'));
@@ -796,7 +799,7 @@ test('mid-transfer prflx recovery requests fresh host/host proof and resumes onl
   assert.equal(t.receiver.run('diagnosticsSnapshot().peers[0].transfer.pathProofRepliesReceived'),0);
   routeTimer(t);
   await flushUntil(()=>t.sender.run('diagnosticsSnapshot().peers[0].transfer.pathRechecksRecovered')===1 ||
-    [...t.sender.timers.values()].some(timer=>timer.ms===250));
+    [...t.sender.transportTimers.values()].some(timer=>timer.ms===250));
   const check=t.sender.run('diagnosticsSnapshot().peers[0].transfer');
   assert.equal(check.pathRechecksRecovered,1,
     JSON.stringify({check,job:t.receiver.state.jobs[0].status,remoteHostPairVerified:t.a.remoteHostPairVerified}));
@@ -827,7 +830,7 @@ test('if peer cannot attest host/host, prflx rechecks fail closed with no extra 
   assert.equal(t.a.remoteHostPairVerified,false);
   assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,16);
   routeTimer(t);
-  await flushUntil(()=>[...t.sender.timers.values()].some(x=>x.ms===250));
+  await flushUntil(()=>[...t.sender.transportTimers.values()].some(x=>x.ms===250));
   routeTimer(t);
   await flushUntil(()=>t.receiver.state.jobs[0].status.includes('传输途中路径检查失败'));
   assert.match(t.receiver.state.jobs[0].status,/prflx-unverified/);
@@ -1337,7 +1340,7 @@ test('unexpected disconnect can create same-code room with new identity and reta
   assert.equal(t.elements.get('room-screen').hidden,false);
   assert.equal(t.elements.get('connection-status').textContent,'正在恢复连接');
 
-  assert.equal([...t.timers.values()][0].ms,1000);
+  assert.equal([...t.transportTimers.values()][0].ms,1000);
   fireNextTimer(t);
   assert.equal(t.FakeWebSocket.sockets.length,2);
   const ws2=t.FakeWebSocket.sockets[1];
@@ -1352,12 +1355,13 @@ test('unexpected disconnect can create same-code room with new identity and reta
   assert.equal(t.state.id,'new-id');
   assert.equal(t.state.token,'new-token');
   assert.equal(t.run('diagnosticsSnapshot().roomEntry'),'created');
-  assert.match(t.elements.get('feedback').textContent,/建立新连接/);
+  assert.equal(t.elements.get('feedback').textContent, '');
+  assert.match(t.elements.get('toast-message').textContent,/建立新连接/);
   assert.equal(t.state.ownOffers.length,1);
   assert.equal(t.state.outbound.get('offer-1').get('f1'),file);
-  assert.equal(t.timers.size,0);
+  assert.equal(t.transportTimers.size,0);
   ws2.close();
-  assert.equal([...t.timers.values()][0].ms,1000,'successful welcome resets backoff');
+  assert.equal([...t.transportTimers.values()][0].ms,1000,'successful welcome resets backoff');
 });
 
 test('failed reconnects back off and manual exit prevents retries', async () => {
@@ -1367,14 +1371,14 @@ test('failed reconnects back off and manual exit prevents retries', async () => 
   await join(t, first);
   first.close();
   for (const delay of [1000,2000,4000,8000,15000,15000]) {
-    const [job] = [...t.timers.values()];
+    const [job] = [...t.transportTimers.values()];
     assert.equal(job?.ms,delay);
     fireNextTimer(t);
     t.FakeWebSocket.sockets.at(-1).close();
   }
-  assert.equal(t.timers.size,1);
+  assert.equal(t.transportTimers.size,1);
   t.run('document.getElementById("leave-room").onclick()');
-  assert.equal(t.timers.size,0);
+  assert.equal(t.transportTimers.size,0);
   assert.equal(t.state.code,'');
   assert.equal(t.state.leaving,true);
 });
@@ -1386,7 +1390,7 @@ test('invalid initial room entry fails without reconnecting', async () => {
   ws.open();
   await t.run('handleServer({type:"error",message:"房间在线设备已达到上限"})');
   assert.equal(ws.readyState,t.FakeWebSocket.CLOSED);
-  assert.equal(t.timers.size,0);
+  assert.equal(t.transportTimers.size,0);
   assert.equal(t.state.code,'');
 });
 
@@ -1402,8 +1406,8 @@ test('temporary room-entry rejection during recovery continues backoff', async (
   await t.run('handleServer({type:"error",message:"请求过于频繁，请稍后重试"})');
   assert.equal(retry.readyState,t.FakeWebSocket.CLOSED);
   assert.equal(t.state.code,'5832');
-  assert.equal(t.timers.size,1);
-  assert.equal([...t.timers.values()][0].ms,2000);
+  assert.equal(t.transportTimers.size,1);
+  assert.equal([...t.transportTimers.values()][0].ms,2000);
 });
 
 test('cumulative connection timing survives retries and freezes only when P2P is ready', async () => {
@@ -1445,7 +1449,7 @@ test('cumulative connection timing survives retries and freezes only when P2P is
   assert.ok(diagnostics.elapsedSeconds<15,'current attempt timer is short');
   assert.ok(diagnostics.setupElapsedSeconds>=42,'total spans all three ICE attempts');
   assert.equal(diagnostics.setupElapsedSeconds,diagnostics.timeToReadySeconds);
-  assert.equal(t.timers.size,0,'ready clears stale ICE retry timers');
+  assert.equal(t.transportTimers.size,0,'ready clears stale ICE retry timers');
 
   // Rebuilding a previously ready peer is a fresh measurement, not a
   // continuation of the previous connection's setup time.
@@ -1468,7 +1472,7 @@ test('normal diagnostics retain all four bounded ICE attempts and final exhausti
   const original=t.state.peers.get('other');
   original.pc.iceConnectionState='failed';
   original.pc.oniceconnectionstatechange();
-  assert.equal(t.timers.size,1);
+  assert.equal(t.transportTimers.size,1);
   fireNextTimer(t);
   await new Promise(resolve=>setImmediate(resolve));
 
@@ -1546,7 +1550,7 @@ test('two original-offerer failures reverse at attempt 3, with one final reverse
   await t.run('createPeer("other", "Sky Deer", true, "gen-peer")');
   assert.equal(t.state.peers.get('other').attempt,1);
   assert.deepEqual(socket.sent.at(-1).signal,{type:'offer',attempt:1,sdp:'offer-sdp'});
-  assert.equal([...t.timers.values()][0].ms,15000);
+  assert.equal([...t.transportTimers.values()][0].ms,15000);
 
   fireNextTimer(t);
   await new Promise(resolve => setImmediate(resolve));
@@ -1712,7 +1716,7 @@ test('disconnected ICE transport schedules a bounded early retry', async () => {
   const original=t.state.peers.get('other');
   original.pc.connectionState='disconnected';
   original.pc.onconnectionstatechange();
-  assert.equal([...t.timers.values()][0].ms,5000);
+  assert.equal([...t.transportTimers.values()][0].ms,5000);
   fireNextTimer(t);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(t.state.peers.get('other').attempt,2);
@@ -1729,7 +1733,7 @@ test('disconnected RTC is rebuilt even when DataChannel still reports open', asy
   peer.channel.readyState='open';
   peer.pc.connectionState='disconnected';
   peer.pc.onconnectionstatechange();
-  assert.equal([...t.timers.values()][0].ms,5000);
+  assert.equal([...t.transportTimers.values()][0].ms,5000);
   fireNextTimer(t);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(t.state.peers.get('other').attempt,2);
@@ -1997,7 +2001,7 @@ test('early remote ready is accepted after local path verification and local rea
   assert.equal(peer.localReadySent,true);
   assert.equal(peer.ready,true);
   assert.notEqual(t.run('diagnosticsSnapshot().peers[0].timeToReadySeconds'),null);
-  assert.equal(t.timers.size,0);
+  assert.equal(t.transportTimers.size,0);
   assert.deepEqual(channel.sent,[{kind:'ready'},{kind:'file-list-request'}]);
 });
 
@@ -2174,10 +2178,10 @@ test('R05: a verified open channel reannounces ready twice without renegotiating
   fireNextTimer(t); // current 15 s timeout must not silently strand P2P handshake
   await flushUntil(()=>packets.some(p=>p.kind==='ready' && p.requestReciprocal===true));
   assert.equal(peer.ready,false,'no file bytes until reciprocal ready is received');
-  assert.equal([...t.timers.values()][0]?.ms,5000,'one bounded follow-up');
+  assert.equal([...t.transportTimers.values()][0]?.ms,5000,'one bounded follow-up');
   fireNextTimer(t);
   await flushUntil(()=>packets.filter(p=>p.kind==='ready').length===3);
-  assert.equal(t.timers.size,0,'bounded retries must stop after two reannouncements');
+  assert.equal(t.transportTimers.size,0,'bounded retries must stop after two reannouncements');
   assert.equal(ws.sent.filter(m=>m.signal?.type==='offer').length,initialOffers);
   const diag=t.run('diagnosticsSnapshot().peers[0]');
   assert.equal(diag.readyRetriesSent,2);
@@ -2185,7 +2189,7 @@ test('R05: a verified open channel reannounces ready twice without renegotiating
 
   await t.run('receiveChannel(state.peers.get("other"),JSON.stringify({kind:"ready",hostHostVerified:true}))');
   assert.equal(peer.ready,true);
-  assert.equal(t.timers.size,0);
+  assert.equal(t.transportTimers.size,0);
 });
 
 test('R05: a duplicate ready can request one verified echo without a ping-pong loop', async () => {
@@ -2227,12 +2231,12 @@ test('R05: unsafe current path rejects ready retransmissions without opening tra
   assert.equal(packets.filter(p=>p.kind==='ready').length,1);
   t.run('inspectSelectedPath = async () => ({allowed:false,reason:"unsafe currently selected path",code:"relay"})');
   fireNextTimer(t);
-  await flushUntil(()=>t.timers.size===1 && [...t.timers.values()][0].ms===5000);
+  await flushUntil(()=>t.transportTimers.size===1 && [...t.transportTimers.values()][0].ms===5000);
   fireNextTimer(t);
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(packets.filter(p=>p.kind==='ready').length,1,'never reattest unsafe path');
   assert.equal(peer.ready,false);
-  assert.equal(t.timers.size,0);
+  assert.equal(t.transportTimers.size,0);
   await t.run('receiveChannel(state.peers.get("other"),JSON.stringify({kind:"ready",requestReciprocal:true}))');
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(packets.filter(p=>p.kind==='ready').length,1,'unsafe path also rejects echo');
@@ -2262,7 +2266,7 @@ test('R06 idle solo room: silent WebSocket is detected and recreated without los
   assert.equal(t.state.ownOffers.length,1);
   assert.equal(t.state.outbound.get('offer-1').get('f1'),offered);
   assert.equal(t.intervals.size,0,'do not keep old watchdog alive');
-  assert.equal([...t.timers.values()][0].ms,1000);
+  assert.equal([...t.transportTimers.values()][0].ms,1000);
   fireNextTimer(t);
   const next=t.FakeWebSocket.sockets.at(-1);
   next.open();
@@ -2379,7 +2383,7 @@ test('R06 active idle socket replies to keepalive and manual Leave stops watchdo
   assert.equal(t.state.ws,socket,'responsive socket remains connected');
   t.run('document.getElementById("leave-room").onclick()');
   assert.equal(t.intervals.size,0);
-  assert.equal(t.timers.size,0);
+  assert.equal(t.transportTimers.size,0);
 });
 
 
@@ -2635,8 +2639,9 @@ test('clipboard failure keeps invite-link fallback without a success toast', asy
   t.state.code = 'ROOM42';
   await t.elements.get('copy-room-link').onclick();
   assert.equal(t.elements.get('feedback').textContent, '邀请链接：https://test.example/#room=ROOM42');
-  assert.equal(t.run("document.getElementById('toast-message').textContent"), '');
-  assert.equal(t.run('toastTimer'), null);
+  assert.equal(t.run("document.getElementById('toast-message').textContent"), '无法自动复制，请手动复制邀请链接');
+  assert.equal(t.elements.get('toast').dataset.tone, 'warning');
+  assert.equal(t.timers.get(t.run('toastTimer')).ms, 5000);
 });
 
 test('successful diagnostics copy uses the same toast without exposing report contents', async () => {
@@ -2650,7 +2655,7 @@ test('successful diagnostics copy uses the same toast without exposing report co
 });
 
 
-test('pairing hides duplicate non-error status while keeping error and room feedback', () => {
+test('pairing hides duplicate loading text; transient errors use toasts', () => {
   const css = readFileSync(new URL('../public/styles.css', import.meta.url), 'utf8');
   const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
   assert.match(css, /#home-screen:not\(\[hidden\]\)\s*~\s*#feedback:not\(\.error\)\s*\{\s*display:\s*none;/);
@@ -2663,8 +2668,11 @@ test('pairing hides duplicate non-error status while keeping error and room feed
   const t = harness();
   t.run("feedback('正在配对…')");
   assert.equal(t.elements.get('feedback').className, 'feedback');
-  t.run("feedback('无法连接房间，请重试', true)");
-  assert.equal(t.elements.get('feedback').className, 'feedback error');
+  t.run("feedback(''); notify('无法连接，请重试', 'error')");
+  assert.equal(t.elements.get('feedback').textContent, '');
+  assert.equal(t.elements.get('toast-message').textContent, '无法连接，请重试');
+  assert.equal(t.elements.get('toast').dataset.tone, 'error');
+  assert.equal(t.timers.get(t.run('toastTimer')).ms, 3600);
 });
 
 test('reused friendly names remain editable and show distinct peer labels', () => {
@@ -3125,7 +3133,7 @@ test('T03: first handoff auto-receive hits a still-busy sender, then succeeds wi
   assert.equal(t.receiver.state.jobs[0].received,0);
   assert.equal(t.receiver.state.jobs[0].url,null);
   t.a.sending.delete('recover-file');
-  const retry=[...t.receiver.timers.entries()].find(([,timer])=>timer.ms===2000);
+  const retry=[...t.receiver.transportTimers.entries()].find(([,timer])=>timer.ms===2000);
   assert.ok(retry,'only a handoff receive may schedule this bounded retry');
   t.receiver.timers.delete(retry[0]);
   retry[1].cb();
@@ -3147,12 +3155,12 @@ test('T03: auto-retries are bounded and Cancel while waiting prevents the next r
     chunks:[],status:'等待连接恢复后重新接收',cancelled:false,recovering:true,url:null});
   t.sender.run('syncSharedOffers(state.peers.get("receiver"))');
   await flushUntil(()=>t.receiver.state.jobs[0].status.includes('自动重试'));
-  const first=[...t.receiver.timers.entries()].find(([,timer])=>timer.ms===2000);
+  const first=[...t.receiver.transportTimers.entries()].find(([,timer])=>timer.ms===2000);
   assert.ok(first);
   t.receiver.timers.delete(first[0]);first[1].cb();
   await flushUntil(()=>t.receiver.state.jobs[0].status.includes('自动重试') &&
     t.receiver.run('state.jobs[0].handoffRetryCount')===2);
-  const second=[...t.receiver.timers.entries()].find(([,timer])=>timer.ms===5000);
+  const second=[...t.receiver.transportTimers.entries()].find(([,timer])=>timer.ms===5000);
   assert.ok(second,'second retry must be delayed and bounded');
   t.receiver.run('cancelJob(state.jobs[0])');
   assert.equal(t.receiver.state.jobs[0].status,'已取消');
@@ -3173,18 +3181,18 @@ test('T03: normal downloads and unsafe-route errors never auto-retry', async () 
   t.a.sending.set('f1',{cancelled:false});
   t.receiver.run('acceptFile(state.offers.get("sender:offer-a"),state.offers.get("sender:offer-a").files[0])');
   await flushUntil(()=>t.receiver.state.jobs[0].status.startsWith('失败：'));
-  assert.equal([...t.receiver.timers.values()].some(x=>x.ms===2000||x.ms===5000),false);
+  assert.equal([...t.receiver.transportTimers.values()].some(x=>x.ms===2000||x.ms===5000),false);
   t.receiver.state.jobs[0].fromHandoff=true;
   t.receiver.run('retryJob(state.jobs[0])');
   await flushUntil(()=>t.receiver.state.jobs[0].status.startsWith('失败：'));
-  assert.equal([...t.receiver.timers.values()].some(x=>x.ms===2000||x.ms===5000),false,
+  assert.equal([...t.receiver.transportTimers.values()].some(x=>x.ms===2000||x.ms===5000),false,
     'manual retry does not inherit auto-retry privilege');
   t.receiver.run("state.jobs[0].fromHandoff=true; state.jobs[0].handoffRetryCount=0");
   t.receiver.state.jobs[0].status='等待发送端';
   t.receiver.state.active=t.receiver.state.jobs[0];
   t.receiver.run("failActive('文件启动前路径检查失败（unsafe-route）')");
   assert.match(t.receiver.state.jobs[0].status,/unsafe-route/);
-  assert.equal([...t.receiver.timers.values()].some(x=>x.ms===2000||x.ms===5000),false);
+  assert.equal([...t.receiver.transportTimers.values()].some(x=>x.ms===2000||x.ms===5000),false);
 });
 
 
@@ -3220,7 +3228,7 @@ test('T03: keepalive timeout preserves active and queued receive intents for ver
   assert.equal(canceled.status,'已取消');
   assert.equal(priorFailure.status,'失败：文件 SHA-256 校验失败，已丢弃数据',
     'pre-existing terminal failure must never revive');
-  assert.equal(t.timers.size,1,'old file watchdog is cleared; only reconnect timer remains');
+  assert.equal(t.transportTimers.size,1,'old file watchdog is cleared; only reconnect timer remains');
 
   fireNextTimer(t);
   const ws2=t.FakeWebSocket.sockets.at(-1);
@@ -3383,7 +3391,7 @@ function sendStreamControl(t,kind,fields={}) {
   t.b.channel.send(JSON.stringify({kind,...streamScope(),...fields}));
 }
 function pumpStreamWait(t) {
-  const found=[...t.sender.timers.entries()].find(([,timer])=>timer.ms===45);
+  const found=[...t.sender.transportTimers.entries()].find(([,timer])=>timer.ms===45);
   if(found){t.sender.timers.delete(found[0]);found[1].cb();}
 }
 async function streamingSender({qa=true,size=SW+SC,adapter}={}) {
@@ -3439,7 +3447,7 @@ test('QA stream transport negotiates, bounds source reads, writes exact large fi
   assert.deepEqual(s.controls.find(x=>x.kind==='stream-capability'),{
     kind:'stream-capability',version:SV,chunkBytes:SC,windowBytes:SW,headerBytes:SH});
   sendStreamControl(s.t,'stream-request');
-  await flushUntil(()=>s.bytes===SW&&[...s.t.sender.timers.values()].some(x=>x.ms===45));
+  await flushUntil(()=>s.bytes===SW&&[...s.t.sender.transportTimers.values()].some(x=>x.ms===45));
   assert.equal(s.reads,SW/SC,'do not read beyond credit');
   assert.equal(receiver.stats.pendingBytes,SW);
   assert.equal(writes,1);
@@ -3451,7 +3459,7 @@ test('QA stream transport negotiates, bounds source reads, writes exact large fi
   s.t.b.channel.send(JSON.stringify({kind:'cancel-file',fileId:'stream-file'}));
   await new Promise(resolve=>setImmediate(resolve));
   pumpStreamWait(s.t);
-  await flushUntil(()=>[...s.t.sender.timers.values()].some(x=>x.ms===45));
+  await flushUntil(()=>[...s.t.sender.transportTimers.values()].some(x=>x.ms===45));
   assert.equal(s.bytes,SW);assert.equal(s.reads,SW/SC);
   assert.equal(s.t.a.sending.get('stream-file').cancelled,false);
   release();
@@ -3488,7 +3496,7 @@ test('unnegotiated and normal-mode peers cannot request a stream',async()=>{
 test('credit wait cancels and times out; stale attempt cannot resume or cancel retry',async()=>{
   const s=await streamingSender();
   sendStreamControl(s.t,'stream-request');
-  await flushUntil(()=>s.bytes===SW&&[...s.t.sender.timers.values()].some(x=>x.ms===45));
+  await flushUntil(()=>s.bytes===SW&&[...s.t.sender.transportTimers.values()].some(x=>x.ms===45));
   // Different outgoing legacy requests are refused while a stream is active.
   s.t.b.channel.send(JSON.stringify({kind:'request-file',offerId:'stream-offer',fileId:'stream-file'}));
   await flushUntil(()=>s.controls.some(x=>x.kind==='file-error'));
@@ -3501,7 +3509,7 @@ test('credit wait cancels and times out; stale attempt cannot resume or cancel r
   // Virtual wall clock, without modifying the host Date object.
   s.t.sender.run('window.streamNow=Date.now();Date=class extends Date {static now(){return window.streamNow;}}');
   sendStreamControl(s.t,'stream-request',{attempt:2});
-  await flushUntil(()=>s.bytes===SW*2&&[...s.t.sender.timers.values()].some(x=>x.ms===45));
+  await flushUntil(()=>s.bytes===SW*2&&[...s.t.sender.transportTimers.values()].some(x=>x.ms===45));
   sendStreamControl(s.t,'stream-credit',{written:SW});
   sendStreamControl(s.t,'stream-cancel');
   await new Promise(resolve=>setImmediate(resolve));
@@ -3517,7 +3525,7 @@ test('additional DataChannel cannot replace the verified stream-capable channel 
   const s=await streamingSender();
   const primary=s.t.a.channel;
   sendStreamControl(s.t,'stream-request');
-  await flushUntil(()=>s.bytes===SW&&[...s.t.sender.timers.values()].some(x=>x.ms===45));
+  await flushUntil(()=>s.bytes===SW&&[...s.t.sender.transportTimers.values()].some(x=>x.ms===45));
   let closed=0;
   const extra={ordered:true,label:'room-files',readyState:'open',close(){closed++;}};
   s.t.a.pc.ondatachannel({channel:extra});
@@ -3558,7 +3566,7 @@ test('actual QA receiver writes one pass, then normal queued receive remains com
   const s=await actualStreamPeers({size:33*1024*1024+19,holdWrite:true});
   assert.equal(s.start(),true);
   const job=s.t.receiver.state.active, session=job.streamSession;
-  await flushUntil(()=>session.receiver.stats.pendingBytes===SW&&[...s.t.sender.timers.values()].some(x=>x.ms===45));
+  await flushUntil(()=>session.receiver.stats.pendingBytes===SW&&[...s.t.sender.transportTimers.values()].some(x=>x.ms===45));
   assert.equal(job.chunks.length,0);assert.equal(s.writes,1);
   assert.equal(s.t.receiver.savedBlobs.length,0);
   s.t.receiver.run("acceptFile(state.offers.get('sender:stream-offer'),state.offers.get('sender:stream-offer').files[1])");
@@ -3576,7 +3584,7 @@ test('stream cancel waits for ordered terminal before starting ordinary queued r
   const s=await actualStreamPeers({holdWrite:true});
   assert.equal(s.start(),true);
   const job=s.t.receiver.state.active, session=job.streamSession;
-  await flushUntil(()=>session.receiver.stats.pendingBytes===SW&&[...s.t.sender.timers.values()].some(x=>x.ms===45));
+  await flushUntil(()=>session.receiver.stats.pendingBytes===SW&&[...s.t.sender.transportTimers.values()].some(x=>x.ms===45));
   s.t.receiver.run("acceptFile(state.offers.get('sender:stream-offer'),state.offers.get('sender:stream-offer').files[1]);cancelJob(state.active)");
   assert.equal(s.t.receiver.state.active,job);
   await flushUntil(()=>s.aborts===1);
@@ -3645,7 +3653,7 @@ test('pagehide aborts the writer but cannot bypass the ordered terminal barrier'
   const s=await actualStreamPeers({holdWrite:true});
   assert.equal(s.start(),true);
   const job=s.t.receiver.state.active,session=job.streamSession;
-  await flushUntil(()=>session.receiver.stats.pendingBytes===SW&&[...s.t.sender.timers.values()].some(x=>x.ms===45));
+  await flushUntil(()=>session.receiver.stats.pendingBytes===SW&&[...s.t.sender.transportTimers.values()].some(x=>x.ms===45));
   s.t.receiver.run("acceptFile(state.offers.get('sender:stream-offer'),state.offers.get('sender:stream-offer').files[1]);window.handlers.pagehide()");
   await flushUntil(()=>s.aborts===1);
   assert.equal(session.terminal,false);
@@ -3664,7 +3672,7 @@ test('missing stream terminal drops the old channel before normal queued receive
   };
   assert.equal(s.start(),true);
   const job=s.t.receiver.state.active,session=job.streamSession;
-  await flushUntil(()=>session.receiver.stats.pendingBytes===SW&&[...s.t.sender.timers.values()].some(x=>x.ms===45));
+  await flushUntil(()=>session.receiver.stats.pendingBytes===SW&&[...s.t.sender.transportTimers.values()].some(x=>x.ms===45));
   s.t.receiver.run("acceptFile(state.offers.get('sender:stream-offer'),state.offers.get('sender:stream-offer').files[1]);cancelJob(state.active)");
   await flushUntil(()=>{pumpStreamWait(s.t);return s.t.a.sending.size===0&&s.aborts===1;});
   assert.equal(session.terminal,false);assert.equal(s.t.receiver.state.active,job);
@@ -3795,7 +3803,8 @@ test('room link copy uses only origin and room code, with truthful fallback',asy
   fallback.state.code='0007';
   await fallback.elements.get('copy-room-link').onclick();
   assert.equal(fallback.elements.get('feedback').textContent,'邀请链接：https://test.example/#room=0007');
-  assert.equal(fallback.run('toastTimer'),null);
+  assert.equal(fallback.elements.get('toast').dataset.tone, 'warning');
+  assert.equal(fallback.elements.get('toast-message').textContent, '无法自动复制，请手动复制邀请链接');
 });
 
 
@@ -4017,10 +4026,10 @@ test('failed selected host pair pauses ordinary file bytes and rejects persisten
     return stats;
   };
   offerLargeFile(t);
-  await flushUntil(()=>[...t.sender.timers.values()].some(x=>x.ms===250));
+  await flushUntil(()=>[...t.sender.transportTimers.values()].some(x=>x.ms===250));
   assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,16);
   routeTimer(t);
-  await flushUntil(()=>[...t.sender.timers.values()].some(x=>x.ms===250));
+  await flushUntil(()=>[...t.sender.transportTimers.values()].some(x=>x.ms===250));
   assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,16);
   routeTimer(t);
   await flushUntil(()=>t.receiver.state.jobs[0].status.includes('传输途中路径检查失败'));
@@ -4044,4 +4053,33 @@ test('English presentation keeps canonical feedback and transfer status unchange
   assert.equal(t.run("uiText('邀请链接：https://test.example/#room=0007')"), 'Invite link: https://test.example/#room=0007');
   t.run("homeEnglish = false");
   assert.equal(t.run("uiText('传输中')"), '传输中');
+});
+
+
+test('invalid names and file selection use localized temporary toasts', () => {
+  const t = harness();
+  const label = t.elements.get('home-device-label');
+  t.elements.get('edit-home-device-name').onclick();
+  label.textContent = '';
+  label.emit('keydown', {key:'Enter', preventDefault() {}});
+  assert.equal(label.textContent, 'Amber Fox');
+  assert.equal(t.elements.get('feedback').textContent, '');
+  assert.equal(t.elements.get('toast-message').textContent, '设备名称需要为 1–40 个字符');
+  assert.equal(t.elements.get('toast').dataset.tone, 'error');
+  assert.equal(t.run("uiText('Device names must contain 1–40 characters.')"), '设备名称需要为 1–40 个字符');
+  t.run("homeEnglish = true; saveDeviceName('')");
+  assert.equal(t.elements.get('toast-message').textContent, 'Device names must contain 1–40 characters.');
+  assert.equal(t.run("lastToastText"), '设备名称需要为 1–40 个字符');
+  t.run("homeEnglish = false; state.code = 'ROOM42'; shareFiles(Array.from({length:21},()=>({size:1,name:'test.txt'})))");
+  assert.equal(t.elements.get('toast-message').textContent, '一次请选择 1–20 个文件');
+  assert.equal(t.state.ownOffers.length, 0);
+  assert.equal(t.elements.get('feedback').textContent, '');
+  assert.equal(t.run("uiText('Failed: File size mismatch')"), '失败：文件大小不匹配');
+  assert.equal(t.run("uiText('失败：Unexpected browser error')"), '失败：传输未完成，请重试');
+  const timer = t.run('toastTimer');
+  t.timers.get(timer).cb();
+  t.timers.delete(timer);
+  assert.equal(t.elements.get('toast').hidden, true);
+  assert.equal(t.elements.get('toast-message').textContent, '');
+  assert.equal(t.run('lastToastText'), '');
 });

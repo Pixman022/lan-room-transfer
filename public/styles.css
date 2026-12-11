@@ -57,11 +57,17 @@ main { min-height: calc(100vh - 76px); }
 .wide { width: 100%; }
 .small-button { font-size: 12px; padding: 8px 12px; border-radius: 9px; }
 .feedback { margin: 18px 0 0; min-height: 23px; color: var(--muted); font-size: 13px; text-align: center; overflow-wrap: anywhere; }
+.feedback:empty { display:none; }
 .feedback.error { color: var(--danger); }
 /* Pairing already shows progress in the Enter button; keep errors and in-room feedback visible. */
 #home-screen:not([hidden]) ~ #feedback:not(.error) { display: none; }
 .toast { position: fixed; z-index: 50; left: 50%; bottom: calc(22px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%); display: flex; align-items: center; gap: 9px; width: max-content; max-width: calc(100vw - 32px); padding: 11px 16px; border-radius: 12px; background: var(--brand-ink); color: #fff; font-size: 13px; font-weight: 600; box-shadow: 0 12px 30px rgba(21, 21, 21, .16); pointer-events: none; animation: toast-in .18s ease-out; }
-.toast-icon { color: #9ce0b8; font-size: 16px; line-height: 1; }
+.toast-icon { color: #9ce0b8; font-size: 16px; line-height: 1; flex:none; }
+.toast[data-tone="error"] .toast-icon {color:#ffb3b0;}
+.toast[data-tone="warning"] .toast-icon {color:#f5d5a1;}
+.toast[data-tone="info"] .toast-icon {color:#c9d8ed;}
+#toast-message {min-width:0;overflow-wrap:anywhere;}
+html[data-home-theme="dark"] .toast {background:#3a3a43;border:1px solid rgba(255,255,255,.14);}
 @keyframes toast-in { from { opacity: 0; transform: translate(-50%, 8px); } to { opacity: 1; transform: translate(-50%, 0); } }
 @media (prefers-reduced-motion: reduce) { .toast { animation: none; } }
 .empty { color: var(--muted); font-size: 13px; margin: 22px 0; }
@@ -415,21 +421,28 @@ html[data-home-theme="dark"] #room-screen #my-device-avatar,html[data-home-theme
   body:has(#room-screen:not([hidden])) .brand .orbit-brand-mark {width:32px;height:32px;}
   body:has(#room-screen:not([hidden])) .connection-status {padding:5px 8px;font-size:11px;}
   main.app-shell:has(#room-screen:not([hidden])) {padding-inline:14px;}
-  #room-screen .room-heading {grid-template-columns:minmax(0,1fr) minmax(0,50%) minmax(0,1fr);gap:6px;padding:12px 0 20px;}
-  #room-screen .room-heading-copy {max-width:100%;}
+  #room-screen .room-heading {grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);gap:6px;padding:12px 0 20px;}
+  #room-screen .room-heading-copy {max-width:min(42vw,180px);}
   #room-screen .room-title-line {gap:3px;padding:5px 6px 5px 10px;}
   #room-screen .room-title-line h1 {font-size:clamp(22px,5.8vw,28px);}
   #room-screen .room-title-line .copy-room-code {width:24px;height:30px;flex:0 0 24px;}
   #room-screen .room-title-line .copy-room-code svg {width:15px;height:15px;}
-  #room-screen .identity-main {flex-direction:column;align-items:flex-start;gap:5px;}
+  #room-screen .identity-main {flex-direction:row;align-items:center;gap:4px;}
+  #room-screen .identity-copy {flex:1;min-width:0;}
   #room-screen .identity-copy strong {font-size:12px;}
-  #room-screen .identity-copy .device-name-line {gap:2px;}
-  #room-screen .identity-copy .edit-name-button {flex:0 0 22px;width:22px;height:26px;}
-  #room-screen .identity-copy .edit-name-button svg {width:14px;height:14px;}
-  #room-screen .avatar-lg {width:36px;height:36px;}
+  #room-screen .identity-copy .device-name-line {gap:2px;width:100%;}
+  #room-screen .identity-copy .device-name-text {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+  #room-screen .identity-copy .device-name-text[contenteditable="plaintext-only"] {overflow:auto;text-overflow:clip;}
+  #room-screen .identity-copy .edit-name-button {flex:0 0 18px;width:18px;height:26px;}
+  #room-screen .identity-copy .edit-name-button svg {width:13px;height:13px;}
+  #room-screen .avatar-lg {width:26px;height:26px;}
   #room-screen .room-actions .quiet-button {padding:9px 10px;white-space:nowrap;}
   #room-screen .panel {padding:17px;border-radius:20px;}
   #room-screen .device-list {grid-template-columns:repeat(2,minmax(0,1fr));}
+  #room-screen .device-row {flex-direction:row;align-items:center;text-align:left;gap:6px;padding:8px 2px;}
+  #room-screen .device-icon {width:30px;height:30px;flex:none;margin:0;}
+  #room-screen .device-row .item-info {flex:1;min-width:0;}
+  #room-screen .device-row .item-info strong {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
   #room-screen .drop-zone {min-height:154px;}
   #room-screen .drop-symbol {width:54px;height:54px;}
 }
@@ -439,6 +452,9 @@ html[data-home-theme="dark"] #room-screen #my-device-avatar,html[data-home-theme
   body:has(#room-screen:not([hidden])) .brand .orbit-brand-mark {width:26px;height:26px;}
   body:has(#room-screen:not([hidden])) .topbar {column-gap:5px;}
   #room-screen .job-actions {max-width:none;}
+  #room-screen .avatar-lg {width:24px;height:24px;}
+  #room-screen .identity-copy strong {font-size:11px;}
+  #room-screen .device-icon {width:28px;height:28px;}
 }
 
 /* Wide-screen workspace: preserve vertical file groups, give files more room. */
