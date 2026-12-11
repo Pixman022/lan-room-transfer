@@ -151,6 +151,7 @@ let ownerRoomChannel = null;
 let mirroredRoom = null;
 let roomMirrorUpdateTimer = null;
 function roomChannelName(code) { return `lan-room-view:${code}`; }
+function streamSaveChannelName(code, tabId) { return `lan-room-save:${code}:${tabId}`; }
 
 function closeOwnerRoomChannel(notifyChanging = true) {
   if (!ownerRoomChannel) return;
@@ -163,14 +164,22 @@ function closeOwnerRoomChannel(notifyChanging = true) {
   // Web Lock; this is NOT an instruction for the other tabs to leave.
   if (notifyChanging) owner.channel.postMessage({ type: 'owner-changing', code: owner.code });
   owner.channel.close();
+  owner.saveChannel?.close();
 }
 function roomViewSnapshot() {
   return {
     code: state.code, name: deviceName(), transportTabId: localRoomTabId,
     connected: state.ws?.readyState === WebSocket.OPEN && Boolean(state.generation),
     roomEntry: state.lastRoomEntry,
+    ...(QA_MODE && ownerRoomChannel?.saveChannel ? {
+      streamDelegation:true, streamPickerRevision,
+      streamPickerBusy:streamPickerPending || Boolean(streamWriterSession)
+    } : {}),
     peers: [...state.peers.values()].map(peer => ({
       id: peer.id, name: peer.name, ready: peer.ready, reason: peer.reason,
+      ...(QA_MODE && ownerRoomChannel?.saveChannel && peer.ready && peer.verified &&
+          peer.channel?.ordered === true && peer.channel.readyState === 'open' && peer.streamChannelId ?
+        {streamChannelId:peer.streamChannelId, streamReceiveVersion:peer.streamReceiveVersion || 0} : {}),
     })),
     ownOffers: state.ownOffers.map(offer => ({
       offerId: offer.offerId, ownerTabId: offer.ownerTabId,
@@ -318,6 +327,7 @@ function applyMirroredView(view) {
   if (!mirroredRoom || view.code !== mirroredRoom.code) return;
   const mirror = mirroredRoom;
   mirror.view = view;
+  if (view.transportTabId && view.transportTabId !== mirror.transportTabId) mirror.streamOwnerChanging = false;
   mirror.transportTabId = view.transportTabId || mirror.transportTabId;
   mirror.lastUpdate = Date.now();
   mirror.stale = false;
@@ -425,7 +435,8 @@ function promoteMirroredRoom(mirror) {
   state.outbound = new Map([...mirror.sources].filter(([offerId]) =>
     state.ownOffers.some(offer => offer.offerId === offerId)));
   state.jobs = view.jobs.map(job => {
-    // Permission and writable streams belong to the initiating tab only.
+    // An authorized handle is delegated once to the current transport tab.
+    // Its open writer is never transferred or restarted by takeover.
     // A takeover never converts a streamed receive into an automatic Blob retry.
     if (job.streamMode) return { ...job, url:null, chunks:[], active:false, queued:false,
       recovering:false, streamSession:null, status:job.streamSaved ? job.status :
@@ -510,6 +521,8 @@ async function openMirroredRoom(code) {
           feedback('正在同步房间信息…');
         }
       } else if (data.type === 'owner-changing' && data.code === code) {
+        mirror.streamOwnerChanging = true;
+        renderRoomFiles();
         feedback('正在恢复房间连接…');
       } else if (data.type === 'leave-all' && data.code === code) {
         leaveRoomLocally();
@@ -529,6 +542,10 @@ function handleMirroredAction(action, tabId) {
     case 'share': if (Array.isArray(action.files)) shareFiles(action.files, tabId); break;
     case 'withdraw': withdrawSharedFile(action.offerId, action.fileId); break;
     case 'accept': if (offer && file && state.peers.get(offer.peerId)?.ready) acceptFile(offer, file); break;
+    case 'stream-detect':
+      if (action.ownerTabId === localRoomTabId && offer &&
+          streamPeer(offer)?.streamChannelId === action.streamChannelId) detectStreamCapability(offer);
+      break;
     case 'cancel': if (job) cancelJob(job); break;
     case 'retry': if (job) retryJob(job); break;
     case 'release-download': if (job) releaseDownloadCache(job); break;
@@ -538,8 +555,15 @@ async function startOwnerRoomChannel(code) {
   if (!window.BroadcastChannel) return;
   closeOwnerRoomChannel();
   const channel = new BroadcastChannel(roomChannelName(code));
-  const owner = { code, channel, heartbeat: null };
+  const owner = { code, channel, heartbeat: null, saveChannel:null };
   ownerRoomChannel = owner;
+  // File handles are not sent on the room-wide snapshot/action channel.
+  // This short-lived delegation endpoint is scoped to the current owner
+  // tab. Same-origin pages share the existing local trust boundary.
+  try {
+    owner.saveChannel = new BroadcastChannel(streamSaveChannelName(code, localRoomTabId));
+    owner.saveChannel.onmessage = ({data}) => { void acceptDelegatedStreamSave(owner,data); };
+  } catch { /* Normal room operation does not require delegation. */ }
   owner.heartbeat = setInterval(broadcastRoomView, 4000);
   channel.onmessage = ({ data }) => {
     if (data?.type === 'hello') {
@@ -1388,6 +1412,7 @@ function attachChannel(peer, channel) {
   peer.streamVersion = 0;
   peer.lastStreamAttempt = 0;
   peer.streamReceiveVersion = 0;
+  peer.streamChannelId = crypto.randomUUID();
   peer.nextReceiveAttempt = 0;
   channel.binaryType = 'arraybuffer';
   channel.bufferedAmountLowThreshold = 128 * 1024;
@@ -1874,15 +1899,32 @@ async function startSendingFile(peer, request) {
   }
 }
 
-// QA-only direct-to-file receive. Never persist or mirror a file handle or
-// writable stream. The ordinary Receive / Receive All path stays unchanged.
+// QA-only direct-to-file receive. A selected handle may be delegated once
+// to the current owner; no persistence, snapshot or writable transfer.
+// The ordinary Receive / Receive All path stays unchanged.
 let streamPickerPending = false;
+let streamPickerRevision = 0;
+let streamPickerLifecycle = 0;
+let streamWriterSession = null;
 function streamPeer(offer) {
   const peer = offer && state.peers.get(offer.peerId);
   return QA_MODE && !mirroredRoom && !state.leaving && peer?.ready && peer.verified &&
     peer.channel?.ordered === true && peer.channel.readyState === 'open' ? peer : null;
 }
+function streamUiPeer(offer) {
+  if (!mirroredRoom) return streamPeer(offer);
+  const peer = offer && state.peers.get(offer.peerId);
+  return QA_MODE && !mirroredRoom.stale && !mirroredRoom.streamOwnerChanging &&
+    state.generation && mirroredRoom.view?.streamDelegation &&
+    peer?.ready && peer.streamChannelId ? peer : null;
+}
 function detectStreamCapability(offer) {
+  if (mirroredRoom) {
+    const peer = streamUiPeer(offer);
+    if (peer) sendMirrorAction({kind:'stream-detect', ownerTabId:mirroredRoom.transportTabId,
+      peerId:offer.peerId,offerId:offer.offerId,streamChannelId:peer.streamChannelId});
+    return;
+  }
   const peer = streamPeer(offer);
   if (!peer) return;
   peer.streamHelloRequested = true;
@@ -1892,7 +1934,7 @@ function detectStreamCapability(offer) {
 }
 function streamTarget(offer, file) {
   const peer = streamPeer(offer);
-  if (!peer || peer.streamReceiveVersion !== STREAM_VERSION || state.active || state.queue.length ||
+  if (!peer || peer.streamReceiveVersion !== STREAM_VERSION || streamWriterSession || state.active || state.queue.length ||
       state.offers.get(`${offer.peerId}:${offer.offerId}`) !== offer ||
       !offer.files.includes(file) || !Number.isSafeInteger(file.size) || file.size < 0) return null;
   const old = state.jobs.find(job => job.peerId === offer.peerId &&
@@ -1902,35 +1944,122 @@ function streamTarget(offer, file) {
   if (!old && file.status !== 'pending') return null;
   return {peer, old};
 }
-async function chooseStreamFile(offer, file) {
-  if (streamPickerPending || typeof window.showSaveFilePicker !== 'function') return;
-  const target = streamTarget(offer, file);
-  if (!target) return;
-  streamPickerPending = true;
+// Mirrors replace their view objects every snapshot. Compare stable
+// file/owner/channel metadata rather than holding a stale object reference.
+function mirrorStreamTicket(offer, file) {
+  const mirror = mirroredRoom, peer = streamUiPeer(offer);
+  if (!mirror || !peer || peer.streamReceiveVersion !== STREAM_VERSION ||
+      !mirror.transportTabId || !Number.isSafeInteger(mirror.view?.streamPickerRevision) ||
+      mirror.view.streamPickerBusy || state.active || state.queue.length ||
+      !Number.isSafeInteger(file.size) || file.size < 0) return null;
+  const liveOffer = state.offers.get(`${offer.peerId}:${offer.offerId}`);
+  const liveFile = liveOffer?.files.find(f=>f.id===file.id && f.name===file.name && f.size===file.size);
+  if (!liveFile) return null;
+  const old = state.jobs.find(j=>j.peerId===offer.peerId && j.offerId===offer.offerId && j.fileId===file.id);
+  if (old ? (!old.streamMode || old.streamSaved || old.name!==file.name || old.size!==file.size ||
+      (!old.cancelled && !old.status.startsWith('失败'))) : liveFile.status!=='pending') return null;
+  return {code:state.code, ownerTabId:mirror.transportTabId, revision:mirror.view.streamPickerRevision,
+    channelId:peer.streamChannelId, exitRevision:readRoomExitRevision(state.code),
+    peerId:offer.peerId,offerId:offer.offerId,fileId:file.id,name:file.name,size:file.size};
+}
+function streamPickerDisabled(offer,file) {
+  return streamPickerPending || !(mirroredRoom ? mirrorStreamTicket(offer,file) : streamTarget(offer,file));
+}
+function setStreamPickerPending(value) {
+  streamPickerPending = value;
+  if (value && !mirroredRoom) streamPickerRevision++;
+  renderRoomFiles();
+  broadcastRoomView();
+}
+async function openStreamWriter(handle, offer, file, current) {
   let writable;
-  const room = state.code;
   try {
-    // Call the native picker directly in the click's user activation.
-    // Remote names are suggestions only, not filesystem paths.
+    if (!current()) return false;
+    writable = await handle.createWritable({keepExistingData:false, mode:'exclusive'});
+    if (current() && startStreamReceive(offer,file,writable)) return true;
+  } catch (err) {
+    if (!writable) {
+      if (err?.name !== 'AbortError') feedback('无法打开流式保存文件，请检查权限或选择普通接收',true);
+      return false;
+    }
+  }
+  if (writable) {
+    try { await writable.abort(); }
+    catch { feedback('无法确认写入清理，请检查目标文件',true); return false; }
+  }
+  feedback('文件来源或接收队列已改变，请重新选择',true);
+  return false;
+}
+async function chooseStreamFile(offer, file) {
+  if (streamPickerDisabled(offer,file) || typeof window.showSaveFilePicker !== 'function') return;
+  const mirror = mirroredRoom;
+  const ticket = mirror ? mirrorStreamTicket(offer,file) : null;
+  const target = mirror ? null : streamTarget(offer,file);
+  const room = state.code, exitRevision = readRoomExitRevision(room), lifecycle = streamPickerLifecycle;
+  setStreamPickerPending(true);
+  try {
+    // Native picker runs in the initiating click (including a mirror tab).
     const suggestedName = file.name.replace(/[<>:"/\\|?*\x00-\x1f]/g,'_').replace(/[. ]+$/,'') || 'received-file';
     const handle = await window.showSaveFilePicker({suggestedName});
-    if (state.code !== room || streamTarget(offer, file)?.peer !== target.peer) return;
-    writable = await handle.createWritable({keepExistingData:false, mode:'exclusive'});
-    if (state.code !== room || streamTarget(offer, file)?.peer !== target.peer ||
-        !startStreamReceive(offer, file, writable)) {
-      try { await writable.abort(); }
-      catch { feedback('无法确认写入清理，请检查目标文件', true); return; }
-      feedback('文件来源或接收队列已改变，请重新选择', true);
+    const current = () => streamPickerLifecycle === lifecycle && state.code === room &&
+      readRoomExitRevision(room) === exitRevision && mirroredRoom === mirror;
+    if (!current()) return;
+    if (mirror) {
+      const fresh = mirrorStreamTicket(offer,file);
+      if (!fresh || Object.keys(ticket).some(key=>ticket[key]!==fresh[key])) {
+        feedback('文件来源或接收队列已改变，请重新选择',true); return;
+      }
+      if (!handle || handle.kind !== 'file') throw Error('invalid file handle');
+      // A one-shot same-origin structured clone, not a snapshot, IndexedDB
+      // entry or a network message. Only the addressed owner subscribes.
+      const channel = new BroadcastChannel(streamSaveChannelName(ticket.code,ticket.ownerTabId));
+      try { channel.postMessage({kind:'stream-save',...ticket,handle}); }
+      finally { channel.close(); }
+      feedback('已发送保存请求，请查看接收状态');
+    } else {
+      await openStreamWriter(handle,offer,file,()=>current() && streamTarget(offer,file)?.peer===target.peer);
     }
   } catch (err) {
-    if (writable) {
-      try { await writable.abort(); }
-      catch { feedback('无法确认写入清理，请检查目标文件', true); return; }
-    }
-    if (err?.name !== 'AbortError') feedback('无法打开流式保存文件，请检查权限或选择普通接收', true);
+    if (err?.name !== 'AbortError') feedback('无法传递或打开保存授权，请重新选择保存位置',true);
   } finally {
-    streamPickerPending = false;
-    renderRoomFiles();
+    setStreamPickerPending(false);
+  }
+}
+async function acceptDelegatedStreamSave(owner, message) {
+  if (!QA_MODE || mirroredRoom || !message || message.kind !== 'stream-save' ||
+      ownerRoomChannel !== owner || message.ownerTabId !== localRoomTabId ||
+      message.code !== state.code || owner.code !== state.code) return;
+  const offer = state.offers.get(`${message.peerId}:${message.offerId}`);
+  const file = offer?.files.find(f=>f.id===message.fileId && f.name===message.name && f.size===message.size);
+  const target = file && streamTarget(offer,file);
+  const handle = message.handle;
+  if (!target || streamPickerPending || message.revision !== streamPickerRevision ||
+      target.peer.streamChannelId !== message.channelId ||
+      message.exitRevision !== readRoomExitRevision(owner.code) ||
+      !handle || handle.kind !== 'file' || typeof handle.queryPermission !== 'function' ||
+      typeof handle.createWritable !== 'function') {
+    feedback('保存请求已失效，请重新选择保存位置',true);
+    broadcastRoomView(); return;
+  }
+  // Consume the revision before any await. Competing tabs and replays
+  // cannot open a second writer from the same snapshot.
+  const lifecycle = streamPickerLifecycle;
+  setStreamPickerPending(true);
+  const current = () => ownerRoomChannel===owner && streamPickerLifecycle===lifecycle &&
+    readRoomExitRevision(owner.code)===message.exitRevision &&
+    streamTarget(offer,file)?.peer===target.peer && target.peer.streamChannelId===message.channelId;
+  try {
+    // Never request permission from a background tab, and never silently
+    // use a different save mode. The initiating tab supplied the grant.
+    if (await handle.queryPermission({mode:'readwrite'}) !== 'granted') {
+      feedback('当前浏览器未授予跨标签写入权限，请重新选择或在传输标签页接收',true); return;
+    }
+    if (!current()) { feedback('保存请求已失效，请重新选择保存位置',true); return; }
+    await openStreamWriter(handle,offer,file,current);
+  } catch {
+    feedback('无法验证跨标签写入权限，请重新选择保存位置',true);
+  } finally {
+    setStreamPickerPending(false);
   }
 }
 function streamControl(session, kind, fields = {}) {
@@ -1966,6 +2095,8 @@ function finishStreamReceive(job) {
   job.streamSession = null;
   // A native close already in progress can succeed even after cancellation.
   job.streamSaved = s.done.status === 'saved';
+  job.streamMetrics = {writtenBytes:s.done.written, peakPendingBytes:s.done.peakPending,
+    cleanupUncertain:Boolean(s.done.cleanupError)};
   job.cancelled = !job.streamSaved && s.stopStatus === '已取消' && !s.done.cleanupError;
   job.status = job.streamSaved ? '校验通过，已保存到设备' :
     s.done.cleanupError ? '失败：未确认写入清理，请检查目标文件' :
@@ -2021,17 +2152,20 @@ function startStreamReceive(offer, file, writable) {
     renderRoomFiles();
   }});
   peer.nextReceiveAttempt = attempt;
-  Object.assign(job,{streamMode:true, streamSaved:false, streamSession:s,
+  streamWriterSession = s;
+  Object.assign(job,{streamMode:true, streamSaved:false, streamSession:s, streamMetrics:null,
     received:0, cancelled:false, recovering:false, status:'等待发送端', chunks:[], url:null});
   if (!old) state.jobs.push(job);
   file.status = 'queued';
   state.active = job;
   void s.receiver.result.then(done => {
+    if (streamWriterSession === s) streamWriterSession = null;
     if (job.streamSession !== s) return;
     s.done = done;
     if (!s.terminal) stopStreamReceive(job, done.status === 'failed' ?
       '失败：流式写入失败' : '已取消');
     else finishStreamReceive(job);
+    if (state.code && !state.jobs.includes(job)) { renderRoomFiles(); broadcastRoomView(); }
   });
   armStreamReceiveTimer(job,20000);
   if (!streamControl(s,'stream-request')) stopStreamReceive(job,'失败：流式请求发送失败');
@@ -2620,6 +2754,11 @@ function receiveJobOutcome(job) {
     receivedAllBytes: job.received === job.size,
     saveReady: Boolean(job.url),
     autoRetries: job.handoffRetryCount || 0,
+    ...(job.streamMode ? {stream:{
+      writtenBytes:job.streamMetrics?.writtenBytes ?? job.streamSession?.receiver.stats.written ?? job.received,
+      peakPendingBytes:job.streamMetrics?.peakPendingBytes ?? job.streamSession?.receiver.stats.peakPending ?? null,
+      saved:job.streamSaved===true,cleanupUncertain:job.streamMetrics?.cleanupUncertain===true,
+    }} : {}),
   };
 }
 function diagnosticsSnapshot() {
@@ -2978,11 +3117,11 @@ function renderRoomFiles() {
     if (!job && file.status === 'pending') {
       const button = addButton(actions, '接收', () => acceptFile(offer, file));
       button.disabled = mirrorActionsUnavailable() || !state.peers.get(offer.peerId)?.ready;
-      if (offer && streamPeer(offer) && typeof window.showSaveFilePicker === 'function') {
+      if (offer && streamUiPeer(offer) && typeof window.showSaveFilePicker === 'function') {
         const peer = state.peers.get(offer.peerId);
         if (peer.streamReceiveVersion === STREAM_VERSION) {
           const stream = addButton(actions,'接收并保存（测试）',()=>chooseStreamFile(offer,file),'secondary small-button');
-          stream.disabled = streamPickerPending || !streamTarget(offer,file);
+          stream.disabled = streamPickerDisabled(offer,file);
         } else addButton(actions,'检测流式支持',()=>detectStreamCapability(offer),'secondary small-button');
       }
     } else if (job?.streamSaved) {
@@ -3005,11 +3144,11 @@ function renderRoomFiles() {
       }
     } else if (job && (job.status.startsWith('失败') || job.status === '已取消')) {
       if (job.streamMode) {
-        if (offer && streamPeer(offer) && typeof window.showSaveFilePicker === 'function') {
+        if (offer && streamUiPeer(offer) && typeof window.showSaveFilePicker === 'function') {
           const peer = state.peers.get(offer.peerId);
           if (peer.streamReceiveVersion === STREAM_VERSION) {
             const button = addButton(actions,'重新选择保存位置',()=>chooseStreamFile(offer,file),'secondary small-button');
-            button.disabled = streamPickerPending || !streamTarget(offer,file);
+            button.disabled = streamPickerDisabled(offer,file);
           } else addButton(actions,'检测流式支持',()=>detectStreamCapability(offer),'secondary small-button');
         }
       } else {
@@ -3086,6 +3225,7 @@ $('qa-enable').onclick = () => {
   $('qa-panel').hidden = false;
   $('qa-enable').hidden = true;
   $('qa-enable').setAttribute('aria-expanded', 'true');
+  renderRoomFiles();
   qaRender();
   renderDiagnostics();
   feedback('并发验收已开启：请在上方先选择文件并点击“准备接收”');
@@ -3276,6 +3416,9 @@ window.addEventListener('pagehide', () => {
   // A tab/window close does not remove the logical device's shared files.
   // The controller republishes its existing File handles to surviving tabs
   // before its Web Lock is released; a mirror simply closes.
+  // A pending picker/permission promise may return after BFCache restore.
+  // Its old gesture must not start a new transfer after pagehide.
+  streamPickerLifecycle++;
   // pagehide may enter the back-forward cache: it is not proof the old
   // DataChannel is gone. Keep the terminal barrier even when suspended.
   if (!mirroredRoom && state.active?.streamSession) {

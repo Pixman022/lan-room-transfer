@@ -3680,3 +3680,85 @@ test('missing stream terminal drops the old channel before normal queued receive
   assert.equal(s.t.receiverMessages.some(x=>JSON.parse(x).kind==='request-file'),false);
   assert.equal(s.t.receiver.savedBlobs.length,0);
 });
+
+
+function delegateTicket(s) {
+  const h=s.t.receiver;
+  h.run("ownerRoomChannel={code:state.code, channel:{postMessage(){},close(){}},saveChannel:{close(){}},heartbeat:null}");
+  return h.run("({kind:'stream-save', code:state.code,ownerTabId:localRoomTabId,revision:streamPickerRevision,channelId:state.peers.get('sender').streamChannelId,exitRevision:readRoomExitRevision(state.code),peerId:'sender',offerId:'stream-offer',fileId:'stream-file',name:'stream.bin',size:state.offers.get('sender:stream-offer').files[0].size})");
+}
+test('delegated stream save consumes snapshot revision once and checks permission without prompting',async()=>{
+  const s=await actualStreamPeers({size:19});
+  const h=s.t.receiver;
+  const ticket=delegateTicket(s);
+  let query=0,opens=0,releasePermission;
+  const permission=new Promise(resolve=>{releasePermission=resolve;});
+  h.state.delegation={...ticket,handle:{kind:'file',
+    queryPermission(options){query++;assert.equal(options.mode,'readwrite');return permission;},
+    createWritable(options){opens++;assert.equal(options.mode,'exclusive');return s.writable;},
+    requestPermission(){assert.fail('background permission request');}}};
+  const first=h.run('acceptDelegatedStreamSave(ownerRoomChannel,state.delegation)');
+  await flushUntil(()=>query===1);
+  await h.run('acceptDelegatedStreamSave(ownerRoomChannel,state.delegation)');
+  assert.equal(query,1);assert.equal(opens,0);
+  releasePermission('granted');await first;
+  await flushUntil(()=>h.state.jobs[0]?.streamSaved===true);
+  assert.equal(opens,1);assert.equal(s.closes,1);
+  await h.run('acceptDelegatedStreamSave(ownerRoomChannel,state.delegation)');
+  assert.equal(opens,1);
+});
+test('delegated handle denied or stale channel cannot open a writer or fall back',async()=>{
+  const s=await actualStreamPeers({size:19});
+  const h=s.t.receiver,ticket=delegateTicket(s);
+  let queries=0,opens=0;
+  h.state.delegation={...ticket,handle:{kind:'file',queryPermission:async()=>{queries++;return 'prompt';},
+    createWritable:async()=>{opens++;return s.writable;},requestPermission(){assert.fail('prompt forbidden');}}};
+  await h.run("acceptDelegatedStreamSave(ownerRoomChannel,{...state.delegation,channelId:'stale-channel'})");
+  assert.equal(queries,0);
+  await h.run('acceptDelegatedStreamSave(ownerRoomChannel,state.delegation)');
+  assert.equal(queries,1);assert.equal(opens,0);assert.equal(h.state.jobs.length,0);
+  assert.equal(s.t.receiverMessages.some(x=>JSON.parse(x).kind==='stream-request'),false);
+  assert.equal(s.t.receiverMessages.some(x=>JSON.parse(x).kind==='request-file'),false);
+});
+test('delegated permission finishing after pagehide cannot open writer',async()=>{
+  const s=await actualStreamPeers({size:19});
+  const h=s.t.receiver,ticket=delegateTicket(s);
+  let release,opens=0;
+  h.state.delegation={...ticket,handle:{kind:'file',queryPermission:()=>new Promise(resolve=>{release=resolve;}),
+    createWritable(){opens++;return s.writable;}}};
+  const pending=h.run('acceptDelegatedStreamSave(ownerRoomChannel,state.delegation)');
+  await flushUntil(()=>Boolean(release));
+  h.run('window.handlers.pagehide()');
+  release('granted');await pending;
+  assert.equal(opens,0);assert.equal(h.state.jobs.length,0);
+});
+test('stream diagnostics report only bounded numeric storage metrics and confirmed save',async()=>{
+  const s=await actualStreamPeers({size:19});
+  assert.equal(s.start(),true);
+  await flushUntil(()=>s.t.receiver.state.jobs[0]?.streamSaved===true);
+  const outcome=s.t.receiver.run('diagnosticsSnapshot().receive.recent[0]');
+  assert.equal(outcome.phase,'saved');assert.equal(outcome.saveReady,false);
+  assert.equal(outcome.stream.writtenBytes,19);
+  assert.equal(outcome.stream.peakPendingBytes,19);
+  assert.equal(outcome.stream.saved,true);assert.equal(outcome.stream.cleanupUncertain,false);
+  assert.equal(JSON.stringify(outcome).includes('stream.bin'),false);
+});
+
+test('unsettled writer blocks a new stream until actual abort result after recovery',async()=>{
+  const s=await actualStreamPeers({holdWrite:true});
+  const h=s.t.receiver;
+  let finishAbort;
+  s.writable.abort=()=>new Promise(resolve=>{finishAbort=resolve;});
+  assert.equal(s.start(),true);
+  const job=h.state.active,session=job.streamSession;
+  await flushUntil(()=>session.receiver.stats.pendingBytes===SW);
+  h.run('suspendReceivesForSignalRecovery()');
+  assert.equal(h.state.active,null);
+  assert.ok(finishAbort);
+  assert.equal(h.run("Boolean(streamWriterSession)"),true);
+  assert.equal(h.run("streamTarget(state.offers.get('sender:stream-offer'),state.offers.get('sender:stream-offer').files[1])"),null);
+  finishAbort();s.release();
+  await flushUntil(()=>job.streamSession===null);
+  assert.equal(h.run("Boolean(streamWriterSession)"),false);
+  assert.equal(job.recovering,false);
+});

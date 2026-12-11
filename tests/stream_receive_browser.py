@@ -83,22 +83,22 @@ with sync_playwright() as p:
     def inject_stream_fixture(route):
         response = route.fetch()
         instrumentation = """
-window.__streamFixtureSetup = async ({size, expected}) => {
+window.__streamFixtureSetup = async ({size, expected, delegate=false}) => {
   const root = await navigator.storage.getDirectory();
   const file = await root.getFileHandle('qa-controller-fixture.bin',{create:true});
   const seed = await file.createWritable({keepExistingData:false});
   await seed.write('old'); await seed.close();
-  let pickerCalls=0, openOptions=null, sent=0, written=0, scope=null, ended=false;
+  let pickerCalls=0, openOptions=null, sent=0, written=0, scope=null, ended=false, held=delegate;
   window.showSaveFilePicker=async () => {
     pickerCalls++;
     return {createWritable:options=>{openOptions=options;return file.createWritable(options);}};
   };
   const peer={id:'fixture-peer',name:'Fixture',verified:true,ready:true,generation:'test-gen',
-    pc:{connectionState:'connected',iceConnectionState:'connected'},
+    streamChannelId:'fixture-channel',attemptHistory:[],startedAt:Date.now(),pc:{connectionState:'connected',iceConnectionState:'connected'},
     channel:{readyState:'open',ordered:true,bufferedAmount:0}};
   const deliver=message=>receiveChannel(peer,JSON.stringify(message));
   function pump(){
-    if(!scope||ended)return;
+    if(!scope||ended||held)return;
     while(sent<size){
       const len=Math.min(STREAM_CHUNK_BYTES,size-sent);
       if(sent-written+len>STREAM_WINDOW_BYTES)return;
@@ -127,6 +127,13 @@ window.__streamFixtureSetup = async ({size, expected}) => {
   state.code='5832';state.generation='test-generation';state.peers.set(peer.id,peer);
   state.offers.set('fixture-peer:fixture-offer',{peerId:peer.id,offerId:'fixture-offer',
     files:[{id:'fixture-file',name:'streamed.bin',size,status:'pending'}]});
+  if(delegate){
+    currentRoomExitRevision=readRoomExitRevision(state.code);
+    if(!await acquireRoomTab(state.code))throw Error('fixture owner lock unavailable');
+    state.ws={readyState:WebSocket.OPEN};
+    await startOwnerRoomChannel(state.code);
+    window.__streamFixtureRelease=()=>{held=false;pump();};
+  }
   showRoom(true);renderRoomFiles();
   window.__streamFixtureResult=async()=>{
     const saved=await file.getFile();
@@ -137,6 +144,16 @@ window.__streamFixtureSetup = async ({size, expected}) => {
       chunks:job.chunks.length,url:job.url,active:Boolean(state.active)};
   };
   window.__streamFixtureCleanup=()=>root.removeEntry('qa-controller-fixture.bin');
+};
+window.__streamMirrorSetup=async()=>{
+  const root=await navigator.storage.getDirectory();
+  const handle=await root.getFileHandle('qa-controller-fixture.bin');
+  window.__mirrorPickerCalls=0;
+  // Return an actual cloneable OPFS handle. The native permission dialog
+  // is deliberately not claimed by this automated fixture.
+  window.showSaveFilePicker=async()=>{window.__mirrorPickerCalls++;return handle;};
+  currentRoomExitRevision=readRoomExitRevision('5832');
+  await openMirroredRoom('5832');
 };
 """
         route.fulfill(response=response, body=response.body().decode("utf-8") + instrumentation)
@@ -161,6 +178,35 @@ window.__streamFixtureSetup = async ({size, expected}) => {
     qa.close()
     print("PASS: Chromium actual QA receive UI and controller commit OPFS fixture after simulated picker and ordered frames")
     print("LIMIT: mocked picker and sender, no native permission dialog or real WebRTC")
+
+
+    owner = context.new_page()
+    mirror = context.new_page()
+    for tab in (owner, mirror):
+        tab.on("pageerror", lambda err: errors.append(str(err)))
+        tab.route("**/static/app.js", inject_stream_fixture)
+        tab.goto(BASE + "/?qa=1")
+        tab.wait_for_function("typeof window.__streamFixtureSetup === 'function'")
+    owner.evaluate("args => window.__streamFixtureSetup(args)", {"size": size, "expected": expected, "delegate": True})
+    mirror.evaluate("() => window.__streamMirrorSetup()")
+    mirror.get_by_role("button", name="检测流式支持", exact=True).click()
+    mirror.get_by_role("button", name="接收并保存（测试）", exact=True).click()
+    owner.get_by_text("传输中", exact=False).wait_for(timeout=15000)
+    assert mirror.evaluate("window.__mirrorPickerCalls") == 1
+    # Closing the selecting tab must not stop the current transport owner's
+    # open writer. No new picker or cross-tab file-byte stream is needed.
+    mirror.close()
+    owner.evaluate("() => window.__streamFixtureRelease()")
+    owner.get_by_text("校验通过，已保存到设备", exact=False).wait_for(timeout=30000)
+    delegated = owner.evaluate("() => window.__streamFixtureResult()")
+    assert delegated["digest"] == expected and delegated["bytes"] == size, delegated
+    assert delegated["pickerCalls"] == 0 and delegated["streamSaved"], delegated
+    assert delegated["chunks"] == 0 and delegated["url"] is None and not delegated["active"], delegated
+    assert not errors, errors
+    owner.evaluate("() => window.__streamFixtureCleanup()")
+    owner.close()
+    print("PASS: Chromium same-origin real OPFS handle delegation from QA mirror, selecting tab close, verified commit")
+    print("LIMIT: simulated native picker and sender; actual external-file permission still requires field test")
 
     context.close()
     browser.close()
