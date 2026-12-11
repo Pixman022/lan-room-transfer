@@ -3,60 +3,82 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="theme-color" content="#fff8f3" />
-  <title>LAN Room — 文件互传</title>
+  <meta name="theme-color" content="#faf9f8" />
+  <meta name="description" content="Orbit Pair：使用相同配对码，在设备间直接分享文件，无需安装应用。" />
+  <title>Orbit Pair — 同频连接，自在分享</title>
   <link rel="stylesheet" href="/static/styles.css" />
   <script type="module" src="/static/app.js"></script>
 </head>
 <body>
   <header class="site-header">
     <div class="app-shell topbar">
-      <div class="brand"><span class="brand-mark" aria-hidden="true">↗</span><span>LAN Room</span></div>
+      <div class="brand"><svg class="orbit-brand-mark" viewBox="0 0 44 44" aria-hidden="true"><circle cx="22" cy="22" r="22" fill="#202126"/><circle cx="18.2" cy="22" r="9" fill="#fffdfb"/><circle cx="26.1" cy="22" r="9" fill="#eeb696"/></svg><span>Orbit Pair</span></div>
       <div class="top-status"><span class="prototype-chip">技术原型</span><span class="connection-status" id="connection-status">未连接</span></div>
     </div>
   </header>
   <main class="app-shell">
-    <section id="home-screen" class="home-screen">
-      <div class="home-intro">
-        <h1>轻松分享文件</h1>
-      </div>
-      <div class="panel entry-panel">
-        <div class="entry-avatar">
-          <div class="avatar avatar-lg" id="home-device-avatar" aria-hidden="true">🐾</div>
+    <section id="home-screen" class="home-screen" aria-label="Orbit Pair 首页" data-home-aria-en="Orbit Pair home">
+      <svg class="home-stars" viewBox="0 0 1600 900" preserveAspectRatio="none" aria-hidden="true"><path d="M21.7 382.0v8 M17.7 386.0h8" stroke="currentColor" stroke-width=".8" opacity=".68"/><circle cx="706.6" cy="5.5" r="0.85" opacity="0.54" fill="currentColor"/><circle cx="544.2" cy="681.4" r="1.18" opacity="0.37" fill="currentColor"/><circle cx="120.1" cy="63.8" r="1.40" opacity="0.60" fill="currentColor"/><circle cx="696.3" cy="766.5" r="1.10" opacity="0.45" fill="currentColor"/><circle cx="1481.1" cy="513.2" r="1.49" opacity="0.49" fill="currentColor"/><circle cx="545.0" cy="652.2" r="0.72" opacity="0.36" fill="currentColor"/><circle cx="11.7" cy="563.3" r="0.95" opacity="0.46" fill="currentColor"/><circle cx="1511.5" cy="756.4" r="1.44" opacity="0.36" fill="currentColor"/><circle cx="1096.9" cy="465.3" r="1.49" opacity="0.62" fill="currentColor"/><circle cx="805.8" cy="603.5" r="0.82" opacity="0.62" fill="currentColor"/><circle cx="767.7" cy="497.0" r="1.15" opacity="0.57" fill="currentColor"/><path d="M154.3 588.8v8 M150.3 592.8h8" stroke="currentColor" stroke-width=".8" opacity=".68"/><circle cx="824.9" cy="499.8" r="0.96" opacity="0.68" fill="currentColor"/><circle cx="179.2" cy="282.5" r="0.86" opacity="0.64" fill="currentColor"/><circle cx="301.7" cy="42.9" r="0.72" opacity="0.58" fill="currentColor"/><circle cx="232.3" cy="288.1" r="1.34" opacity="0.55" fill="currentColor"/><circle cx="1446.7" cy="77.1" r="0.86" opacity="0.64" fill="currentColor"/><circle cx="1095.0" cy="460.9" r="1.39" opacity="0.40" fill="currentColor"/><circle cx="119.1" cy="891.3" r="1.59" opacity="0.35" fill="currentColor"/><circle cx="1526.9" cy="535.7" r="1.33" opacity="0.57" fill="currentColor"/><circle cx="473.8" cy="681.1" r="1.11" opacity="0.46" fill="currentColor"/><circle cx="318.9" cy="432.5" r="1.59" opacity="0.42" fill="currentColor"/><circle cx="100.3" cy="307.2" r="0.88" opacity="0.55" fill="currentColor"/><path d="M1448.6 401.2v8 M1444.6 405.2h8" stroke="currentColor" stroke-width=".8" opacity=".68"/><circle cx="56.6" cy="631.9" r="1.16" opacity="0.67" fill="currentColor"/><circle cx="1039.3" cy="195.6" r="1.65" opacity="0.35" fill="currentColor"/><circle cx="944.3" cy="295.7" r="1.44" opacity="0.47" fill="currentColor"/><circle cx="575.2" cy="134.9" r="0.76" opacity="0.64" fill="currentColor"/><circle cx="1310.0" cy="718.2" r="1.53" opacity="0.37" fill="currentColor"/><circle cx="583.1" cy="797.8" r="0.93" opacity="0.63" fill="currentColor"/><circle cx="1173.7" cy="457.9" r="1.01" opacity="0.60" fill="currentColor"/><circle cx="298.1" cy="281.7" r="1.15" opacity="0.43" fill="currentColor"/><circle cx="999.1" cy="725.2" r="1.43" opacity="0.35" fill="currentColor"/><circle cx="971.0" cy="368.5" r="1.58" opacity="0.36" fill="currentColor"/><circle cx="117.8" cy="339.4" r="0.75" opacity="0.37" fill="currentColor"/><path d="M393.1 -3.7v8 M389.1 0.3h8" stroke="currentColor" stroke-width=".8" opacity=".68"/><circle cx="476.5" cy="811.7" r="1.25" opacity="0.39" fill="currentColor"/><circle cx="215.2" cy="681.9" r="0.90" opacity="0.58" fill="currentColor"/><circle cx="1482.5" cy="577.5" r="0.99" opacity="0.59" fill="currentColor"/><circle cx="1451.6" cy="342.2" r="1.63" opacity="0.34" fill="currentColor"/><circle cx="136.5" cy="15.9" r="1.46" opacity="0.51" fill="currentColor"/><circle cx="829.4" cy="675.5" r="0.82" opacity="0.48" fill="currentColor"/><circle cx="97.1" cy="894.1" r="1.09" opacity="0.53" fill="currentColor"/><circle cx="327.4" cy="388.1" r="1.48" opacity="0.44" fill="currentColor"/><circle cx="589.1" cy="397.2" r="1.53" opacity="0.57" fill="currentColor"/><circle cx="857.9" cy="543.7" r="0.77" opacity="0.42" fill="currentColor"/><circle cx="523.6" cy="24.3" r="1.33" opacity="0.63" fill="currentColor"/><path d="M1113.6 144.0v8 M1109.6 148.0h8" stroke="currentColor" stroke-width=".8" opacity=".68"/><circle cx="24.3" cy="473.3" r="1.14" opacity="0.49" fill="currentColor"/><circle cx="1300.1" cy="717.9" r="0.78" opacity="0.53" fill="currentColor"/><circle cx="1365.5" cy="199.4" r="1.57" opacity="0.34" fill="currentColor"/><circle cx="963.4" cy="811.6" r="0.94" opacity="0.38" fill="currentColor"/><circle cx="1239.3" cy="165.0" r="1.50" opacity="0.42" fill="currentColor"/><circle cx="334.6" cy="411.8" r="1.50" opacity="0.63" fill="currentColor"/><circle cx="228.9" cy="523.9" r="1.49" opacity="0.59" fill="currentColor"/><circle cx="1531.2" cy="311.0" r="1.12" opacity="0.54" fill="currentColor"/><circle cx="682.9" cy="9.7" r="1.60" opacity="0.58" fill="currentColor"/><circle cx="136.0" cy="648.2" r="1.18" opacity="0.47" fill="currentColor"/><circle cx="667.4" cy="236.6" r="0.73" opacity="0.63" fill="currentColor"/><path d="M177.8 754.1v8 M173.8 758.1h8" stroke="currentColor" stroke-width=".8" opacity=".68"/><circle cx="778.6" cy="601.3" r="1.32" opacity="0.55" fill="currentColor"/><circle cx="1047.7" cy="157.1" r="1.56" opacity="0.63" fill="currentColor"/><circle cx="193.0" cy="256.9" r="1.04" opacity="0.58" fill="currentColor"/><circle cx="573.3" cy="644.6" r="1.15" opacity="0.54" fill="currentColor"/><circle cx="182.7" cy="602.8" r="0.73" opacity="0.52" fill="currentColor"/><circle cx="201.0" cy="506.0" r="1.52" opacity="0.42" fill="currentColor"/><circle cx="52.0" cy="622.5" r="1.55" opacity="0.40" fill="currentColor"/><circle cx="1158.0" cy="752.4" r="1.15" opacity="0.45" fill="currentColor"/><circle cx="1543.0" cy="476.7" r="1.41" opacity="0.42" fill="currentColor"/><circle cx="246.6" cy="247.8" r="0.97" opacity="0.44" fill="currentColor"/><circle cx="91.0" cy="425.1" r="1.42" opacity="0.37" fill="currentColor"/><path d="M321.6 268.6v8 M317.6 272.6h8" stroke="currentColor" stroke-width=".8" opacity=".68"/><circle cx="692.8" cy="762.8" r="1.05" opacity="0.53" fill="currentColor"/><circle cx="1061.5" cy="13.2" r="1.62" opacity="0.44" fill="currentColor"/><circle cx="1488.9" cy="351.4" r="0.84" opacity="0.62" fill="currentColor"/><circle cx="360.5" cy="645.5" r="0.84" opacity="0.56" fill="currentColor"/><circle cx="1428.8" cy="657.9" r="1.04" opacity="0.48" fill="currentColor"/><circle cx="634.6" cy="141.3" r="1.46" opacity="0.62" fill="currentColor"/><circle cx="961.9" cy="180.3" r="1.26" opacity="0.45" fill="currentColor"/><circle cx="794.2" cy="150.3" r="0.71" opacity="0.36" fill="currentColor"/><circle cx="775.6" cy="600.4" r="1.38" opacity="0.56" fill="currentColor"/><circle cx="1589.1" cy="421.8" r="1.01" opacity="0.53" fill="currentColor"/><circle cx="203.6" cy="297.2" r="0.83" opacity="0.60" fill="currentColor"/><path d="M1160.2 335.0v8 M1156.2 339.0h8" stroke="currentColor" stroke-width=".8" opacity=".68"/><circle cx="1583.0" cy="774.0" r="0.95" opacity="0.63" fill="currentColor"/><circle cx="1226.4" cy="842.2" r="1.21" opacity="0.38" fill="currentColor"/><circle cx="843.9" cy="568.1" r="1.48" opacity="0.53" fill="currentColor"/><circle cx="1436.3" cy="285.4" r="0.97" opacity="0.35" fill="currentColor"/><circle cx="823.7" cy="192.3" r="1.27" opacity="0.60" fill="currentColor"/><circle cx="332.1" cy="429.9" r="1.22" opacity="0.52" fill="currentColor"/><circle cx="1563.8" cy="81.6" r="0.84" opacity="0.50" fill="currentColor"/><circle cx="1230.5" cy="135.9" r="1.33" opacity="0.35" fill="currentColor"/><circle cx="960.2" cy="414.5" r="1.29" opacity="0.66" fill="currentColor"/><circle cx="1206.0" cy="764.6" r="0.80" opacity="0.58" fill="currentColor"/><circle cx="432.3" cy="862.8" r="1.63" opacity="0.44" fill="currentColor"/><path d="M962.6 206.1v8 M958.6 210.1h8" stroke="currentColor" stroke-width=".8" opacity=".68"/><circle cx="1547.1" cy="895.1" r="1.43" opacity="0.40" fill="currentColor"/><circle cx="1495.8" cy="284.8" r="1.49" opacity="0.66" fill="currentColor"/><circle cx="9.8" cy="636.1" r="1.04" opacity="0.62" fill="currentColor"/><circle cx="441.3" cy="385.8" r="1.62" opacity="0.46" fill="currentColor"/><circle cx="79.8" cy="158.7" r="1.62" opacity="0.61" fill="currentColor"/><circle cx="1269.1" cy="7.4" r="1.25" opacity="0.67" fill="currentColor"/><circle cx="155.3" cy="404.3" r="1.25" opacity="0.55" fill="currentColor"/><circle cx="1353.0" cy="146.7" r="1.65" opacity="0.63" fill="currentColor"/><circle cx="805.1" cy="372.6" r="1.03" opacity="0.55" fill="currentColor"/><circle cx="1194.7" cy="28.7" r="0.96" opacity="0.44" fill="currentColor"/><circle cx="259.0" cy="419.0" r="1.40" opacity="0.51" fill="currentColor"/></svg>
+      <header class="orbit-header">
+        <div class="orbit-brand"><svg class="orbit-brand-mark" viewBox="0 0 44 44" aria-hidden="true"><circle cx="22" cy="22" r="22" fill="#202126"/><circle cx="18.2" cy="22" r="9" fill="#fffdfb"/><circle cx="26.1" cy="22" r="9" fill="#eeb696"/></svg><span>Orbit Pair</span></div>
+        <div class="orbit-header-actions">
+          <button id="home-help" class="orbit-help" type="button" aria-label="使用方法" data-home-aria-en="How to use" aria-haspopup="dialog" aria-controls="home-guide"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.3 9a2.8 2.8 0 0 1 5.5 .6c0 1.8-2.8 2.2-2.8 4M12 17h.01"/></svg><span data-home-en="How to use">使用方法</span></button>
+          <button id="home-language" class="orbit-icon" type="button" aria-label="Switch to English" title="Switch to English"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.8 2.4 4.2 5.4 4.2 9s-1.4 6.6-4.2 9c-2.8-2.4-4.2-5.4-4.2-9S9.2 5.4 12 3z"/></svg></button>
+          <button id="home-theme" class="orbit-icon" type="button" aria-label="切换深色模式" title="切换深色模式"><svg class="orbit-moon" width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.9 13.35A9.1 9.1 0 0 1 10.65 3.1 9.1 9.1 0 1 0 20.9 13.35Z"/></svg><svg class="orbit-sun" width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42m0-14.14-1.42 1.42m-11.3 11.3-1.42 1.42"/></svg></button>
         </div>
-        <div class="entry-device">
-          <div class="device-name-line">
-            <strong id="home-device-label" class="device-name-text">—</strong>
-            <button id="edit-home-device-name" class="edit-name-button" type="button" aria-label="修改设备名称" aria-controls="home-device-label" title="修改设备名称">
-              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L9 17l-4 1 1-4z"/></svg>
-            </button>
+      </header>
+      <div class="home-stack">
+        <div class="home-intro">
+          <h1 data-home-en="Connect. Share. Effortlessly.">同频连接，自在分享</h1>
+          <p data-home-en="Use the same pairing code to share files directly between devices. No app installation needed.">输入相同配对码，在设备间直接分享文件，无需安装应用。</p>
+        </div>
+        <div class="entry-panel">
+          <div class="entry-device">
+            <div class="device-pill">
+              <div class="entry-avatar"><div class="avatar avatar-lg" id="home-device-avatar" aria-hidden="true">🐾</div></div>
+              <div class="device-name-line">
+                <strong id="home-device-label" class="device-name-text">—</strong>
+                <button id="edit-home-device-name" class="edit-name-button" type="button" aria-label="修改设备名称" data-home-aria-en="Edit device name" aria-controls="home-device-label" title="修改设备名称"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L9 17l-4 1 1-4z"/></svg></button>
+              </div>
+            </div>
+            <span class="entry-device-chip" data-home-en="This device">当前设备</span>
           </div>
-          <span class="entry-device-chip">当前设备</span>
-        </div>
-        <div class="entry-room-code">
-          <label for="room-code-input">房间号</label>
-          <div class="room-code-editor">
-            <input id="room-code-input" maxlength="16" autocomplete="off" spellcheck="false" aria-label="房间号" placeholder="1234 / HOME2026" />
-            <button id="regenerate-code" class="secondary" type="button" title="更换随机码" aria-label="更换随机码">↻</button>
+          <div class="entry-room-code">
+            <div class="room-code-editor">
+              <input id="room-code-input" maxlength="16" autocomplete="off" spellcheck="false" autocapitalize="characters" aria-label="配对码" data-home-aria-en="Pairing code" title="输入4–16位字母或数字配对码" data-home-title-en="Enter a 4–16 character alphanumeric pairing code" placeholder="1234" />
+              <button id="regenerate-code" type="button" title="更换随机配对码" aria-label="更换随机配对码" data-home-aria-en="Generate a new pairing code"><svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 5v5h-5M4 19v-5h5"/><path d="M5.5 9a7 7 0 0 1 12-3.5L20 10M4 14l2.5 4.5A7 7 0 0 0 18.5 15"/></svg></button>
+            </div>
+            <label for="room-code-input" data-home-en="Pairing code">配对码</label>
+          </div>
+          <div class="home-core-stage">
+            <div class="orbit-field" aria-hidden="true">
+              <div class="orbit-track orbit-outer"><div class="orbit-revolver"><span class="orbit-planet orbit-peach"></span></div></div>
+              <div class="orbit-track orbit-wide"><div class="orbit-revolver"><span class="orbit-planet orbit-lilac"></span></div></div>
+              <div class="orbit-track orbit-middle"><div class="orbit-revolver"><span class="orbit-planet orbit-blue"></span></div></div>
+              <div class="orbit-track orbit-near"><div class="orbit-revolver"><span class="orbit-planet orbit-pearl"></span></div></div>
+              <div class="orbit-track orbit-inner"><div class="orbit-revolver"><span class="orbit-planet orbit-sage"></span></div></div>
+            </div>
+            <div class="orbit-halo" aria-hidden="true"></div>
+            <div class="orbit-core" aria-hidden="true"></div>
+            <button id="enter-room" class="orbit-enter" type="button" aria-busy="false" aria-label="开始配对" data-home-aria-en="Start pairing"><span id="entry-loading-icon" class="entry-loading-spinner" aria-hidden="true" hidden></span><span id="entry-button-label">进入</span></button>
           </div>
         </div>
-        <button id="enter-room" class="primary wide" type="button" aria-busy="false"><span id="entry-loading-icon" class="entry-loading-spinner" aria-hidden="true" hidden></span><span id="entry-button-label">进入房间</span><span id="entry-button-arrow" aria-hidden="true">→</span></button>
       </div>
     </section>
 
     <section id="room-screen" hidden>
       <div class="room-heading">
         <div class="room-heading-copy">
-          <p class="tiny-label">房间</p>
+          <p class="tiny-label">配对码</p>
           <div class="room-title-line">
             <h1 id="room-name">—</h1>
-            <button id="copy-code" class="copy-room-code" type="button" aria-label="复制房间号" title="复制房间号">
+            <button id="copy-code" class="copy-room-code" type="button" aria-label="复制配对码" title="复制配对码">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="8" y="8" width="12" height="12" rx="2"/>
                 <path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>
               </svg>
             </button>
-            <button id="copy-room-link" class="copy-room-code" type="button" aria-label="复制房间链接" title="复制房间链接">
+            <button id="copy-room-link" class="copy-room-code" type="button" aria-label="复制邀请链接" title="复制邀请链接">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.1 0l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.1 0l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7"/></svg>
             </button>
           </div>
@@ -112,7 +134,7 @@
             <div class="sent-files" id="sent-files" hidden></div>
           </section>
           <section class="panel">
-            <div class="section-heading"><h2>房间文件</h2><span class="muted small" id="request-count">0 个</span></div>
+            <div class="section-heading"><h2>共享文件</h2><span class="muted small" id="request-count">0 个</span></div>
             <div id="incoming-requests" class="request-list"><p class="empty">暂无文件</p></div>
           </section>
         </div>
@@ -120,8 +142,20 @@
 
     </section>
     <p class="feedback" id="feedback" role="status" aria-live="polite"></p>
-    <p class="prototype-note" role="note">实验性大文件传输 · 无固定文件大小上限，受浏览器内存限制 · P2P 直传，不保证仅经过局域网</p>
+    <p class="prototype-note" role="note" data-home-en="Experimental large-file transfer · Limited by browser resources · Direct P2P, not guaranteed LAN-only">实验性大文件传输 · 无固定文件大小上限，受浏览器内存限制 · P2P 直传，不保证仅经过局域网</p>
   </main>
+  <dialog id="home-guide" class="orbit-guide" aria-labelledby="home-guide-title">
+    <div class="orbit-guide-head">
+      <h2 id="home-guide-title" data-home-en="How to use">使用方法</h2>
+      <button id="home-guide-close" type="button" class="orbit-icon" aria-label="关闭" data-home-aria-en="Close"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    </div>
+    <ol class="orbit-guide-steps">
+      <li><strong data-home-en="Open Orbit Pair">打开网页</strong><p data-home-en="Open this site on every device you want to connect.">在需要互传文件的设备上打开 Orbit Pair。</p></li>
+      <li><strong data-home-en="Use the same pairing code">输入相同配对码</strong><p data-home-en="Enter the same code on each device, then select Enter and wait for the direct connection.">各设备输入相同配对码，点击进入，等待设备直连。</p></li>
+      <li><strong data-home-en="Share and receive files">分享并接收文件</strong><p data-home-en="Choose files to share. On another connected device, select Receive, then Save after verification.">选择要分享的文件，其他设备点击接收，校验完成后保存。</p></li>
+    </ol>
+    <p class="orbit-guide-note" data-home-en="Only share codes with trusted participants. Direct P2P transfer does not guarantee a physical LAN-only path.">仅向信任的设备分享配对码。P2P 直传不保证仅经过局域网。</p>
+  </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true" hidden>
     <span class="toast-icon" aria-hidden="true">✓</span>
     <span id="toast-message"></span>

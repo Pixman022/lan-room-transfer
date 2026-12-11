@@ -1352,7 +1352,7 @@ test('unexpected disconnect can create same-code room with new identity and reta
   assert.equal(t.state.id,'new-id');
   assert.equal(t.state.token,'new-token');
   assert.equal(t.run('diagnosticsSnapshot().roomEntry'),'created');
-  assert.match(t.elements.get('feedback').textContent,/创建新房间/);
+  assert.match(t.elements.get('feedback').textContent,/建立新连接/);
   assert.equal(t.state.ownOffers.length,1);
   assert.equal(t.state.outbound.get('offer-1').get('f1'),file);
   assert.equal(t.timers.size,0);
@@ -2439,14 +2439,14 @@ test('entry button shows connecting progress, blocks repeat clicks and resets af
   const initialEntry = t.run("document.getElementById('enter-room').onclick()");
   assert.equal(button.disabled, true, 'button disabled while joining');
   assert.equal(icon.hidden, false, 'spinner visible while joining');
-  assert.equal(label.textContent, '正在连接房间…');
+  assert.equal(label.textContent, '正在配对…');
   button.onclick();
   await initialEntry; // The room-tab lease is acquired asynchronously.
   assert.equal(t.FakeWebSocket.sockets.length, 1, 'second click does not create a second socket');
   await join(t, t.FakeWebSocket.sockets[0]);
   assert.equal(button.disabled, false, 'button reset when room welcomes device');
   assert.equal(icon.hidden, true);
-  assert.equal(label.textContent, '进入房间');
+  assert.equal(label.textContent, '进入');
 
   const failed = harness();
   await failed.run("document.getElementById('enter-room').onclick()");
@@ -2456,7 +2456,7 @@ test('entry button shows connecting progress, blocks repeat clicks and resets af
   socket.emit('close');
   assert.equal(failed.elements.get('enter-room').disabled, false, 'rejected entry restores retry');
   assert.equal(failed.elements.get('entry-loading-icon').hidden, true);
-  assert.equal(failed.elements.get('entry-button-label').textContent, '进入房间');
+  assert.equal(failed.elements.get('entry-button-label').textContent, '进入');
 });
 
 test('top status dot distinguishes offline, room-only, partial, waiting and full P2P', () => {
@@ -2476,7 +2476,7 @@ test('top status dot distinguishes offline, room-only, partial, waiting and full
   t.state.generation = 'gen-1';
   t.run('updateConnectionSummary()');
   assert.equal(status.dataset.state, 'room');
-  assert.equal(status.textContent, '房间已连接');
+  assert.equal(status.textContent, '已配对');
   t.state.peers.set('other', {ready: false});
   t.run('updateConnectionSummary()');
   assert.equal(status.dataset.state, 'waiting');
@@ -2557,7 +2557,7 @@ test('room number copy icon replaces online badge and redundant toolbar button',
   const actions = html.match(/<div class="room-actions">([\s\S]*?)<\/div>/)?.[1] ?? '';
   assert.match(title, /id="room-name"/);
   assert.match(title, /id="copy-code"/);
-  assert.match(title, /aria-label="复制房间号"/);
+  assert.match(title, /aria-label="复制配对码"/);
   assert.doesNotMatch(title, /class="chip ready"|>在线</);
   assert.doesNotMatch(actions, /id="copy-code"/);
   assert.match(actions, /id="leave-room"/);
@@ -2568,32 +2568,22 @@ test('room number copy icon replaces online badge and redundant toolbar button',
   const t = harness();
   t.state.code = 'ROOM42';
   await t.elements.get('copy-code').onclick();
-  assert.equal(t.elements.get('feedback').textContent, '房间码：ROOM42');
+  assert.equal(t.elements.get('feedback').textContent, '配对码：ROOM42');
 });
 
 
-test('pairing view keeps device name under avatar and current-device badge above original room code', () => {
+test('orbit pairing view preserves the real controller and uses a flush avatar pill', () => {
   const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
-  const card = html.match(/<div class="panel entry-panel">([\s\S]*?)<button id="enter-room"/)?.[1];
-  assert.ok(card, 'pairing card exists');
-  const positions = [
-    'class="entry-avatar"',
-    'class="entry-device"',
-    'id="home-device-label"',
-    'id="edit-home-device-name"',
-    'class="entry-device-chip"',
-    'class="entry-room-code"',
-    'id="room-code-input"',
-    'id="regenerate-code"',
-  ].map(token => card.indexOf(token));
-  assert.ok(positions.every(x => x >= 0));
-  assert.ok(positions.every((x, i) => i === 0 || positions[i-1] < x),
-    'avatar → editable name → current device tag → original room-code editor');
-  assert.match(card, /<span class="entry-device-chip">当前设备<\/span>/);
+  const card = html.match(/<div class="entry-panel">([\s\S]*?)<button id="enter-room"/)?.[1];
+  assert.ok(card, 'pairing controls exist');
+  for (const token of ['class="device-pill"', 'id="home-device-avatar"', 'id="home-device-label"', 'id="edit-home-device-name"', 'class="entry-device-chip"', 'id="room-code-input"', 'id="regenerate-code"', 'class="home-core-stage"']) assert.ok(card.includes(token), token);
+  assert.match(card, /class="entry-device-chip"[^>]*>当前设备<\/span>/);
+  assert.match(card, /for="room-code-input"[^>]*>配对码<\/label>/);
   assert.doesNotMatch(card, /id="device-name"|id="room-device-name"/);
+  assert.doesNotMatch(html, /id="entry-button-arrow"/);
   const css = readFileSync(new URL('../public/styles.css', import.meta.url), 'utf8');
-  assert.match(css, /\.entry-device \.device-name-text\s*\{/);
-  assert.doesNotMatch(css, /\.entry-room-code label\s*\{\s*text-align:\s*center;/);
+  assert.match(css, /#home-device-avatar\s*\{width:var\(--home-pill\); height:var\(--home-pill\)/);
+  assert.match(css, /@keyframes home-breathe/);
 });
 
 
@@ -2608,7 +2598,7 @@ test('copy and real device rename show one replaceable success toast that auto-h
   await t.elements.get('copy-code').onclick();
   assert.equal(t.run('window.__copied'), 'ROOM42');
   assert.equal(t.elements.get('toast').hidden, false);
-  assert.equal(t.elements.get('toast-message').textContent, '房间号已复制');
+  assert.equal(t.elements.get('toast-message').textContent, '配对码已复制');
   assert.equal(t.run("document.getElementById('feedback').textContent"), '', 'success does not overwrite permanent feedback');
   const copyTimer = t.run('toastTimer');
   assert.equal(t.timers.get(copyTimer).ms, 2400);
@@ -2642,7 +2632,7 @@ test('clipboard failure keeps room-code fallback without a success toast', async
   const t = harness();
   t.state.code = 'ROOM42';
   await t.elements.get('copy-code').onclick();
-  assert.equal(t.elements.get('feedback').textContent, '房间码：ROOM42');
+  assert.equal(t.elements.get('feedback').textContent, '配对码：ROOM42');
   assert.equal(t.run("document.getElementById('toast-message').textContent"), '');
   assert.equal(t.run('toastTimer'), null);
 });
@@ -2663,11 +2653,11 @@ test('pairing hides duplicate non-error status while keeping error and room feed
   const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
   assert.match(css, /#home-screen:not\(\[hidden\]\)\s*~\s*#feedback:not\(\.error\)\s*\{\s*display:\s*none;/);
   assert.match(html, /id="enter-room"[^>]*aria-busy/);
-  assert.match(html, /id="entry-button-label">进入房间/);
+  assert.match(html, /id="entry-button-label">进入/);
   assert.match(html, /id="feedback"[^>]*role="status"/);
   assert.match(html, /class="prototype-note"/);
   const t = harness();
-  t.run("feedback('正在连接房间…')");
+  t.run("feedback('正在配对…')");
   assert.equal(t.elements.get('feedback').className, 'feedback');
   t.run("feedback('无法连接房间，请重试', true)");
   assert.equal(t.elements.get('feedback').className, 'feedback error');
@@ -2739,7 +2729,7 @@ test('stale mirrored room blocks delegated mutations and restores controls on fr
   assert.equal(t.elements.get('connection-status').textContent, '文件直连就绪');
 
   t.run("mirroredRoom.stale = true; mirroredRoom.view.connected = false; state.generation = ''; renderPeers(); renderRoomFiles(); updateMirrorControls()");
-  assert.equal(t.elements.get('connection-status').textContent, '房间同步中断');
+  assert.equal(t.elements.get('connection-status').textContent, '配对同步中断');
   assert.equal(t.elements.get('drop-zone').disabled, true);
   assert.equal(t.elements.get('send-files').disabled, true);
   assert.equal(t.elements.get('edit-device-name').disabled, true);
@@ -3304,7 +3294,7 @@ test('T03: a newly created same-code room does not revive an absent remote sende
   t.FakeWebSocket.sockets.at(-1).open();
   await t.run('handleServer({type:"welcome",code:"5832",id:"new-id",token:"new-token",generation:"new-gen",name:"Amber Fox",peers:[],created:true})');
   assert.equal(job.recovering,false);
-  assert.match(job.status,/失败：原房间已关闭/);
+  assert.match(job.status,/失败：原配对已结束/);
 });
 
 
@@ -3796,11 +3786,11 @@ test('room link copy uses only origin and room code, with truthful fallback',asy
   t.run("navigator.clipboard={writeText:async text=>{window.copied=text}}");
   await t.elements.get('copy-room-link').onclick();
   assert.equal(t.run('window.copied'),'https://test.example/#room=ROOM42');
-  assert.equal(t.elements.get('toast-message').textContent,'房间链接已复制');
+  assert.equal(t.elements.get('toast-message').textContent,'邀请链接已复制');
   const fallback=harness();
   fallback.state.code='0007';
   await fallback.elements.get('copy-room-link').onclick();
-  assert.equal(fallback.elements.get('feedback').textContent,'房间链接：https://test.example/#room=0007');
+  assert.equal(fallback.elements.get('feedback').textContent,'邀请链接：https://test.example/#room=0007');
   assert.equal(fallback.run('toastTimer'),null);
 });
 
