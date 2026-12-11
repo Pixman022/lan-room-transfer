@@ -188,3 +188,7 @@ See `docs/test-matrix.md` for the practical validation order before V1 developme
 ### Explicit download cache cleanup
 
 After a file is verified, its **清理缓存** action asks for confirmation and releases the browser-local download Blob/object URL and receipt row, including same-device mirror tabs. The saved file on disk is not touched; clicking Save alone never implies success and does not automatically clear the cache. If the sender still offers that file, it can be explicitly received again. Active/queued transfers and other downloads are unaffected. This is explicit resource cleanup, not a guarantee of immediate OS memory reclamation or support for arbitrarily large files.
+
+### Receive progress
+
+During an active receive, the file row shows a smoothed receiver-side rate and approximate time remaining after enough samples. Ordinary receives count accepted bytes; experimental streaming counts completed writes. A stalled transfer shows no stale estimate, and queueing, verification, cancellation, completion and recovery keep their distinct existing status. Estimates are not throughput benchmarks or a guarantee of final save time.
