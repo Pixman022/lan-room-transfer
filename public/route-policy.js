@@ -7,7 +7,11 @@
 // ICE candidates may end immediately after "typ host" (without extension attributes).
 // Keep the filter host-only; it does not by itself prove a local network route.
 export function isHostCandidateLine(raw) {
-  return typeof raw === 'string' && raw.startsWith('candidate:') && /\btyp host\b/.test(raw);
+  // Match the candidate-type field, not a later extension token.
+  // The server enforces the same positional host-only filter.
+  return typeof raw === 'string' &&
+    /^candidate:\S+[ \t]+\d+[ \t]+\S+[ \t]+\d+[ \t]+\S+[ \t]+\d+[ \t]+typ[ \t]+host(?=[ \t]|$)/.test(raw) &&
+    !/[\r\n]/.test(raw);
 }
 
 export function parseIPv4(address) {
@@ -104,15 +108,21 @@ export async function inspectSelectedPath(pc, {
   for (const stat of entries) {
     if (stat.type === 'transport' && stat.selectedCandidatePairId) {
       pair = report.get(stat.selectedCandidatePairId);
-      if (pair) { selectedByTransport = true; break; }
+      selectedByTransport = true;
+      break;
     }
   }
-  if (!pair) pair = entries.find(s => s.type === 'candidate-pair' && s.selected === true && s.state === 'succeeded');
-  if (!pair || !pair.localCandidateId || !pair.remoteCandidateId) {
+  // An explicit transport-selected ID is authoritative, even if its stats
+  // are missing. Never fall back to a previously selected pair in that case.
+  if (!selectedByTransport) pair = entries.find(s => s.type === 'candidate-pair' && s.selected === true && s.state === 'succeeded');
+  if (!pair || pair.type !== 'candidate-pair' || !pair.localCandidateId || !pair.remoteCandidateId) {
     return { ...assessPair(null, null), code: 'pair-unavailable', reason: '浏览器尚未公开已选择的 ICE 候选连接对' };
   }
   const local = report.get(pair.localCandidateId);
   const remote = report.get(pair.remoteCandidateId);
+  if (local?.type !== 'local-candidate' || remote?.type !== 'remote-candidate') {
+    return result(false, 'stats-unavailable', '浏览器没有提供完整的候选统计信息，无法验证局域网路径', local, remote);
+  }
   // Some browsers omit "nominated" in getStats(). The transport's selected
   // pair ID (or Firefox's explicit selected flag) is evidence of the actively
   // selected pair; never override an explicitly false nominated flag.
@@ -123,10 +133,16 @@ export async function inspectSelectedPath(pc, {
     pc.connectionState === 'connected' &&
     ['connected', 'completed'].includes(pc.iceConnectionState) &&
     channelOpen && remoteReady;
-  const verdict = assessPair(local, remote, {
+  let verdict = assessPair(local, remote, {
     allowPeerReflexive: verifiedReflexive,
     remoteHostPairVerified: verifiedReflexive && remoteHostPairVerified,
   });
+  // Address/type eligibility alone is not evidence of a working selected
+  // host/host pair. Preserve the existing bounded paused recheck for missing
+  // or not-yet-usable pair evidence. Keep all existing explicit denials.
+  if (verdict.allowed && (pair.state !== 'succeeded' || !selectedAndNominated)) {
+    verdict = result(false, 'pair-unavailable', '当前选中的连接对尚未通过验证', local, remote);
+  }
   // Only issue a host/host attestation if the browser reports the selected
   // successful pair and an established transport. Never send candidate IPs.
   const hostHostVerified = verdict.allowed &&

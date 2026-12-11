@@ -32,6 +32,7 @@ MAX_MESSAGE_BYTES = 65536
 SUGGEST_RATE_LIMIT = 60  # per client IP per rolling minute; not an anti-guessing control
 WS_UPGRADE_RATE_LIMIT = 60  # per client IP per minute, before WebSocket upgrade
 WS_ENTRY_TIMEOUT_SECONDS = 20  # close idle sockets that never enter a room
+JOIN_RATE_LIMIT = 15  # admitted room operations per IP per rolling minute
 WS_MESSAGE_RATE_LIMIT = 120  # per connection per rolling minute
 IP_MESSAGE_RATE_LIMIT = WS_MESSAGE_RATE_LIMIT * MAX_ONLINE_MEMBERS  # shared NAT budget
 
@@ -283,11 +284,13 @@ async def ws_handler(request):
                 if room is not None:
                     raise ValueError("请先离开当前房间")
                 attempts = request.app["join_rate"][ip]
-                attempts.append(now)
                 while attempts and now - attempts[0] > 60:
                     attempts.popleft()
-                if len(attempts) > 15:
+                if len(attempts) >= JOIN_RATE_LIMIT:
                     raise ValueError("房间操作过于频繁")
+                # Rejected over-budget operations do not grow the deque or
+                # indefinitely extend the existing rolling admission window.
+                attempts.append(now)
                 code = registry.validate_code(data.get("code"))
                 prior_room = registry.rooms.get(code)
                 prior = (prior_room.members.get(data["id"]) if prior_room and
@@ -376,7 +379,8 @@ async def ws_handler(request):
                         raise ValueError("ICE 候选信息包含多余字段")
                     raw = candidate.get("candidate")
                     if (not isinstance(raw, str) or len(raw) > 4096 or
-                            (raw != "" and not HOST_CANDIDATE_RE.match(raw))):
+                            (raw != "" and (not HOST_CANDIDATE_RE.match(raw) or
+                                            "\r" in raw or "\n" in raw))):
                         raise ValueError("仅允许 host ICE 候选或候选收集结束标记")
                     if candidate.get("sdpMid") is not None and (not isinstance(candidate["sdpMid"], str) or len(candidate["sdpMid"]) > 64):
                         raise ValueError("sdpMid 无效")

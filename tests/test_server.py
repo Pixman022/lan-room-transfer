@@ -6,9 +6,9 @@ from collections import deque
 from unittest.mock import patch
 
 from aiohttp import WSServerHandshakeError, WSMsgType
-from aiohttp.test_utils import AioHTTPTestCase
+from aiohttp.test_utils import AioHTTPTestCase, TestClient, TestServer
 
-from server import RoomRegistry, SUGGEST_RATE_LIMIT, client_rate_key, create_app, prune_rate_counters, send
+from server import RoomRegistry, SUGGEST_RATE_LIMIT, JOIN_RATE_LIMIT, client_rate_key, create_app, prune_rate_counters, send
 
 
 class ClosedSocketTests(unittest.IsolatedAsyncioTestCase):
@@ -334,7 +334,95 @@ class WebSocketAdmissionTests(AioHTTPTestCase):
                     await ws.send_json({"type": "keepalive", "seq": seq})
                     self.assertEqual(await ws.receive_json(timeout=2),
                                      {"type": "keepalive-ack", "seq": seq})
-            self.assertEqual(len(self.app["registry"].rooms["NATMESH26"].online()), 10)
+            room = self.app["registry"].rooms["NATMESH26"]
+            self.assertEqual(len(room.online()), 10)
+            # Reject an eleventh identity without perturbing the active mesh.
+            extra = await self.client.ws_connect("/ws", headers=origin)
+            try:
+                await extra.send_json({"type": "enter", "code": room.code, "name": "Extra"})
+                self.assertIn("上限", (await extra.receive_json(timeout=2))["message"])
+            finally:
+                await extra.close()
+            self.assertEqual(len(room.online()), 10)
+
+            # Authenticated socket replacement is allowed at full capacity.
+            # Every survivor must see exactly old-generation offline then
+            # new-generation online. A stale target must never reach the new socket.
+            for slot in (0, 9):
+                old, before = sockets[slot], infos[slot]
+                fresh = await self.client.ws_connect("/ws", headers=origin)
+                sockets[slot] = fresh
+                try:
+                    await fresh.send_json({"type":"enter", "code":room.code, "name":before["name"],
+                                           "id":before["id"], "token":before["token"]})
+                    after = await fresh.receive_json(timeout=2)
+                    self.assertEqual(after["type"], "welcome")
+                    self.assertEqual(after["id"], before["id"])
+                    self.assertEqual(after["token"], before["token"])
+                    self.assertNotEqual(after["generation"], before["generation"])
+                    self.assertEqual(len(after["peers"]), 9)
+                    for index, other in enumerate(sockets):
+                        if index == slot:
+                            continue
+                        self.assertEqual(await other.receive_json(timeout=2),
+                            {"type":"peer-offline","id":before["id"],"generation":before["generation"]})
+                        online = await other.receive_json(timeout=2)
+                        self.assertEqual(online["type"], "peer-online")
+                        self.assertEqual(online["id"], after["id"])
+                        self.assertEqual(online["generation"], after["generation"])
+                    self.assertIn((await old.receive(timeout=2)).type,(WSMsgType.CLOSE,WSMsgType.CLOSED))
+                    self.assertEqual(old.close_code,4001)
+                    other = sockets[(slot + 1) % 10]
+                    await other.send_json({"type":"signal","to":before["id"],
+                        "toGeneration":before["generation"],"signal":{"type":"offer","attempt":1,"sdp":"stale"}})
+                    self.assertEqual((await other.receive_json(timeout=2))["type"],"peer-unavailable")
+                    infos[slot] = after
+                    # Rebuild all nine signalling pairs for this replacement.
+                    for index, other in enumerate(sockets):
+                        if index == slot:
+                            continue
+                        for source, target, kind in ((slot,index,"offer"),(index,slot,"answer")):
+                            signal = {"type":kind,"attempt":1,"sdp":"replacement-sdp"}
+                            await sockets[source].send_json({"type":"signal","to":infos[target]["id"],
+                                "toGeneration":infos[target]["generation"],"signal":signal})
+                            delivered = await sockets[target].receive_json(timeout=2)
+                            self.assertEqual(delivered["type"],"signal")
+                            self.assertEqual(delivered["fromGeneration"],infos[source]["generation"])
+                            self.assertEqual(delivered["signal"],signal)
+                    self.assertEqual(len(room.online()),10)
+                    self.assertEqual(len(room.members),10)
+                finally:
+                    await old.close()
+            # A subsequent disconnected identity can resume while the other
+            # nine members remain; no fresh identity or duplicated membership.
+            before = infos[0]
+            await sockets[0].close()
+            for other in sockets[1:]:
+                self.assertEqual(await other.receive_json(timeout=2),
+                    {"type":"peer-offline","id":before["id"],"generation":before["generation"]})
+            self.assertEqual(len(room.online()),9)
+            resumed = await self.client.ws_connect("/ws", headers=origin)
+            sockets[0] = resumed
+            await resumed.send_json({"type":"enter","code":room.code,"name":before["name"],
+                "id":before["id"],"token":before["token"]})
+            after = await resumed.receive_json(timeout=2)
+            self.assertEqual(after["type"],"welcome")
+            self.assertEqual(after["id"],before["id"])
+            self.assertNotEqual(after["generation"],before["generation"])
+            for other in sockets[1:]:
+                online=await other.receive_json(timeout=2)
+                self.assertEqual(online["type"],"peer-online")
+                self.assertEqual(online["generation"],after["generation"])
+            self.assertEqual(len(room.online()),10)
+            self.assertEqual(len(room.members),10)
+            self.assertEqual(len(next(iter(self.app["join_rate"].values()))),14)
+            # All surviving connections remain responsive within unchanged
+            # per-connection and aggregate same-IP budgets.
+            for ws in sockets:
+                await ws.send_json({"type":"keepalive","seq":4})
+                self.assertEqual(await ws.receive_json(timeout=2),{"type":"keepalive-ack","seq":4})
+            self.assertEqual((await self.client.get("/health")).status,200)
+            print("PASS: 10-device local signalling mesh, capacity, replacement, generation isolation and resume")
         finally:
             for ws in sockets:
                 await ws.close()
@@ -613,6 +701,8 @@ class SignallingTests(AioHTTPTestCase):
             "candidate:1 1 udp 1 203.0.113.1 11111 typ srflx generation 0 typ host",
             "candidate:1 1 udp 1 203.0.113.1 11111 typ host-extra",
             "candidate:1 1 typ host 203.0.113.1 11111 typ relay",
+            host + " generation 0\n",
+            host + "\r\n",
         )
         for raw in invalid:
             await a.send_json({"type": "signal", "to": b_welcome["id"], "toGeneration": b_welcome["generation"], "signal": {
@@ -866,15 +956,28 @@ class RenderClientIpRateIntegrationTests(AioHTTPTestCase):
         response = await blocked.receive_json(timeout=2)
         self.assertEqual(response["type"], "error")
         self.assertIn("过于频繁", response["message"])
+        # Additional rejected enter attempts cannot inflate the room
+        # admission deque or extend the rolling window.
+        for _ in range(8):
+            await blocked.send_json({"type":"enter","code":"PROXYRATE","name":"A"})
+            self.assertIn("过于频繁",(await blocked.receive_json(timeout=2))["message"])
+        self.assertEqual(len(self.app["join_rate"]["198.51.100.10"]), JOIN_RATE_LIMIT)
         await blocked.close()
 
         independent = await self.client.ws_connect("/ws", headers=b)
         await independent.send_json({"type": "enter", "code": "PROXYRATE", "name": "B"})
         self.assertEqual((await independent.receive_json(timeout=2))["type"], "welcome")
         await independent.close()
-        self.assertEqual(len(self.app["join_rate"]["198.51.100.10"]), 16)
+        self.assertEqual(len(self.app["join_rate"]["198.51.100.10"]), JOIN_RATE_LIMIT)
         self.assertEqual(len(self.app["join_rate"]["198.51.100.11"]), 1)
         self.assertNotIn("203.0.113.99", self.app["join_rate"])
+        # Explicitly age admitted entries, not the rejected requests.
+        self.app["join_rate"]["198.51.100.10"] = deque([time.monotonic() - 61] * JOIN_RATE_LIMIT)
+        recovered = await self.client.ws_connect("/ws",headers=a)
+        await recovered.send_json({"type":"enter","code":"PROXYRATE","name":"A"})
+        self.assertEqual((await recovered.receive_json(timeout=2))["type"],"welcome")
+        self.assertEqual(len(self.app["join_rate"]["198.51.100.10"]),1)
+        await recovered.close()
 
     async def test_render_aggregate_message_budget_is_bounded_and_per_ip(self):
         origin = {"Origin": str(self.server.make_url("/"))[:-1]}
@@ -936,3 +1039,30 @@ class RenderClientIpRateIntegrationTests(AioHTTPTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FreshServiceInstanceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fresh_instance_does_not_restore_previous_room_credentials(self):
+        # Two real local aiohttp service instances with independent registries.
+        # This models process-local state loss; not hosted Render restart timing.
+        async with TestClient(TestServer(create_app())) as first:
+            origin = {"Origin":str(first.make_url("/"))[:-1]}
+            ws = await first.ws_connect("/ws",headers=origin)
+            await ws.send_json({"type":"enter","code":"RESTART26","name":"Device"})
+            before = await ws.receive_json(timeout=2)
+            self.assertEqual(before["type"],"welcome")
+            self.assertTrue(before["created"])
+            await ws.close()
+        async with TestClient(TestServer(create_app())) as second:
+            origin = {"Origin":str(second.make_url("/"))[:-1]}
+            ws = await second.ws_connect("/ws",headers=origin)
+            await ws.send_json({"type":"enter","code":before["code"],"name":"Device",
+                "id":before["id"],"token":before["token"]})
+            after = await ws.receive_json(timeout=2)
+            self.assertEqual(after["type"],"welcome")
+            self.assertTrue(after["created"])
+            self.assertEqual(after["peers"],[])
+            for field in ("id","token","generation"):
+                self.assertNotEqual(before[field],after[field])
+            self.assertEqual((await second.get("/health")).status,200)
+            await ws.close()
