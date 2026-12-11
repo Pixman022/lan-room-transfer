@@ -812,10 +812,13 @@ function sendPeer(peer, control) {
   }
 }
 function deviceName() { return currentDeviceName; }
+function paintDeviceAvatar(node, name) {
+  node.style.backgroundImage = deviceAvatar(name);
+}
 function updateDeviceAvatar() {
-  $('home-device-avatar').textContent = deviceAvatar(deviceName());
+  paintDeviceAvatar($('home-device-avatar'), deviceName());
   $('home-device-label').textContent = deviceName();
-  $('my-device-avatar').textContent = deviceAvatar(deviceName());
+  paintDeviceAvatar($('my-device-avatar'), deviceName());
   $('my-device-label').textContent = deviceName();
 }
 function saveDeviceName(rawName) {
@@ -2880,7 +2883,10 @@ function renderPeers() {
   if (!peers.length) list.append(elem('p', 'empty', '暂无其他设备'));
   for (const peer of peers) {
     const row = elem('div', 'device-row');
-    row.append(elem('div', 'device-icon', deviceAvatar(peer.name)));
+    const avatar = elem('div', 'device-icon');
+    avatar.setAttribute('aria-hidden', 'true');
+    paintDeviceAvatar(avatar, peer.name);
+    row.append(avatar);
     const info = elem('div', 'item-info');
     info.append(elem('strong', '', peerDisplayName(peer)), elem('span', '', !present
       ? '在线状态待确认' : peer.ready ? '可直传' : `在线 · ${peerReadinessText(peer)}`));
@@ -3451,7 +3457,7 @@ for (const [buttonId, labelId, avatarId] of [
     if (event.inputType === 'insertParagraph' || event.inputType === 'insertLineBreak') event.preventDefault();
   });
   label.addEventListener('input', () => {
-    $(avatarId).textContent = deviceAvatar(label.textContent.trim() || deviceName());
+    paintDeviceAvatar($(avatarId), label.textContent.trim() || deviceName());
   });
   label.addEventListener('blur', () => finishDeviceNameEdit(labelId));
 }

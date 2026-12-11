@@ -124,7 +124,10 @@ with sync_playwright() as playwright:
         assert re.fullmatch(r'\d{4}', page.locator('#room-code-input').input_value())
         assert page.locator('#device-name').count() == 0
         assert page.locator('#room-device-name').count() == 0
-        assert re.fullmatch(r'[A-Z][a-z]+ [A-Z][a-z]+', page.locator('#home-device-label').inner_text())
+        assert re.fullmatch(r'(Blue|Amber|Coral|Silver|Violet|Mint|Peach|Rose|Golden|Indigo|Sky|Teal) (Moon|Star|Comet|Planet|Nova|Cloud|Nebula|Meteor|Halo|Dawn|Dusk|Ray)', page.locator('#home-device-label').inner_text())
+        initial_avatar = page.locator('#home-device-avatar').evaluate('node => getComputedStyle(node).backgroundImage')
+        assert 'radial-gradient' in initial_avatar
+        assert page.locator('#home-device-avatar').inner_text() == ''
         # A randomly assigned default can already be "Coral Fox". In that
         # case make one real edit first, so the toast assertion is deterministic.
         if page.locator('#home-device-label').inner_text() == 'Coral Fox':
@@ -137,7 +140,9 @@ with sync_playwright() as playwright:
         page.locator('#home-device-label').press('Enter')
         assert page.locator('#home-device-label').inner_text() == 'Coral Fox'
         assert page.locator('#home-device-label').get_attribute('contenteditable') == 'false'
-        assert page.locator('#home-device-avatar').inner_text() == '🦊'
+        assert page.locator('#home-device-avatar').inner_text() == ''
+        renamed_avatar = page.locator('#home-device-avatar').evaluate('node => getComputedStyle(node).backgroundImage')
+        assert page.locator('#my-device-avatar').evaluate('node => getComputedStyle(node).backgroundImage') == renamed_avatar
         page.locator('#toast').wait_for(state='visible', timeout=2000)
         assert page.locator('#toast-message').inner_text() == '设备名称已修改'
         assert page.locator('#toast').get_attribute('role') == 'status'
@@ -346,7 +351,9 @@ with sync_playwright() as playwright:
         assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
         page.locator('#toggle-diagnostics').click()
         assert page.locator('#diagnostics-panel').is_hidden()
-        assert page.locator('#peer-list .device-icon').first.inner_text() == '🐻'
+        assert page.locator('#peer-list .device-icon').first.inner_text() == ''
+        assert page.locator('#peer-list .device-icon').first.evaluate("node => node.style.backgroundImage === (() => { const el = document.createElement('div'); el.style.backgroundImage = deviceAvatar('Amber Bear'); return el.style.backgroundImage; })()")
+        assert page.locator('#peer-list .device-icon').evaluate_all("nodes => nodes.every(n => getComputedStyle(n).backgroundImage.includes('radial-gradient'))")
         assert page.locator('#peer-list .device-icon').evaluate_all("nodes => nodes.every(node => getComputedStyle(node).width === '40px' && getComputedStyle(node).height === '40px')")
         page.locator('#edit-device-name').click()
         assert page.locator('#my-device-label').get_attribute('contenteditable') == 'plaintext-only'
@@ -360,7 +367,9 @@ with sync_playwright() as playwright:
         assert page.locator('#toast-message').inner_text() == '设备名称已修改'
         assert page.locator('#toast').is_visible()
         assert page.locator('#home-device-label').inner_text() == 'Peach Panda'
-        assert page.locator('#my-device-avatar').inner_text() == '🐼'
+        assert page.locator('#my-device-avatar').inner_text() == ''
+        assert page.locator('#my-device-avatar').evaluate('node => node.style.backgroundImage') == page.locator('#home-device-avatar').evaluate('node => node.style.backgroundImage')
+        assert page.locator('#my-device-avatar').evaluate("node => node.style.backgroundImage === (() => { const el = document.createElement('div'); el.style.backgroundImage = deviceAvatar('Peach Panda'); return el.style.backgroundImage; })()")
 
         # New uploads are announced to *all* connected devices, without a recipient selector.
         page.evaluate('''() => {

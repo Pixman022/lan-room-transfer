@@ -142,7 +142,7 @@ function harness({debug = false, realRoutePolicy = false, realChecksum = false, 
     DEVICE_NAME_KEY: 'device-key',
     getOrCreateDeviceName: () => 'Amber Fox',
     generateDeviceName: () => 'Amber Fox',
-    deviceAvatar: () => '🦊',
+    deviceAvatar: () => 'radial-gradient(circle, #fff, #aaa)',
     normalizeRoomCode: code => code, createRoomShareLink, parseRoomShareHash,
     generateRandomRoomCode: () => '5832',
   });

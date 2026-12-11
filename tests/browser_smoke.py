@@ -140,10 +140,13 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
     assert a.locator('#room-device-name').count() == 0
     initial = a.locator('#home-device-label').inner_text()
     assert initial and initial != 'My device'
+    initial_avatar = a.locator('#home-device-avatar').evaluate('node => getComputedStyle(node).backgroundImage')
+    assert 'radial-gradient' in initial_avatar
     code = a.locator('#room-code-input').input_value()
     assert len(code) == 4 and code.isdigit()
     a.reload()
     assert a.locator('#home-device-label').inner_text() == initial, 'device name was not persisted'
+    assert a.locator('#home-device-avatar').evaluate('node => getComputedStyle(node).backgroundImage') == initial_avatar, 'avatar was not persisted'
 
     rename(a, '#edit-home-device-name', '#home-device-label', 'Windows Laptop')
     assert a.locator('#toast-message').inner_text() == '设备名称已修改'
@@ -174,6 +177,11 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
     b.locator('#peer-list').get_by_text('Windows Laptop').wait_for()
     assert a.locator('#peer-list .device-row').count() == 1
     assert b.locator('#peer-list .device-row').count() == 1
+    for local, remote in [(a,b), (b,a)]:
+        avatar = local.locator('#my-device-avatar').evaluate('node => getComputedStyle(node).backgroundImage')
+        assert 'radial-gradient' in avatar
+        assert avatar == local.locator('#home-device-avatar').evaluate('node => getComputedStyle(node).backgroundImage')
+        assert avatar == remote.locator('#peer-list .device-icon').evaluate('node => getComputedStyle(node).backgroundImage')
     assert a.locator('#peer-list .device-row button').count() == 0
     assert a.locator('#send-target').count() == 0
     assert a.locator('#transfer-jobs').count() == 0
