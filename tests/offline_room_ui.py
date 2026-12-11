@@ -89,6 +89,12 @@ with sync_playwright() as playwright:
         assert abs(inner['x'] + inner['width']/2 - core['x'] - core['width']/2) < 1
         assert abs(inner['y'] + inner['height']/2 - core['y'] - core['height']/2) < 1
         assert page.locator('.orbit-inner .orbit-planet').evaluate('node => parseFloat(getComputedStyle(node).width) / 2') < (inner['width'] - core['width']) / 2
+        # Preserve the inner and outer rings; successive radial gaps increase smoothly.
+        diameters = [page.locator('.orbit-' + ring).bounding_box()['width'] for ring in ['inner', 'near', 'middle', 'wide', 'outer']]
+        span = diameters[-1] - diameters[0]
+        assert span > 0
+        ratios = [(b - a) / span for a, b in zip(diameters, diameters[1:])]
+        assert all(abs(actual - expected) < .005 for actual, expected in zip(ratios, [.16, .22, .28, .34])), ratios
         assert page.locator('.orbit-halo').evaluate("node => getComputedStyle(node).animationName") == 'home-breathe'
         page.locator('#home-help').click()
         assert page.locator('#home-guide').is_visible()
@@ -191,6 +197,18 @@ with sync_playwright() as playwright:
         assert page.locator('.room-actions #copy-code').count() == 0
         assert page.locator('.room-actions button').count() == 1
         assert page.locator('.room-actions button').inner_text() == '退出'
+        assert page.locator('.site-header .brand').inner_text() == 'Samewave'
+        assert page.locator('.peer-panel #my-device-avatar').is_visible()
+        assert page.locator('#my-device-avatar').evaluate("node => getComputedStyle(node).fontSize === '0px' && getComputedStyle(node).backgroundImage.includes('radial-gradient')")
+        assert page.locator('#room-screen .room-grid').evaluate("node => getComputedStyle(node).gridTemplateColumns.split(' ').length") == (2 if width > 860 else 1)
+        assert page.locator('#room-theme').is_visible()
+        page.locator('#room-theme').click()
+        assert page.locator('html').get_attribute('data-home-theme') == 'dark'
+        assert page.locator('body').evaluate("node => getComputedStyle(node).colorScheme") == 'dark'
+        assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+        page.screenshot(path=str(ROOT / 'docs' / f'room-{label}-dark.png'), full_page=True)
+        page.locator('#room-theme').click()
+        assert page.locator('html').get_attribute('data-home-theme') == 'light'
         page.evaluate('''() => {
             Object.defineProperty(navigator, 'clipboard', {
                 configurable: true,

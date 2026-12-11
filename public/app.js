@@ -3671,7 +3671,7 @@ window.addEventListener('pagehide', () => {
 });
 
 
-// Home-only presentation controls; real pairing and transport remain in the controller above.
+// Presentation controls; real pairing and transport remain in the controller above.
 if (document.documentElement && typeof document.querySelectorAll === 'function') {
   const root = document.documentElement;
   const guide = $('home-guide');
@@ -3694,8 +3694,10 @@ if (document.documentElement && typeof document.querySelectorAll === 'function')
     const themeLabel = homeEnglish ? (dark ? 'Switch to light mode' : 'Switch to dark mode') : (dark ? '切换浅色模式' : '切换深色模式');
     $('home-language').setAttribute('aria-label', langLabel); $('home-language').title = langLabel;
     $('home-theme').setAttribute('aria-label', themeLabel); $('home-theme').title = themeLabel;
+    const roomThemeLabel = dark ? '切换浅色模式' : '切换深色模式';
+    $('room-theme').setAttribute('aria-label', roomThemeLabel); $('room-theme').title = roomThemeLabel;
     root.lang = !$('home-screen').hidden && homeEnglish ? 'en' : 'zh-CN';
-    document.title = homeEnglish ? 'Orbit Pair — Local network file sharing' : 'Orbit Pair — 局域网文件互传';
+    document.title = homeEnglish ? 'Samewave — Local network file sharing' : 'Samewave — 局域网文件互传';
     setEntryLoading(Boolean($('enter-room').disabled));
   };
   $('home-language').onclick = () => {
@@ -3703,11 +3705,13 @@ if (document.documentElement && typeof document.querySelectorAll === 'function')
     try { window.localStorage.setItem('orbit-pair-language', homeEnglish ? 'en' : 'zh'); } catch {}
     applyHomePresentation();
   };
-  $('home-theme').onclick = () => {
+  const toggleTheme = () => {
     root.dataset.homeTheme = root.dataset.homeTheme === 'dark' ? 'light' : 'dark';
     try { window.localStorage.setItem('orbit-pair-theme', root.dataset.homeTheme); } catch {}
     applyHomePresentation();
   };
+  $('home-theme').onclick = toggleTheme;
+  $('room-theme').onclick = toggleTheme;
   $('home-help').onclick = () => { if (!guide.open) guide.showModal(); };
   $('home-guide-close').onclick = () => guide.close();
   guide.addEventListener('click', event => {
