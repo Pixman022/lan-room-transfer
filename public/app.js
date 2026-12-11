@@ -1,6 +1,7 @@
 import { inspectSelectedPath, isHostCandidateLine } from './route-policy.js';
 import { sha256Hex, isSha256Hex, verifySha256, WEBCRYPTO_BLOB_LIMIT, createIncrementalSha256 } from './checksum.js';
-import { STREAM_VERSION, STREAM_CHUNK_BYTES, STREAM_WINDOW_BYTES, STREAM_HEADER_BYTES, validStreamAttempt, sameStreamAttempt, encodeStreamFrame, createStreamSendWindow } from './stream-protocol.js';
+import { STREAM_VERSION, STREAM_CHUNK_BYTES, STREAM_WINDOW_BYTES, STREAM_HEADER_BYTES, validStreamAttempt, sameStreamAttempt, encodeStreamFrame, decodeStreamFrame, createStreamSendWindow } from './stream-protocol.js';
+import { createStreamReceiver } from './stream-receive.js';
 import { DEVICE_NAME_KEY, deviceAvatar, generateDeviceName, getOrCreateDeviceName } from './device-name.js';
 import { generateRandomRoomCode, normalizeRoomCode } from './room-code.js';
 
@@ -185,6 +186,7 @@ function roomViewSnapshot() {
       status: job.status, url: job.url || null, cancelled: job.cancelled,
       active: state.active === job, queued: state.queue.includes(job),
       recovering: job.recovering === true,
+      ...(job.streamMode ? {streamMode:true, streamSaved:job.streamSaved === true} : {}),
     })),
     diagnostics: diagnosticsSnapshot(),
     feedback: $('feedback').textContent,
@@ -423,6 +425,11 @@ function promoteMirroredRoom(mirror) {
   state.outbound = new Map([...mirror.sources].filter(([offerId]) =>
     state.ownOffers.some(offer => offer.offerId === offerId)));
   state.jobs = view.jobs.map(job => {
+    // Permission and writable streams belong to the initiating tab only.
+    // A takeover never converts a streamed receive into an automatic Blob retry.
+    if (job.streamMode) return { ...job, url:null, chunks:[], active:false, queued:false,
+      recovering:false, streamSession:null, status:job.streamSaved ? job.status :
+        job.cancelled ? '已取消' : '失败：流式接收中断，请检查目标文件并重新选择保存位置' };
     const key = roomJobKey(job);
     const blob = mirror.savedBlobs.get(key);
     const url = mirror.savedUrls.get(key) || null;
@@ -1380,6 +1387,8 @@ function attachChannel(peer, channel) {
   // Capability and attempt sequence are scoped to this channel.
   peer.streamVersion = 0;
   peer.lastStreamAttempt = 0;
+  peer.streamReceiveVersion = 0;
+  peer.nextReceiveAttempt = 0;
   channel.binaryType = 'arraybuffer';
   channel.bufferedAmountLowThreshold = 128 * 1024;
   channel.onmessage = event => {
@@ -1390,12 +1399,14 @@ function attachChannel(peer, channel) {
     tracePeer(peer, 'datachannel.close');
     if (state.peers.get(peer.id) !== peer) return;
     peer.ready = false; peer.reason = '文件通道已断开';
+    if (state.active?.streamSession?.peer === peer) stopStreamReceive(state.active, '失败：文件通道已断开', true);
     schedulePeerTimeout(peer, 5000); renderPeers();
   };
   channel.onerror = event => {
     tracePeer(peer, 'datachannel.error', { eventType: event?.type });
     if (state.peers.get(peer.id) !== peer) return;
     peer.ready = false; peer.reason = '文件通道错误';
+    if (state.active?.streamSession?.peer === peer) stopStreamReceive(state.active, '失败：文件通道错误');
     schedulePeerTimeout(peer, 5000); renderPeers();
   };
   channel.onopen = async () => {
@@ -1503,6 +1514,13 @@ async function receiveChannel(peer, data) {
     if (state.offers.has(key)) return;
     const offer = { peerId: peer.id, offerId: msg.offerId,
       files: msg.files.map(f => ({ id: f.id, name: f.name, size: f.size, status: 'pending' })) };
+    // An interrupted disk transfer needs a new explicit destination; don't
+    // turn a reannounced offer into an automatic or Receive All Blob request.
+    for (const file of offer.files) {
+      const old = state.jobs.find(job => job.streamMode && job.peerId === peer.id &&
+        job.offerId === offer.offerId && job.fileId === file.id && job.name === file.name && job.size === file.size);
+      if (old) file.status = old.streamSaved ? 'complete' : old.streamSession ? 'queued' : 'failed';
+    }
     state.offers.set(key, offer);
     renderRoomFiles();
     feedback(`${peerDisplayName(peer)} 分享了 ${msg.files.length} 个文件`);
@@ -1524,6 +1542,17 @@ async function receiveChannel(peer, data) {
           chunkBytes: STREAM_CHUNK_BYTES, windowBytes: STREAM_WINDOW_BYTES,
           headerBytes: STREAM_HEADER_BYTES })) peer.streamVersion = STREAM_VERSION;
     }
+  } else if (msg.kind === 'stream-capability') {
+    if (QA_MODE && peer.streamHelloRequested && peer.verified && peer.channel?.ordered === true &&
+        state.peers.get(peer.id) === peer && msg.version === STREAM_VERSION &&
+        msg.chunkBytes === STREAM_CHUNK_BYTES && msg.windowBytes === STREAM_WINDOW_BYTES &&
+        msg.headerBytes === STREAM_HEADER_BYTES) {
+      peer.streamReceiveVersion = STREAM_VERSION;
+      renderRoomFiles();
+      feedback('对端支持流式接收，可选择接收并保存');
+    }
+  } else if (['stream-request-ack', 'stream-start', 'stream-end', 'stream-error', 'stream-canceled'].includes(msg.kind)) {
+    handleStreamReceiveControl(peer, msg);
   } else if (msg.kind === 'stream-request') {
     if (!QA_MODE || !peer.verified || peer.streamVersion !== STREAM_VERSION ||
         msg.version !== STREAM_VERSION || !validStreamAttempt(msg.attempt) ||
@@ -1539,6 +1568,10 @@ async function receiveChannel(peer, data) {
     }
   } else if (msg.kind === 'request-file') {
     void startSendingFile(peer, msg);
+  } else if (state.active?.streamSession?.peer === peer &&
+      ['file-request-ack','file-start','file-end','file-error','file-canceled'].includes(msg.kind)) {
+    // Ordinary controls must not complete/cancel a negotiated stream.
+    return;
   } else if (msg.kind === 'file-request-ack') {
     const job = state.active;
     if (job && job.peerId === peer.id && job.offerId === msg.offerId &&
@@ -1649,6 +1682,10 @@ async function receiveChannel(peer, data) {
 }
 function handleBinary(peer, data) {
   const job = state.active;
+  if (job?.streamSession?.peer === peer) {
+    handleStreamReceiveBinary(job, data);
+    return;
+  }
   if (!peer.ready || !job || job.peerId !== peer.id || job.status !== '传输中' || !(data instanceof ArrayBuffer)) {
     if (data instanceof ArrayBuffer) countTransfer(peer, 'binary-ignored');
     return;
@@ -1837,10 +1874,223 @@ async function startSendingFile(peer, request) {
   }
 }
 
+// QA-only direct-to-file receive. Never persist or mirror a file handle or
+// writable stream. The ordinary Receive / Receive All path stays unchanged.
+let streamPickerPending = false;
+function streamPeer(offer) {
+  const peer = offer && state.peers.get(offer.peerId);
+  return QA_MODE && !mirroredRoom && !state.leaving && peer?.ready && peer.verified &&
+    peer.channel?.ordered === true && peer.channel.readyState === 'open' ? peer : null;
+}
+function detectStreamCapability(offer) {
+  const peer = streamPeer(offer);
+  if (!peer) return;
+  peer.streamHelloRequested = true;
+  if (sendPeer(peer, {kind:'stream-hello', version:STREAM_VERSION})) {
+    feedback('已发送流式能力检测，请确认发送端也开启验收模式');
+  } else feedback('流式能力检测失败', true);
+}
+function streamTarget(offer, file) {
+  const peer = streamPeer(offer);
+  if (!peer || peer.streamReceiveVersion !== STREAM_VERSION || state.active || state.queue.length ||
+      state.offers.get(`${offer.peerId}:${offer.offerId}`) !== offer ||
+      !offer.files.includes(file) || !Number.isSafeInteger(file.size) || file.size < 0) return null;
+  const old = state.jobs.find(job => job.peerId === offer.peerId &&
+    job.offerId === offer.offerId && job.fileId === file.id);
+  if (old && (!old.streamMode || old.streamSaved || old.streamSession || old.name !== file.name ||
+      old.size !== file.size)) return null;
+  if (!old && file.status !== 'pending') return null;
+  return {peer, old};
+}
+async function chooseStreamFile(offer, file) {
+  if (streamPickerPending || typeof window.showSaveFilePicker !== 'function') return;
+  const target = streamTarget(offer, file);
+  if (!target) return;
+  streamPickerPending = true;
+  let writable;
+  const room = state.code;
+  try {
+    // Call the native picker directly in the click's user activation.
+    // Remote names are suggestions only, not filesystem paths.
+    const suggestedName = file.name.replace(/[<>:"/\\|?*\x00-\x1f]/g,'_').replace(/[. ]+$/,'') || 'received-file';
+    const handle = await window.showSaveFilePicker({suggestedName});
+    if (state.code !== room || streamTarget(offer, file)?.peer !== target.peer) return;
+    writable = await handle.createWritable({keepExistingData:false, mode:'exclusive'});
+    if (state.code !== room || streamTarget(offer, file)?.peer !== target.peer ||
+        !startStreamReceive(offer, file, writable)) {
+      await writable.abort();
+      feedback('文件来源或接收队列已改变，请重新选择', true);
+    }
+  } catch (err) {
+    if (writable) {
+      try { await writable.abort(); }
+      catch { feedback('无法确认写入清理，请检查目标文件', true); return; }
+    }
+    if (err?.name !== 'AbortError') feedback('无法打开流式保存文件，请检查权限或选择普通接收', true);
+  } finally {
+    streamPickerPending = false;
+    renderRoomFiles();
+  }
+}
+function streamControl(session, kind, fields = {}) {
+  return state.peers.get(session.peer.id) === session.peer &&
+    session.peer.channel === session.channel &&
+    sendPeer(session.peer, {kind, version:STREAM_VERSION, ...session.scope, ...fields});
+}
+function armStreamReceiveTimer(job, delay = TRANSFER_IDLE_MS) {
+  const s = job.streamSession;
+  if (!s || state.active !== job) return;
+  clearTimeout(job.timer);
+  job.timer = setTimeout(() => {
+    if (state.active !== job || job.streamSession !== s) return;
+    job.timer = null;
+    if (!s.terminal) {
+      // No terminal barrier: discard the old peer/channel instead of ever
+      // feeding its delayed framed bytes into a subsequent raw receive.
+      s.stopStatus ??= '失败：流式传输超时，请重新连接设备';
+      s.terminal = true;
+      if (state.peers.get(s.peer.id) === s.peer) dropPeer(s.peer.id, s.peer.generation);
+      stopStreamReceive(job, s.stopStatus, true);
+    } else if (s.receiver.phase === 'committing' || s.receiver.phase === 'aborting') {
+      job.status = '文件提交或清理结果尚未确认';
+      renderRoomFiles();
+    } else stopStreamReceive(job, '失败：流式写入超时', true);
+  }, delay);
+}
+function finishStreamReceive(job) {
+  const s = job.streamSession;
+  if (!s?.terminal || !s.done) return;
+  clearTimeout(job.timer);
+  job.timer = null;
+  job.streamSession = null;
+  // A native close already in progress can succeed even after cancellation.
+  job.streamSaved = s.done.status === 'saved';
+  job.cancelled = !job.streamSaved && s.stopStatus === '已取消' && !s.done.cleanupError;
+  job.status = job.streamSaved ? '校验通过，已保存到设备' :
+    s.done.cleanupError ? '失败：未确认写入清理，请检查目标文件' :
+    s.stopStatus || (s.done.reason === 'file size or SHA-256 mismatch' ?
+      '失败：文件 SHA-256 或大小校验失败' : '失败：流式写入失败');
+  if (job.streamSaved) job.received = job.size;
+  if (!state.jobs.includes(job)) return;
+  const offer = state.offers.get(`${job.peerId}:${job.offerId}`);
+  const file = offer?.files.find(f => f.id === job.fileId && f.name === job.name && f.size === job.size);
+  if (file) file.status = job.streamSaved ? 'complete' : 'failed';
+  const wasActive = state.active === job;
+  if (wasActive) state.active = null;
+  renderRoomFiles();
+  broadcastRoomView();
+  if (wasActive && !state.leaving) queueMicrotask(startNext);
+}
+function stopStreamReceive(job, status, terminal = false) {
+  const s = job?.streamSession;
+  if (!s) return;
+  if (terminal || state.peers.get(s.peer.id) !== s.peer ||
+      s.peer.channel !== s.channel || s.channel.readyState === 'closed') s.terminal = true;
+  s.stopStatus ??= status;
+  if (!s.terminal && !s.cancelSent) {
+    s.cancelSent = true;
+    streamControl(s, 'stream-cancel');
+  }
+  if (!s.done) {
+    job.status = s.receiver.phase === 'committing' ? '正在提交文件' : '正在终止流式接收';
+    void s.receiver.cancel();
+  }
+  if (state.active === job && !job.timer) armStreamReceiveTimer(job);
+  finishStreamReceive(job);
+  if (state.jobs.includes(job)) renderRoomFiles();
+}
+function startStreamReceive(offer, file, writable) {
+  const target = streamTarget(offer, file);
+  if (!target) return false;
+  const {peer, old} = target;
+  const attempt = (peer.nextReceiveAttempt || 0) + 1;
+  if (!validStreamAttempt(attempt)) return false;
+  const job = old || {peerId:peer.id, offerId:offer.offerId, fileId:file.id,
+    name:file.name, size:file.size, chunks:[], url:null};
+  const scope = {attempt, offerId:offer.offerId, fileId:file.id};
+  const s = {peer, channel:peer.channel, scope, terminal:false, started:false,
+    done:null, stopStatus:null, cancelSent:false, receiver:null};
+  s.receiver = createStreamReceiver({size:file.size,writable,onWritten:written=>{
+    if (state.active !== job || job.streamSession !== s || s.stopStatus) return;
+    job.received = written;
+    if (!s.terminal && !streamControl(s,'stream-credit',{written})) {
+      stopStreamReceive(job,'失败：写入确认发送失败'); return;
+    }
+    armStreamReceiveTimer(job);
+    renderRoomFiles();
+  }});
+  peer.nextReceiveAttempt = attempt;
+  Object.assign(job,{streamMode:true, streamSaved:false, streamSession:s,
+    received:0, cancelled:false, recovering:false, status:'等待发送端', chunks:[], url:null});
+  if (!old) state.jobs.push(job);
+  file.status = 'queued';
+  state.active = job;
+  void s.receiver.result.then(done => {
+    if (job.streamSession !== s) return;
+    s.done = done;
+    if (!s.terminal) stopStreamReceive(job, done.status === 'failed' ?
+      '失败：流式写入失败' : '已取消');
+    else finishStreamReceive(job);
+  });
+  armStreamReceiveTimer(job,20000);
+  if (!streamControl(s,'stream-request')) stopStreamReceive(job,'失败：流式请求发送失败');
+  renderRoomFiles();
+  broadcastRoomView();
+  return true; // ownership of writable transferred, including failed sends
+}
+function handleStreamReceiveControl(peer, msg) {
+  const job = state.active, s = job?.streamSession;
+  if (!s || s.peer !== peer || s.channel !== peer.channel || s.terminal ||
+      !sameStreamAttempt(msg,s.scope)) return;
+  if (msg.kind === 'stream-request-ack') {
+    if (!s.started && !s.stopStatus) {
+      job.status = '发送端已响应，等待文件启动';
+      armStreamReceiveTimer(job,20000);
+      renderRoomFiles();
+    }
+  } else if (msg.kind === 'stream-start') {
+    if (s.stopStatus) return;
+    if (s.started || msg.size !== job.size) {
+      stopStreamReceive(job,'失败：流式文件启动信息不匹配'); return;
+    }
+    s.started = true;
+    job.status = '传输中';
+    armStreamReceiveTimer(job);
+    renderRoomFiles();
+  } else {
+    // Ordered terminal control is the barrier before ordinary receives.
+    s.terminal = true;
+    if (msg.kind === 'stream-end' && s.started && !s.stopStatus) {
+      job.status = '校验中';
+      armStreamReceiveTimer(job);
+      renderRoomFiles();
+      void s.receiver.finish(msg.sha256);
+    } else stopStreamReceive(job,s.stopStatus ||
+      (msg.kind === 'stream-canceled' ? '已取消' : '失败：发送端流式传输失败'),true);
+    finishStreamReceive(job);
+  }
+}
+function handleStreamReceiveBinary(job,data) {
+  const s = job.streamSession;
+  if (s.terminal || s.stopStatus) return;
+  const payload = s.started && s.peer.ready ? decodeStreamFrame(data,s.scope.attempt) : null;
+  if (!payload || !s.receiver.push(payload)) {
+    stopStreamReceive(job,'失败：流式数据块或写入额度无效'); return;
+  }
+  armStreamReceiveTimer(job);
+}
+
 function suspendReceivesForSignalRecovery() {
   const queued = new Set(state.queue);
   for (const job of state.jobs) {
     if (state.active !== job && !queued.has(job) && !job.recovering) continue;
+    if (job.streamMode) {
+      if (job.timer) clearTimeout(job.timer);
+      job.timer = null;
+      job.recovering = false;
+      stopStreamReceive(job,'失败：连接中断，请重新选择保存位置',true);
+      continue;
+    }
     if (job.timer) clearTimeout(job.timer);
     job.timer = null;
     if (job.handoffRetryTimer) clearTimeout(job.handoffRetryTimer);
@@ -1897,6 +2147,8 @@ function restartHandoffReceives(offer) {
   }
 }
 function acceptFile(offer, file) {
+  if (state.jobs.some(job => job.streamMode && job.peerId === offer.peerId &&
+      job.offerId === offer.offerId && job.fileId === file.id)) return;
   if (mirroredRoom) {
     if (file.status === 'pending') sendMirrorAction({
       kind: 'accept', peerId: offer.peerId, offerId: offer.offerId, fileId: file.id,
@@ -1991,6 +2243,7 @@ function scheduleHandoffRetry(job, status, file) {
 function finishJob(status) {
   const job = state.active;
   if (!job) return;
+  if (job.streamSession) { stopStreamReceive(job,status); return; }
   if (job.timer) clearTimeout(job.timer);
   job.timer = null;
   job.verification = null;
@@ -2016,6 +2269,7 @@ function cancelJob(job) {
     sendMirrorAction({ kind: 'cancel', peerId: job.peerId, offerId: job.offerId, fileId: job.fileId });
     return;
   }
+  if (job.streamSession) { stopStreamReceive(job,'已取消'); return; }
   if (job.recovering) {
     if (job.handoffRetryTimer) clearTimeout(job.handoffRetryTimer);
     job.handoffRetryTimer = null;
@@ -2072,6 +2326,7 @@ function releaseDownloadCache(job) {
   renderRoomFiles();
 }
 function retryJob(job) {
+  if (job.streamMode) { feedback('请重新选择流式保存位置',true); return; }
   if (mirroredRoom) {
     sendMirrorAction({ kind: 'retry', peerId: job.peerId, offerId: job.offerId, fileId: job.fileId });
     return;
@@ -2293,7 +2548,7 @@ function withdrawPeerFile(peerId, offerId, fileId) {
   if (!offer.files.length) state.offers.delete(key);
   if (state.active?.peerId === peerId && state.active?.fileId === fileId) finishJob('已撤回');
   for (const job of state.jobs) {
-    if (job.peerId === peerId && job.offerId === offerId && job.fileId === fileId && !job.url) {
+    if (job.peerId === peerId && job.offerId === offerId && job.fileId === fileId && !job.url && !job.streamMode) {
       if (job.handoffRetryTimer) clearTimeout(job.handoffRetryTimer);
       job.handoffRetryTimer = null;
       job.recovering = false;
@@ -2356,7 +2611,7 @@ function receiveJobOutcome(job) {
   const status = String(job.status || '');
   const failure = receiveFailureCode(job);
   return {
-    phase: job.url ? 'verified' : failure ? 'failed'
+    phase: job.streamSaved ? 'saved' : job.url ? 'verified' : failure ? 'failed'
       : job.cancelled ? 'cancelled' : job.recovering ? 'recovering'
       : status === '校验中' ? 'checking'
       : status === '传输中' ? 'receiving' : 'waiting',
@@ -2708,7 +2963,7 @@ function renderRoomFiles() {
       info.append(elem('span', '', `${job.status} · ${humanSize(job.received)} / ${humanSize(job.size)}`));
       const progress = elem('div', 'progress');
       const bar = elem('div');
-      bar.style.width = `${job.size ? Math.min(100, job.received / job.size * 100) : (job.url ? 100 : 0)}%`;
+      bar.style.width = `${job.size ? Math.min(100, job.received / job.size * 100) : (job.url || job.streamSaved ? 100 : 0)}%`;
       progress.append(bar);
       info.append(progress);
       if (job.url && job.size === 0) {
@@ -2722,6 +2977,15 @@ function renderRoomFiles() {
     if (!job && file.status === 'pending') {
       const button = addButton(actions, '接收', () => acceptFile(offer, file));
       button.disabled = mirrorActionsUnavailable() || !state.peers.get(offer.peerId)?.ready;
+      if (offer && streamPeer(offer) && typeof window.showSaveFilePicker === 'function') {
+        const peer = state.peers.get(offer.peerId);
+        if (peer.streamReceiveVersion === STREAM_VERSION) {
+          const stream = addButton(actions,'接收并保存（测试）',()=>chooseStreamFile(offer,file),'secondary small-button');
+          stream.disabled = streamPickerPending || !streamTarget(offer,file);
+        } else addButton(actions,'检测流式支持',()=>detectStreamCapability(offer),'secondary small-button');
+      }
+    } else if (job?.streamSaved) {
+      actions.append(elem('span','chip ready','已保存'));
     } else if (job?.url) {
       const link = elem('a', 'download-link', '保存');
       link.href = job.url;
@@ -2734,13 +2998,23 @@ function renderRoomFiles() {
       }, 'secondary small-button');
       release.disabled = mirrorActionsUnavailable();
     } else if (job && (job.recovering || state.active === job || state.queue.includes(job))) {
-      if (!job.cancelled) {
+      if (!job.cancelled && !job.streamSession?.stopStatus) {
         const button = addButton(actions, '取消', () => cancelJob(job), 'secondary small-button');
         button.disabled = mirrorActionsUnavailable();
       }
     } else if (job && (job.status.startsWith('失败') || job.status === '已取消')) {
-      const button = addButton(actions, '重试', () => retryJob(job), 'secondary small-button');
-      button.disabled = mirrorActionsUnavailable();
+      if (job.streamMode) {
+        if (offer && streamPeer(offer) && typeof window.showSaveFilePicker === 'function') {
+          const peer = state.peers.get(offer.peerId);
+          if (peer.streamReceiveVersion === STREAM_VERSION) {
+            const button = addButton(actions,'重新选择保存位置',()=>chooseStreamFile(offer,file),'secondary small-button');
+            button.disabled = streamPickerPending || !streamTarget(offer,file);
+          } else addButton(actions,'检测流式支持',()=>detectStreamCapability(offer),'secondary small-button');
+        }
+      } else {
+        const button = addButton(actions, '重试', () => retryJob(job), 'secondary small-button');
+        button.disabled = mirrorActionsUnavailable();
+      }
     } else if (!job) {
       actions.append(elem('span', file.status === 'complete' ? 'chip ready' : 'chip',
         ({ queued: '已加入队列', complete: '已接收', failed: '接收失败' })[file.status] || file.status));
@@ -2921,6 +3195,7 @@ function leaveRoomLocally() {
   reconnectAttempts = 0;
   sessionStorage.removeItem('lan-room-session');
   for (const job of state.jobs) {
+    if (job.streamSession) stopStreamReceive(job,'失败：已退出房间',true);
     if (job.timer) clearTimeout(job.timer);
     if (job.handoffRetryTimer) clearTimeout(job.handoffRetryTimer);
     job.timer = null;
@@ -3001,6 +3276,7 @@ window.addEventListener('pagehide', () => {
   // The controller republishes its existing File handles to surviving tabs
   // before its Web Lock is released; a mirror simply closes.
   if (!mirroredRoom && ownerRoomChannel) {
+    if (state.active?.streamSession) stopStreamReceive(state.active,'失败：标签页关闭，请检查目标文件',true);
     broadcastRoomHandoff();
     broadcastRoomView();
   }

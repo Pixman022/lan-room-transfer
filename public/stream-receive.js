@@ -1,4 +1,4 @@
-// EXPERIMENTAL, test-only: not imported by app.js or served by server.py.
+// EXPERIMENTAL: used only by explicitly negotiated QA-mode receives.
 // Caller must supply a newly opened, uncommitted FileSystemWritableFileStream
 // (keepExistingData:false) and negotiate receiver credit before accepting bytes.
 import { createIncrementalSha256, isSha256Hex } from './checksum.js';

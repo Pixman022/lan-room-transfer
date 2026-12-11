@@ -132,7 +132,7 @@ function harness({debug = false, realRoutePolicy = false, realChecksum = false, 
     navigator: {userAgent: 'TestBrowser'}, crypto: {randomUUID: () => 'test-uuid'},
     Blob, ArrayBuffer, Map, Set, Date, Promise, console: testConsole,
     URL: {createObjectURL: blob => { savedBlobs.push(blob); return 'blob:test-file'; }, revokeObjectURL(url) { revokedUrls.push(url); }},
-    WEBCRYPTO_BLOB_LIMIT, createIncrementalSha256, performance, ...streamProtocol,
+    WEBCRYPTO_BLOB_LIMIT, createIncrementalSha256, performance, ...streamProtocol, createStreamReceiver,
     sha256Hex: realChecksum ? realSha256Hex : async () => 'a'.repeat(64),
     isSha256Hex: realChecksum ? realIsSha256Hex : value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value),
     verifySha256: realChecksum ? realVerifySha256 : async (blob, hash) => blob.size === 5 && hash === 'a'.repeat(64),
@@ -160,9 +160,9 @@ const fireNextTimer = t => {
 // Link two VM peers through an ordered fake DataChannel. No network, but the
 // actual application controller and WebCrypto checksum code run unmodified.
 async function linkedFilePeers({tamperBinary = () => false, realRoutePolicy = false,
-  captureBinary = true, compactDom = false, observeFrame = () => {}, senderQa = false} = {}) {
+  captureBinary = true, compactDom = false, observeFrame = () => {}, senderQa = false, receiverQa = false} = {}) {
   const sender=harness({realChecksum:true,realRoutePolicy,compactDom,qa:senderQa});
-  const receiver=harness({realChecksum:true,realRoutePolicy,compactDom});
+  const receiver=harness({realChecksum:true,realRoutePolicy,compactDom,qa:receiverQa});
   for (const t of [sender,receiver]) {
     t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
     await join(t,t.FakeWebSocket.sockets[0]);
@@ -3532,4 +3532,99 @@ test('additional DataChannel cannot replace the verified stream-capable channel 
   sendStreamControl(s.t,'stream-cancel');
   await flushUntil(()=>{pumpStreamWait(s.t);return s.controls.some(x=>x.kind==='stream-canceled');});
   assert.equal(s.bytes,SW);
+});
+
+
+// Both endpoints now use actual app.js controllers. Only the DataChannel
+// and authorized writer are simulated; no native picker or real LAN claim.
+async function actualStreamPeers({size=SW+SC+19,holdWrite=false,receiverQa=true}={}) {
+  const t=await linkedFilePeers({senderQa:true,receiverQa,captureBinary:false,compactDom:true});
+  t.a.channel.ordered=true;
+  const source=new Blob([new Uint8Array(size).fill(67)]);
+  t.sender.state.outbound.set('stream-offer',new Map([['stream-file',source],['normal-file',new Blob(['hello'])]]));
+  const offer={peerId:'sender',offerId:'stream-offer',files:[
+    {id:'stream-file',name:'stream.bin',size,status:'pending'},
+    {id:'normal-file',name:'normal.txt',size:5,status:'pending'}]};
+  t.receiver.state.offers.set('sender:stream-offer',offer);
+  let release, writes=0, closes=0, aborts=0;
+  const held=new Promise(resolve=>{release=resolve;});
+  const sink=createHash('sha256');
+  const writable={async write(bytes){writes++;if(holdWrite&&writes===1)await held;sink.update(bytes);},
+    async close(){closes++;},async abort(){aborts++;}};
+  t.receiver.state.testWritable=writable;
+  const start=()=>t.receiver.run("startStreamReceive(state.offers.get('sender:stream-offer'),state.offers.get('sender:stream-offer').files[0],state.testWritable)");
+  t.receiver.run("detectStreamCapability(state.offers.get('sender:stream-offer'))");
+  if(receiverQa)await flushUntil(()=>t.b.streamReceiveVersion===SV);
+  return {t,source,offer,start,release,writable,sink,get writes(){return writes;},get closes(){return closes;},get aborts(){return aborts;}};
+}
+test('actual QA receiver writes one pass, then normal queued receive remains compatible',async()=>{
+  const s=await actualStreamPeers({size:33*1024*1024+19,holdWrite:true});
+  assert.equal(s.start(),true);
+  const job=s.t.receiver.state.active, session=job.streamSession;
+  await flushUntil(()=>session.receiver.stats.pendingBytes===SW&&[...s.t.sender.timers.values()].some(x=>x.ms===45));
+  assert.equal(job.chunks.length,0);assert.equal(s.writes,1);
+  assert.equal(s.t.receiver.savedBlobs.length,0);
+  s.t.receiver.run("acceptFile(state.offers.get('sender:stream-offer'),state.offers.get('sender:stream-offer').files[1])");
+  s.release();
+  await flushUntil(()=>{pumpStreamWait(s.t);return job.streamSaved&&s.t.receiver.savedBlobs.length===1;},30000);
+  assert.equal(s.closes,1);assert.equal(s.aborts,0);
+  assert.equal(job.status,'校验通过，已保存到设备');
+  assert.equal(job.streamSession,null);assert.equal(job.url,null);
+  assert.equal(s.sink.digest('hex'),await realSha256Hex(s.source));
+  assert.equal(await s.t.receiver.savedBlobs[0].text(),'hello');
+  assert.equal((await session.receiver.result).peakPending,SW);
+  console.log('STREAM_CONTROLLER_BASELINE '+JSON.stringify({bytes:job.size,peakPending:SW,scope:'actual controllers, fake channel and sink'}));
+});
+test('stream cancel waits for ordered terminal before starting ordinary queued receive',async()=>{
+  const s=await actualStreamPeers({holdWrite:true});
+  assert.equal(s.start(),true);
+  const job=s.t.receiver.state.active, session=job.streamSession;
+  await flushUntil(()=>session.receiver.stats.pendingBytes===SW&&[...s.t.sender.timers.values()].some(x=>x.ms===45));
+  s.t.receiver.run("acceptFile(state.offers.get('sender:stream-offer'),state.offers.get('sender:stream-offer').files[1]);cancelJob(state.active)");
+  assert.equal(s.t.receiver.state.active,job);
+  await flushUntil(()=>s.aborts===1);
+  assert.equal(s.t.receiver.state.active,job,'no raw request before terminal');
+  await flushUntil(()=>{pumpStreamWait(s.t);return s.t.receiver.savedBlobs.length===1;});
+  s.release();
+  assert.equal(job.status,'已取消');assert.equal(s.closes,0);
+  assert.equal(await s.t.receiver.savedBlobs[0].text(),'hello');
+});
+test('stream signal recovery discards the writer and never auto-receives a Blob',async()=>{
+  const s=await actualStreamPeers({holdWrite:true});
+  assert.equal(s.start(),true);
+  const job=s.t.receiver.state.active,session=job.streamSession;
+  await flushUntil(()=>session.receiver.stats.pendingBytes===SW);
+  s.t.receiver.FakeWebSocket.sockets[0].close();
+  await flushUntil(()=>!job.streamSession);
+  s.release();
+  assert.equal(s.aborts,1);assert.equal(s.closes,0);
+  assert.equal(job.recovering,false);assert.equal(job.streamSaved,false);
+  assert.match(job.status,/重新选择/);
+  assert.equal(s.t.receiver.savedBlobs.length,0);
+});
+test('picker dismissal never opens writer or sends stream request',async()=>{
+  const s=await actualStreamPeers();
+  s.t.receiver.run("window.showSaveFilePicker=async()=>{const e=new Error('dismissed');e.name='AbortError';throw e;}");
+  await s.t.receiver.run("chooseStreamFile(state.offers.get('sender:stream-offer'),state.offers.get('sender:stream-offer').files[0])");
+  assert.equal(s.t.receiver.state.jobs.length,0);
+  assert.equal(s.t.receiver.state.active,null);
+  assert.equal(s.t.receiver.run('streamPickerPending'),false);
+  assert.equal(s.t.receiverMessages.some(x=>JSON.parse(x).kind==='stream-request'),false);
+});
+test('picker returning after room exit aborts opened writer and cannot request a file',async()=>{
+  const s=await actualStreamPeers();
+  s.t.receiver.run("window.showSaveFilePicker=async()=>({createWritable:()=>new Promise(resolve=>{window.releaseWriter=resolve;})})");
+  const pending=s.t.receiver.run("chooseStreamFile(state.offers.get('sender:stream-offer'),state.offers.get('sender:stream-offer').files[0])");
+  await flushUntil(()=>s.t.receiver.run('typeof window.releaseWriter==="function"'));
+  // Keep the actual object outside the room state only in this test.
+  s.t.receiver.run('window.heldWriter=state.testWritable; leaveRoomLocally();window.releaseWriter(window.heldWriter)');
+  await pending;
+  assert.equal(s.aborts,1);assert.equal(s.t.receiver.state.jobs.length,0);
+  assert.equal(s.t.receiverMessages.some(x=>JSON.parse(x).kind==='stream-request'),false);
+});
+test('normal receiver cannot start a stream even with a supplied writable',async()=>{
+  const s=await actualStreamPeers({receiverQa:false});
+  assert.equal(s.start(),false);
+  assert.equal(s.t.receiver.state.active,null);
+  assert.equal(s.writes,0);
 });

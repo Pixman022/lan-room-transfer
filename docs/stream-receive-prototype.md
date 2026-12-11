@@ -1,7 +1,6 @@
 # Optional streaming receive — prototype and integration gates
 
-Status: receiver is test-only; QA-only sender protocol is wired into the existing verified DataChannel. The existing normal app still buffers the complete receive Blob.
-`public/stream-receive.js` remains unserved and is not imported by app.js. No production UI or file picker is exposed.
+Status: experimental QA-mode sender and receiver controllers integrated. Default Receive and Receive All still buffer the verified Blob. In the transport-owning QA tab, a supported native file picker and explicitly negotiated peer capability allow single-file '接收并保存（测试）'. No production-default switch or automatic fallback.
 
 ## Transactional write contract
 
@@ -29,17 +28,10 @@ result. Failure never means verified/saved. No unverified Save URL is created.
 
 ## Protocol integration progress
 
-1. **Implemented, sender only:** explicit version-1 `stream-hello` / `stream-capability` handshake on a verified ordered DataChannel, sender must be in QA mode. No automatic capability broadcast or stream request. Ordinary clients unchanged. Receiver integration must open the writer before issuing `stream-request`; picker cancellation must not initiate transfer or fallback.
-2. **Implemented, sender only:** positive monotonically increasing safe-integer attempt per peer/channel, scope all stream controls by version/attempt/offer/file. A 12-byte binary header (LRS1 magic and unsigned 64-bit attempt, limited to safe integers) scopes each frame; payload remains 16 KiB. Initial 512 KiB credit, cumulative completed-write acknowledgments, reject stale/decreasing/duplicate/out-of-range/unaligned credit. Enforce credit before reading, DataChannel buffer cap including header, and existing route checks (also after capacity waits). Do not overlap stream and raw outgoing transfers on the same channel. Reject additional DataChannels on the same peer connection; no channel may inherit another channel's ready or stream sequence. Receiver must decode only inside the negotiated attempt and enforce a terminal control barrier before switching to normal raw mode. No cloud relay.
-3. **Implemented, sender only:** 30-second blocked-credit/buffer timeout and cancel via matching stream control; stale controls cannot cancel another stream. Existing withdrawal cancels the task; current channel/peer/path checks stop stale sends. Receiver-side write watchdog, UI/cancel/leave integration and native writer lifetime remain pending. No partial byte resume.
-4. All same-device tabs remain equivalent. The file picker requires its
-   originating tab's user gesture; either safely transfer a permission handle
-   to the owner or arrange ownership first. Never claim all browsers support
-   handle transfer. Closing the owner before commit aborts/restarts from zero
-   only with valid permission; otherwise request explicit reselection. Other
-   tabs must distinguish saved-on-disk status from Blob Save link; leave-all
-   aborts active writes. Do not auto-delete preexisting user files. Commit
-   race and browser crash semantics need real tests.
+1. **Implemented:** explicit version-1 `stream-hello` / `stream-capability` handshake on a verified ordered DataChannel, sender must be in QA mode. No automatic capability broadcast or stream request. Ordinary clients unchanged. The QA receiver checks capability via explicit button, calls picker in its own click, rechecks source/room/queue after permission and opens the writer before sending the request. Dismissal does not initiate transfer.
+2. **Implemented:** positive monotonically increasing safe-integer attempt per peer/channel, scope all stream controls by version/attempt/offer/file. A 12-byte binary header (LRS1 magic and unsigned 64-bit attempt, limited to safe integers) scopes each frame; payload remains 16 KiB. Initial 512 KiB credit, cumulative completed-write acknowledgments, reject stale/decreasing/duplicate/out-of-range/unaligned credit. Enforce credit before reading, DataChannel buffer cap including header, and existing route checks (also after capacity waits). Do not overlap stream and raw outgoing transfers on the same channel. Reject additional DataChannels on the same peer connection; no channel may inherit another channel's ready or stream sequence. Receiver decodes only inside the negotiated attempt, ignores unrelated legacy controls, waits for the matching ordered terminal before releasing the receive queue, and drops the peer if terminal is not received by the watchdog. No cloud relay.
+3. **Implemented:** 30-second blocked-credit/buffer timeout and cancel via matching stream control; stale controls cannot cancel another stream. Existing withdrawal cancels the task; current channel/peer/path checks stop stale sends. Receiver monitors request/data/write progress, cancels before commit and waits for actual writer outcome. Room exit, withdrawal, channel failure and signal recovery stop the stream; a missing terminal causes peer removal rather than mixing frames. No partial byte resume.
+4. **QA limitation:** only transport-owning tab can select the destination. Mirrors receive metadata and can cancel; no handle or writable is persisted or cloned. A new owner never auto-restarts a stream or converts it to Blob mode. It preserves confirmed saved status and otherwise requires explicit reselection and inspection of the destination, including potentially interrupted commit. Ordinary same-device tab behavior unchanged. Equivalent picker access from every tab, native permission transfer and browser crash semantics remain release gates.
 5. Treat native picker permissions, quota/disk full, existing file overwrite,
    browser shutdown, OS file and permission recovery as release gates.
    Receive All remains Blob mode unless separate multi-file destination UX
@@ -53,7 +45,7 @@ errors, 33/64/100 MiB independent sink hashes. Real Chromium test uses an
 isolated OPFS file (origin-private filesystem) to verify that an existing
 file's bytes survive cancel and bad digest, and that successful close commits
 the exact expected file bytes. It removes its test fixture. It is not a
-native picker or real physical P2P test. Production Save UX and CSP unchanged. The QA-only sending controller has automated tests linking its actual framed send/credit path to the unserved receiver prototype via an ordered fake DataChannel; tests cover slow writes, one source read per frame, valid independent sink hash, stale credit/cancel, replay, timeout and legacy fallback. This is not actual WebRTC payload delivery or native picker proof.
+native picker or real physical P2P test. Normal Save UX and CSP unchanged. The actual QA sender and receiver controllers have ordered fake DataChannel tests with slow and cancelled writes, independent sink hash, ordinary queued receive, picker dismissal, room-exit race and signal recovery. The native Chromium OPFS fixture remains separate. This is not actual WebRTC payload delivery or native picker proof.
 
 References:
 - https://developer.mozilla.org/en-US/docs/Web/API/FileSystemFileHandle/createWritable

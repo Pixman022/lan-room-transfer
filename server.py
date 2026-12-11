@@ -427,7 +427,7 @@ async def suggest_code(request):
 
 async def assets(request):
     path = request.match_info["filename"]
-    if path not in {"app.js", "styles.css", "route-policy.js", "device-name.js", "room-code.js", "checksum.js", "stream-protocol.js"}:
+    if path not in {"app.js", "styles.css", "route-policy.js", "device-name.js", "room-code.js", "checksum.js", "stream-protocol.js", "stream-receive.js"}:
         raise web.HTTPNotFound()
     return web.FileResponse(ROOT / "public" / path)
 

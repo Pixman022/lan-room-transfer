@@ -1,7 +1,7 @@
 """Real Chromium transactional writer prototype. OPFS fixture only.
 
-No picker, no real P2P, no production route or persistent application storage.
-Run against the local test server. Serve the prototype via a test-only route.
+No native picker, no real P2P or persistent application storage.
+Run against the local test server using the shipped same-origin module.
 """
 import hashlib
 import os
@@ -9,7 +9,6 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 BASE = os.getenv("LAN_ROOM_TEST_URL", "http://127.0.0.1:8765")
-MODULE = Path(__file__).resolve().parents[1] / "public/stream-receive.js"
 size = 8 * 1024 * 1024 + 19
 expected = hashlib.sha256(b"S" * (size - 1) + b"{").hexdigest()
 
@@ -17,11 +16,7 @@ with sync_playwright() as p:
     browser = p.chromium.launch(headless=True)
     context = browser.new_context()
     page = context.new_page()
-    # Explicitly verify the prototype is not exposed by the application.
-    assert page.request.get(BASE + "/static/stream-receive.js").status == 404
-    page.route("**/static/stream-receive.js",
-               lambda route: route.fulfill(status=200, content_type="text/javascript",
-                                            body=MODULE.read_text()))
+    assert page.request.get(BASE + "/static/stream-receive.js").status == 200
     page.goto(BASE)
     result = page.evaluate("""async ({size, expected}) => {
       const {createStreamReceiver, STREAM_CHUNK_BYTES:chunk, STREAM_WINDOW_BYTES:windowBytes}
