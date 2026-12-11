@@ -173,6 +173,19 @@ window.__streamMirrorSetup=async()=>{
                       "openOptions": {"keepExistingData": False, "mode": "exclusive"},
                       "streamSaved": True, "chunks": 0, "url": None, "active": False}, actual
     assert qa.locator("#incoming-requests a.download-link").count() == 0
+    qa.once("dialog", lambda dialog: dialog.accept())
+    qa.get_by_role("button", name="清除记录", exact=True).click()
+    assert qa.locator("#incoming-requests .job-row").count() == 0
+    assert qa.locator("#incoming-requests").get_by_role("button", name="接收", exact=True).count() == 1
+    retained = qa.evaluate("""async () => {
+      const root = await navigator.storage.getDirectory();
+      const file = await (await root.getFileHandle('qa-controller-fixture.bin')).getFile();
+      const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer())),
+        n=>n.toString(16).padStart(2,'0')).join('');
+      return {bytes:file.size,digest:hash};
+    }""")
+    assert retained == {"bytes": size, "digest": expected}, retained
+    print("PASS: clearing streamed receive history leaves verified actual OPFS file intact")
     assert not errors, errors
     qa.evaluate("() => window.__streamFixtureCleanup()")
     qa.close()

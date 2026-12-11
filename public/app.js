@@ -290,9 +290,9 @@ function updateMirrorResources(mirror, message) {
     mirror.savedUrls.delete(key);
     mirror.savedBlobs.delete(key);
     // Apply the release before the next coalesced UI snapshot. In particular,
-    // taking over immediately must not restore the cleared download.
+    // taking over immediately must not restore the cleared receive record.
     const releaseFrom = (jobs, offers) => {
-      const released = jobs.find(job => roomJobKey(job) === key && job.url);
+      const released = jobs.find(job => roomJobKey(job) === key);
       if (!released) return jobs;
       const offer = offers.find(item => item.peerId === released.peerId &&
         item.offerId === released.offerId);
@@ -303,6 +303,8 @@ function updateMirrorResources(mirror, message) {
     };
     if (mirror.view) mirror.view.jobs = releaseFrom(mirror.view.jobs, mirror.view.offers || []);
     state.jobs = releaseFrom(state.jobs, [...state.offers.values()]);
+    if (state.active && !state.jobs.includes(state.active)) state.active = null;
+    state.queue = state.queue.filter(job => state.jobs.includes(job));
   }
   for (const item of message.saved || []) {
     if (!(item.blob instanceof Blob)) continue;
@@ -550,6 +552,7 @@ function handleMirroredAction(action, tabId) {
     case 'cancel': if (job) cancelJob(job); break;
     case 'retry': if (job) retryJob(job); break;
     case 'release-download': if (job) releaseDownloadCache(job); break;
+    case 'clear-receive-record': if (job) clearReceiveRecord(job); break;
   }
 }
 async function startOwnerRoomChannel(code) {
@@ -716,6 +719,11 @@ function showRoom(visible) {
   if (visible) setEntryLoading(false);
   updateConnectionSummary();
 }
+// Presence is confirmed by room signalling, not by a cached P2P flag.
+function roomPresenceConfirmed() {
+  return Boolean(!mirrorActionsUnavailable() && state.generation &&
+    (mirroredRoom ? mirroredRoom.view?.connected : state.ws?.readyState === WebSocket.OPEN));
+}
 function updateConnectionSummary() {
   const status = $('connection-status');
   if ($('room-screen').hidden) {
@@ -728,8 +736,7 @@ function updateConnectionSummary() {
     status.dataset.state = 'offline';
     return;
   }
-  if (!(mirroredRoom ? mirroredRoom.view?.connected : state.ws?.readyState === WebSocket.OPEN) ||
-      !state.generation) {
+  if (!roomPresenceConfirmed()) {
     status.textContent = '正在恢复连接';
     status.dataset.state = 'waiting';
     return;
@@ -738,7 +745,7 @@ function updateConnectionSummary() {
   const ready = peers.filter(peer => peer.ready).length;
   status.textContent = !peers.length ? '房间已连接'
     : ready === peers.length ? '文件直连就绪'
-      : ready ? '部分设备已连接' : '直连未就绪';
+      : ready ? '部分设备可直传' : '直连未就绪';
   status.dataset.state = !peers.length ? 'room' : ready === peers.length ? 'ready' : 'waiting';
 }
 function sendSignal(to, signal) {
@@ -2527,17 +2534,21 @@ function cancelJob(job) {
     renderRoomFiles();
   }
 }
-// Only a completed download may be discarded, on explicit user request.
-// Never infer that clicking a browser download link successfully saved it.
-function releaseDownloadCache(job) {
-  if (!state.jobs.includes(job) || !job.url ||
-      state.active === job || state.queue.includes(job) || job.recovering) return;
-  if (mirroredRoom) {
-    sendMirrorAction({ kind: 'release-download', peerId: job.peerId,
-      offerId: job.offerId, fileId: job.fileId });
-    return;
-  }
-  URL.revokeObjectURL(job.url);
+// Clear only terminal, settled receive records. In particular a stream's
+// pending native writer/cleanup must not be discarded just because its
+// active queue slot was released during signal recovery.
+function settledReceiveRecord(job) {
+  return state.jobs.includes(job) && state.active !== job && !state.queue.includes(job) &&
+    !job.recovering && !job.streamSession && !job.verification && !job.handoffRetryTimer;
+}
+function canClearReceiveRecord(job) {
+  return settledReceiveRecord(job) && !job.url && (job.streamSaved === true ||
+    job.status.startsWith('失败') || ['已取消','已撤回','发送设备已离线'].includes(job.status));
+}
+function forgetReceiveRecord(job, message) {
+  // No access to the destination filesystem. Only browser-local receive
+  // data and metadata are released. The sender's share stays available.
+  if (job.url) URL.revokeObjectURL(job.url);
   job.url = null;
   job.blob = null;
   job.chunks = [];
@@ -2546,10 +2557,31 @@ function releaseDownloadCache(job) {
   const file = offer?.files.find(item => item.id === job.fileId &&
     item.name === job.name && item.size === job.size);
   if (file) file.status = 'pending';
-  feedback('已释放下载缓存');
+  feedback(message);
+  // Immediate release notification also protects a follower taking over
+  // before it receives the next normal snapshot.
   broadcastRoomHandoff(roomJobKey(job));
   broadcastRoomView();
   renderRoomFiles();
+}
+// Never infer that clicking a browser download link successfully saved it.
+function releaseDownloadCache(job) {
+  if (!settledReceiveRecord(job) || !job.url) return;
+  if (mirroredRoom) {
+    sendMirrorAction({ kind: 'release-download', peerId: job.peerId,
+      offerId: job.offerId, fileId: job.fileId });
+    return;
+  }
+  forgetReceiveRecord(job, '已释放下载缓存');
+}
+function clearReceiveRecord(job) {
+  if (!canClearReceiveRecord(job)) return;
+  if (mirroredRoom) {
+    sendMirrorAction({kind:'clear-receive-record', peerId:job.peerId,
+      offerId:job.offerId,fileId:job.fileId});
+    return;
+  }
+  forgetReceiveRecord(job, '已清除接收记录');
 }
 function retryJob(job) {
   if (job.streamMode) { feedback('请重新选择流式保存位置',true); return; }
@@ -2743,7 +2775,7 @@ function shareFiles(files, ownerTabId = localRoomTabId) {
   const ready = [...state.peers.values()].filter(peer => peer.ready).length;
   feedback(files.some(file => file.size > LARGE_FILE_WARNING_BYTES)
     ? '大文件已加入共享列表；实验性传输可能因浏览器内存不足而失败'
-    : ready ? '文件已加入房间共享列表' : '文件已添加，等待设备直连');
+    : ready ? '文件已加入房间共享列表' : '文件已分享，等待设备直连');
 }
 function withdrawSharedFile(offerId, fileId) {
   if (mirroredRoom) {
@@ -2803,13 +2835,17 @@ function renderPeers() {
   const list = $('peer-list');
   list.replaceChildren();
   const peers = [...state.peers.values()];
-  $('device-count').textContent = `${peers.length} 台 · ${peers.filter(p => p.ready).length} 可传`;
+  const present = roomPresenceConfirmed();
+  $('device-count').textContent = present
+    ? `${peers.length} 台在线 · ${peers.filter(p => p.ready).length} 台可直传`
+    : $('room-screen').hidden ? '0 台' : '在线状态待确认';
   if (!peers.length) list.append(elem('p', 'empty', '暂无其他设备'));
   for (const peer of peers) {
     const row = elem('div', 'device-row');
     row.append(elem('div', 'device-icon', deviceAvatar(peer.name)));
     const info = elem('div', 'item-info');
-    info.append(elem('strong', '', peerDisplayName(peer)), elem('span', '', peer.ready ? '已连接' : peer.reason));
+    info.append(elem('strong', '', peerDisplayName(peer)), elem('span', '', !present
+      ? '在线状态待确认' : peer.ready ? '可直传' : `在线 · ${peer.reason || '等待直连'}`));
     row.append(info);
     list.append(row);
   }
@@ -3161,13 +3197,15 @@ function renderSentFiles() {
   const container = $('sent-files');
   container.replaceChildren();
   const shared = state.ownOffers.flatMap(offer => offer.files.map(file => ({ ...file, offerId: offer.offerId })));
+  $('shared-count').textContent = `${shared.length} 个文件`;
   container.hidden = shared.length === 0;
+  const present = roomPresenceConfirmed();
   for (const file of shared.slice().reverse()) {
     const line = elem('div', 'file-row');
     line.append(elem('span', 'file-icon', '↑'));
     const info = elem('div', 'item-info');
     const count = [...state.peers.values()].filter(peer => peer.ready).length;
-    info.append(elem('strong', '', file.name), elem('span', '', `${humanSize(file.size)} · ${count ? `可供 ${count} 台设备接收` : '等待设备直连'}`));
+    info.append(elem('strong', '', file.name), elem('span', '', `${humanSize(file.size)} · 已分享 · ${!present ? '等待房间连接' : count ? `可供 ${count} 台设备接收` : '等待设备直连'}`));
     line.append(info);
     const button = addButton(line, '移除',
       () => withdrawSharedFile(file.offerId, file.id), 'quiet-button small-button');
@@ -3184,7 +3222,7 @@ function renderRoomFiles() {
   const jobsByFile = new Map(state.jobs.map(job =>
     [`${job.peerId}:${job.offerId}:${job.fileId}`, job]));
   const shownJobs = new Set();
-  let count = 0;
+  let sharedCount = 0;
 
   function appendFileRow(container, file, offer, job) {
     const row = elem('div', job ? 'file-row job-row' : 'file-row');
@@ -3239,7 +3277,7 @@ function renderRoomFiles() {
         const button = addButton(actions, '取消', () => cancelJob(job), 'secondary small-button');
         button.disabled = mirrorActionsUnavailable();
       }
-    } else if (job && (job.status.startsWith('失败') || job.status === '已取消')) {
+    } else if (job && offer && (job.status.startsWith('失败') || job.status === '已取消')) {
       if (job.streamMode) {
         if (offer && streamUiPeer(offer) && typeof window.showSaveFilePicker === 'function') {
           const peer = state.peers.get(offer.peerId);
@@ -3255,6 +3293,15 @@ function renderRoomFiles() {
     } else if (!job) {
       actions.append(elem('span', file.status === 'complete' ? 'chip ready' : 'chip',
         ({ queued: '已加入队列', complete: '已接收', failed: '接收失败' })[file.status] || file.status));
+    }
+    if (job && canClearReceiveRecord(job)) {
+      const clear = addButton(actions,'清除记录',()=>{
+        const warning = job.status.includes('未确认写入清理')
+          ? '写入清理结果未确认，请先检查目标文件。清除记录不会删除设备上的文件。确定清除？'
+          : '清除此接收记录？不会删除设备上的文件；仍在共享的文件可重新接收。';
+        if (confirm(warning)) clearReceiveRecord(job);
+      },'quiet-button small-button');
+      clear.disabled = mirrorActionsUnavailable();
     }
     row.append(actions);
     container.append(row);
@@ -3280,7 +3327,7 @@ function renderRoomFiles() {
       const job = jobsByFile.get(`${offer.peerId}:${offer.offerId}:${file.id}`);
       if (job) shownJobs.add(job);
       appendFileRow(group, file, offer, job);
-      count += 1;
+      sharedCount += 1;
     }
     const pending = entries.filter(({ file }) => file.status === 'pending');
     if (pending.length) {
@@ -3305,11 +3352,12 @@ function renderRoomFiles() {
     group.append(top);
     for (const job of [...olderJobs].reverse()) appendFileRow(group, job, null, job);
     root.append(group);
-    count += olderJobs.length;
   }
 
-  $('request-count').textContent = `${count} 个文件`;
-  if (!count) root.append(elem('p', 'empty', '暂无文件'));
+  // Count currently shared remote files separately from retained history.
+  // A job still attached to a share is counted once, not twice.
+  $('request-count').textContent = `${sharedCount} 个文件${olderJobs.length ? ` · ${olderJobs.length} 条历史` : ''}`;
+  if (!sharedCount && !olderJobs.length) root.append(elem('p', 'empty', '暂无文件'));
   syncReceiveRateTicker();
   qaRender();
 }
