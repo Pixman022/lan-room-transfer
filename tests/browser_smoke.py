@@ -215,7 +215,9 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
 
     a.locator('#toggle-diagnostics').click()
     assert a.locator('#diagnostics-panel').is_visible()
-    assert a.locator('#diagnostics-content').inner_text().strip()
+    assert '房间连接：已连接' in a.locator('#diagnostics-content').inner_text()
+    assert a.locator('#qa-panel').is_hidden()
+    assert a.locator('#qa-enable').count() == 0
     a.locator('#toggle-diagnostics').click()
 
     with a.expect_file_chooser() as chooser:
@@ -339,7 +341,7 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
     b.wait_for_function("""() =>
         window.__smokeWebSockets.length >= 2 &&
         window.__smokeWebSockets.at(-1).readyState === WebSocket.OPEN &&
-        document.getElementById('diagnostics-content').textContent.includes('房间进入：resumed')
+        document.getElementById('diagnostics-content').textContent.includes('房间状态：已恢复')
     """, timeout=15000)
     b.locator('#peer-list').get_by_text('Updated Laptop').wait_for()
     assert b.locator('#room-name').inner_text() == 'HOME2026'
@@ -372,7 +374,7 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
         window.__smokeWebSockets.at(-1).readyState === WebSocket.OPEN &&
         document.getElementById('feedback').textContent.includes('原房间已关闭')
     """, timeout=15000)
-    assert '房间进入：created' in a.locator('#diagnostics-content').inner_text()
+    assert '房间状态：已创建' in a.locator('#diagnostics-content').inner_text()
     assert a.locator('#room-name').inner_text() == 'HOME2026'
     assert a.evaluate('window.__smokeSignalHistory().slice(-2)') == [
         {'event':'disconnect','value':'socket-close'},
