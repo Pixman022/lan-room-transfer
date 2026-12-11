@@ -351,12 +351,12 @@ body:has(#room-screen:not([hidden])) {
 }
 html[data-home-theme="dark"] body:has(#room-screen:not([hidden])) {
   color-scheme:dark;
-  --paper:rgba(52,52,64,.60); --line:rgba(211,208,230,.12); --line-strong:rgba(211,208,230,.35);
+  --paper:rgba(43,43,54,.64); --home-code-surface:rgba(47,47,59,.5); --line:rgba(211,208,230,.12); --line-strong:rgba(211,208,230,.35);
   --tint-blue:rgba(152,169,220,.14); --tint-blue-ink:#c0c8e3;
   --tint-lilac:rgba(180,157,224,.15); --tint-lilac-hover:rgba(180,157,224,.24); --tint-lilac-ink:#d8c8ed;
   --accent:rgba(132,109,163,.8); --accent-hover:#957bb5; --accent-ink:#f8f5fc;
   --accent-soft:rgba(168,121,121,.2); --danger:#f0a6a2; --shadow:none;
-  background:radial-gradient(ellipse at 15% 55%,rgba(103,76,70,.12),transparent 62%),radial-gradient(ellipse at 80% 65%,rgba(100,99,135,.18),transparent 65%),var(--home-panel);
+  background:radial-gradient(ellipse at 15% 55%,rgba(103,76,70,.08),transparent 62%),radial-gradient(ellipse at 80% 65%,rgba(100,99,135,.12),transparent 65%),#17171c;
   background-attachment:fixed;
 }
 body:has(#room-screen:not([hidden])) > .site-header {background:transparent;border:0;}
@@ -377,19 +377,18 @@ main.app-shell:has(#room-screen:not([hidden])) {max-width:1240px;padding-inline:
 #room-screen .panel {min-width:0;border:1px solid var(--line);border-radius:24px;background:var(--paper);box-shadow:var(--shadow);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);}
 #room-screen .panel h2 {font-size:16px;font-weight:650;}
 #room-screen .peer-panel {min-height:0;}
-#room-screen .identity-strip {position:relative;isolation:isolate;overflow:hidden;min-height:162px;padding:16px 8px 24px;margin:0 0 22px;border-bottom:1px solid var(--line);}
-#room-screen .identity-strip::before {content:"";position:absolute;z-index:-1;inset:0;pointer-events:none;background:radial-gradient(circle at 50% 51px,rgba(224,200,232,.20),transparent 86px),repeating-radial-gradient(circle at 50% 51px,transparent 0 32px,var(--line) 33px 34px,transparent 35px 52px);mask-image:linear-gradient(#000 10%,transparent 95%);}
+#room-screen .identity-strip {min-height:0;padding:8px 8px 18px;margin:0 0 18px;border-bottom:1px solid var(--line);}
 #room-screen .identity-main {flex-direction:column;gap:10px;width:100%;text-align:center;}
 #room-screen .identity-copy {display:flex;flex-direction:column;align-items:center;max-width:100%;}
 #room-screen .identity-copy .tiny-label {order:2;margin:0;font-size:11px;}
 #room-screen .identity-copy strong {font-size:17px;font-weight:630;}
 #room-screen .identity-copy .device-name-text {max-width:min(50vw,240px);}
-#room-screen .avatar-lg {width:65px;height:65px;}
+#room-screen .avatar-lg {width:48px;height:48px;}
 #room-screen #my-device-avatar {font-size:0;border:0;background:radial-gradient(ellipse at 25% 16%,rgba(255,255,255,.9),transparent 44%),radial-gradient(ellipse at 16% 64%,#e9aa91,transparent 60%),radial-gradient(ellipse at 72% 15%,#f4ddaf,transparent 55%),radial-gradient(ellipse at 76% 78%,#9f94d6,transparent 62%),radial-gradient(circle at 32% 24%,#f8e3d4,#d7b2c8 52%,#847da9 100%);box-shadow:inset 1px 1px 3px rgba(255,255,255,.9),inset -4px -6px 10px rgba(98,77,144,.19),0 6px 16px rgba(116,89,147,.19);}
 #room-screen .device-list {grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}
 #room-screen .device-list > .empty {grid-column:1/-1;margin:16px 0 10px;text-align:center;}
 #room-screen .device-row {border:0;gap:5px;padding:12px 5px;min-width:0;}
-#room-screen .device-icon {width:52px;height:52px;font-size:0;border:0;background:radial-gradient(circle at 28% 22%,#f1f5ff,#a2b6df 50%,#7985b7 100%);box-shadow:inset 1px 1px 4px rgba(255,255,255,.7),0 6px 12px rgba(100,93,135,.14);}
+#room-screen .device-icon {width:40px;height:40px;font-size:0;border:0;background:radial-gradient(circle at 28% 22%,#f1f5ff,#a2b6df 50%,#7985b7 100%);box-shadow:inset 1px 1px 4px rgba(255,255,255,.7),0 6px 12px rgba(100,93,135,.14);}
 #room-screen .device-row:nth-child(3n + 2) .device-icon {background:radial-gradient(circle at 28% 22%,#fff3dd,#e9bdac 54%,#b890a5 100%);}
 #room-screen .device-row:nth-child(3n) .device-icon {background:radial-gradient(circle at 28% 22%,#edf7e4,#accfbe 54%,#759e99 100%);}
 #room-screen .device-row .item-info strong {font-size:13px;font-weight:600;}
@@ -412,7 +411,6 @@ html[data-home-theme="dark"] #room-screen #my-device-avatar,html[data-home-theme
 html[data-home-theme="dark"] #room-screen .drop-symbol {filter:brightness(.92);}
 @media(max-width:860px) {
   #room-screen .room-grid {grid-template-columns:minmax(0,1fr);gap:16px;}
-  #room-screen .identity-strip {min-height:0;padding:12px 8px 20px;}
   #room-screen .device-list {grid-template-columns:repeat(auto-fit,minmax(100px,1fr));}
 }
 @media(max-width:600px) {

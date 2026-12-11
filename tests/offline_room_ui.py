@@ -205,11 +205,14 @@ with sync_playwright() as playwright:
         assert page.locator('.site-header .brand').inner_text() == 'Samewave'
         assert page.locator('.peer-panel #my-device-avatar').is_visible()
         assert page.locator('#my-device-avatar').evaluate("node => getComputedStyle(node).fontSize === '0px' && getComputedStyle(node).backgroundImage.includes('radial-gradient')")
+        assert page.locator('#my-device-avatar').evaluate("node => getComputedStyle(node).width === '48px' && getComputedStyle(node).height === '48px'")
+        assert page.locator('#room-screen .identity-strip').evaluate("node => getComputedStyle(node, '::before').content === 'none'")
         assert page.locator('#room-screen .room-grid').evaluate("node => getComputedStyle(node).gridTemplateColumns.split(' ').length") == (2 if width > 860 else 1)
         assert page.locator('#room-theme').is_visible()
         page.locator('#room-theme').click()
         assert page.locator('html').get_attribute('data-home-theme') == 'dark'
         assert page.locator('body').evaluate("node => getComputedStyle(node).colorScheme") == 'dark'
+        assert page.locator('body').evaluate("node => getComputedStyle(node).backgroundColor") == 'rgb(23, 23, 28)'
         assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
         page.screenshot(path=str(ROOT / 'docs' / f'room-{label}-dark.png'), full_page=True)
         page.locator('#room-theme').click()
@@ -344,6 +347,7 @@ with sync_playwright() as playwright:
         page.locator('#toggle-diagnostics').click()
         assert page.locator('#diagnostics-panel').is_hidden()
         assert page.locator('#peer-list .device-icon').first.inner_text() == '🐻'
+        assert page.locator('#peer-list .device-icon').evaluate_all("nodes => nodes.every(node => getComputedStyle(node).width === '40px' && getComputedStyle(node).height === '40px')")
         page.locator('#edit-device-name').click()
         assert page.locator('#my-device-label').get_attribute('contenteditable') == 'plaintext-only'
         page.locator('#my-device-label').fill('Not saved')
