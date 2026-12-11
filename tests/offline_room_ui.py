@@ -63,9 +63,10 @@ with sync_playwright() as playwright:
         def assert_code_surface():
             assert page.locator('.room-code-editor').evaluate("node => { const s = getComputedStyle(node); return s.borderTopWidth === '0px' && s.backgroundColor.endsWith(', 0.5)'); }")
         assert_code_surface()
-        assert page.locator('#home-device-label').evaluate('node => parseFloat(getComputedStyle(node).fontSize)') <= 15
+        assert 16 <= page.locator('#home-device-label').evaluate('node => parseFloat(getComputedStyle(node).fontSize)') <= 18
+        assert page.locator('#edit-home-device-name svg').evaluate('node => parseFloat(getComputedStyle(node).width)') == 18
         assert page.locator('.home-intro h1').evaluate('node => parseFloat(getComputedStyle(node).fontSize)') < page.locator('#room-code-input').evaluate('node => parseFloat(getComputedStyle(node).fontSize)')
-        assert page.locator('.home-intro h1').inner_text() == '局域网文件互传'
+        assert page.locator('.home-intro h1').inner_text() == '同频连接，自在分享'
         assert '同一局域网' in page.locator('.home-intro p').inner_text()
         assert page.locator('.orbit-planet').evaluate_all('(nodes) => nodes.every(n => parseFloat(getComputedStyle(n).width) <= parseFloat(getComputedStyle(document.querySelector("#home-device-avatar")).width))')
         assert abs(avatar['x'] - device['x']) <= 2
@@ -81,6 +82,13 @@ with sync_playwright() as playwright:
         assert page.locator('.entry-room-code #regenerate-code').count() == 1
         assert page.locator('#connection-status').is_hidden()
         assert page.locator('.orbit-track').count() == 5
+        core = page.locator('.orbit-core').bounding_box()
+        inner = page.locator('.orbit-inner').bounding_box()
+        assert core and inner
+        assert 29 <= (inner['width'] - core['width']) / 2 <= 49
+        assert abs(inner['x'] + inner['width']/2 - core['x'] - core['width']/2) < 1
+        assert abs(inner['y'] + inner['height']/2 - core['y'] - core['height']/2) < 1
+        assert page.locator('.orbit-inner .orbit-planet').evaluate('node => parseFloat(getComputedStyle(node).width) / 2') < (inner['width'] - core['width']) / 2
         assert page.locator('.orbit-halo').evaluate("node => getComputedStyle(node).animationName") == 'home-breathe'
         page.locator('#home-help').click()
         assert page.locator('#home-guide').is_visible()
@@ -89,7 +97,7 @@ with sync_playwright() as playwright:
         assert page.locator('#home-guide').is_hidden()
         page.locator('#home-language').click()
         assert page.locator('.entry-room-code label').inner_text() == 'Pairing code'
-        assert page.locator('.home-intro h1').inner_text() == 'Local network file sharing'
+        assert page.locator('.home-intro h1').inner_text() == 'Connect. Share. Effortlessly.'
         assert 'same local network' in page.locator('.home-intro p').inner_text()
         assert page.locator('#entry-button-label').inner_text() == 'Enter'
         page.locator('#home-help').click()

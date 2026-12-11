@@ -242,10 +242,10 @@ main.app-shell:has(#home-screen:not([hidden])) {
 .entry-avatar {display:flex; align-items:center; margin:0; flex:none;}
 #home-device-avatar {width:var(--home-avatar-size); height:var(--home-avatar-size); font-size:0; border:none; border-radius:50%; background:radial-gradient(ellipse at 25% 16%,rgba(255,255,255,.9),transparent 44%),radial-gradient(ellipse at 16% 64%,#e9aa91,transparent 60%),radial-gradient(ellipse at 72% 15%,#f4ddaf,transparent 55%),radial-gradient(ellipse at 76% 78%,#9f94d6,transparent 62%),radial-gradient(circle at 32% 24%,#f8e3d4,#d7b2c8 52%,#847da9 100%); box-shadow:inset 1px 1px 3px rgba(255,255,255,.9),inset -4px -6px 10px rgba(98,77,144,.19),0 6px 16px rgba(116,89,147,.19);}
 .entry-device .device-name-line {gap:5px; max-width:100%; min-width:0;}
-.entry-device .device-name-text {min-width:1ch; max-width:min(40vw,245px); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-size:clamp(13px,1.05vw,15px); line-height:1.4; letter-spacing:-.015em; font-weight:550; border:0;}
+.entry-device .device-name-text {min-width:1ch; max-width:min(40vw,245px); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-size:clamp(16px,1.25vw,18px); line-height:1.4; letter-spacing:-.015em; font-weight:600; border:0;}
 .entry-device .device-name-text[contenteditable="plaintext-only"] {text-overflow:clip; background:transparent; border-bottom:1px solid var(--home-muted);}
-.entry-device .edit-name-button {color:var(--home-icon); border-radius:50%; flex:0 0 28px; width:28px; height:28px;}
-.entry-device .edit-name-button svg {width:14px; height:14px;}
+.entry-device .edit-name-button {color:var(--home-icon); border-radius:50%; flex:0 0 34px; width:34px; height:34px;}
+.entry-device .edit-name-button svg {width:18px; height:18px;}
 .entry-room-code label {margin:0; padding:0; border:0; background:none; color:var(--home-muted); font-size:13px; font-weight:500; letter-spacing:.04em; line-height:1.35; white-space:nowrap; text-align:center;}
 .room-code-editor {gap:9px; padding:0 15px 0 25px; max-width:calc(100vw - 56px);}
 #room-code-input {min-width:4.35ch; width:4.35ch; max-width:min(58vw,345px); padding:0; background:transparent; color:var(--home-ink); border:0; outline:none; font-size:clamp(28px,4.4vw,39px); font-weight:740; line-height:1.1; letter-spacing:-.025em; font-variant-numeric:tabular-nums; text-align:center;}
@@ -260,7 +260,7 @@ main.app-shell:has(#home-screen:not([hidden])) {
 .orbit-wide {--radius:.66; --period:85s; --phase:205deg; --turn:-360deg; --track:rgba(168,168,189,.18);}
 .orbit-middle {--radius:.46; --period:68s; --phase:-5deg; --track:rgba(158,158,184,.22);}
 .orbit-near {--radius:.30; --period:52s; --phase:136deg; --turn:-360deg; --track:rgba(146,146,178,.27);}
-.orbit-inner {--radius:.18; --period:41s; --phase:34deg; --track:rgba(136,136,171,.34);}
+.orbit-inner {width:calc(var(--home-core-size) + clamp(60px,6vw,96px)); height:calc(var(--home-core-size) + clamp(60px,6vw,96px)); --period:41s; --phase:34deg; --track:rgba(136,136,171,.34);}
 .orbit-revolver {position:absolute; inset:0; transform:rotate(var(--phase)); animation:home-revolve var(--period) linear infinite;}
 .orbit-planet {position:absolute; left:100%; top:50%; width:min(clamp(9px,calc(var(--s)*var(--home-orbit-size)),54px),calc(var(--home-pill)*.48),calc(var(--home-avatar-size)*.85)); aspect-ratio:1; border-radius:50%; transform:translate(-50%,-50%) rotate(calc(-1 * var(--phase))); background:radial-gradient(ellipse at 28% 20%,rgba(255,255,255,.60),transparent 42%),radial-gradient(circle at 30% 26%,var(--planet-light),var(--planet-color) 61%,var(--planet-edge)); box-shadow:0 9px 24px rgba(105,94,139,.13),inset 0 0 0 1px rgba(255,255,255,.32); filter:saturate(.65); animation:home-planet-upright var(--period) linear infinite;}
 .orbit-peach {--s:.032;--planet-light:#fff1cf;--planet-color:#efa67f;--planet-edge:#cd765c;}
