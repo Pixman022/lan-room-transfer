@@ -48,33 +48,35 @@ with sync_playwright() as playwright:
                        s.boxShadow === 'none' && document.documentElement.scrollWidth === innerWidth;
             }"""), 'homepage must have no outer card or horizontal overflow'
         assert_full_bleed_home()
-        # The device is secondary to pairing: flush avatar, visibly smaller control.
+        # The device is an unboxed row; the pairing code has a borderless translucent surface.
         avatar = page.locator('#home-device-avatar').bounding_box()
-        pill = page.locator('.device-pill').bounding_box()
+        device = page.locator('.entry-device').bounding_box()
         name = page.locator('.entry-device .device-name-line').bounding_box()
-        chip = page.locator('.entry-device-chip').bounding_box()
         editor = page.locator('.room-code-editor').bounding_box()
         code_label = page.locator('.entry-room-code label').bounding_box()
         enter = page.locator('#enter-room').bounding_box()
         intro = page.locator('.home-intro').bounding_box()
-        assert avatar and pill and name and chip and editor and code_label and enter and intro
-        assert abs(avatar['height'] - pill['height']) <= 2
-        assert pill['height'] <= editor['height'] * 0.75
+        assert avatar and device and name and editor and code_label and enter and intro
+        assert abs(avatar['height'] - device['height']) <= 2
+        assert device['height'] <= editor['height'] * 0.75
+        assert page.locator('.entry-device').evaluate("node => { const s = getComputedStyle(node); return s.backgroundColor === 'rgba(0, 0, 0, 0)' && s.borderTopWidth === '0px' && s.boxShadow === 'none'; }")
+        def assert_code_surface():
+            assert page.locator('.room-code-editor').evaluate("node => { const s = getComputedStyle(node); return s.borderTopWidth === '0px' && s.backgroundColor.endsWith(', 0.5)'); }")
+        assert_code_surface()
         assert page.locator('#home-device-label').evaluate('node => parseFloat(getComputedStyle(node).fontSize)') <= 15
         assert page.locator('.home-intro h1').evaluate('node => parseFloat(getComputedStyle(node).fontSize)') < page.locator('#room-code-input').evaluate('node => parseFloat(getComputedStyle(node).fontSize)')
         assert page.locator('.home-intro h1').inner_text() == '局域网文件互传'
         assert '同一局域网' in page.locator('.home-intro p').inner_text()
         assert page.locator('.orbit-planet').evaluate_all('(nodes) => nodes.every(n => parseFloat(getComputedStyle(n).width) <= parseFloat(getComputedStyle(document.querySelector("#home-device-avatar")).width))')
-        assert abs(avatar['x'] - pill['x']) <= 2
+        assert abs(avatar['x'] - device['x']) <= 2
         assert avatar['x'] + avatar['width'] <= name['x']
         assert abs(avatar['y'] + avatar['height']/2 - name['y'] - name['height']/2) <= 2
-        assert intro['y'] + intro['height'] + 20 <= pill['y']
-        assert pill['y'] + pill['height'] <= chip['y']
-        assert chip['y'] + chip['height'] <= editor['y']
+        assert intro['y'] + intro['height'] + 20 <= device['y']
+        assert device['y'] + device['height'] <= editor['y']
         assert editor['y'] + editor['height'] <= code_label['y']
         assert code_label['y'] + code_label['height'] <= enter['y']
         assert enter['x'] >= 0 and enter['x'] + enter['width'] <= width
-        assert page.locator('.entry-device-chip').inner_text() == '当前设备'
+        assert page.locator('.entry-device-chip, .device-pill').count() == 0
         assert page.locator('.entry-room-code label').inner_text() == '配对码'
         assert page.locator('.entry-room-code #regenerate-code').count() == 1
         assert page.locator('#connection-status').is_hidden()
@@ -97,6 +99,7 @@ with sync_playwright() as playwright:
         page.locator('#home-theme').click()
         assert page.locator('html').get_attribute('data-home-theme') == 'dark'
         assert_full_bleed_home()
+        assert_code_surface()
         page.locator('#home-theme').click()
         assert page.locator('html').get_attribute('data-home-theme') == 'light'
         assert re.fullmatch(r'\d{4}', page.locator('#room-code-input').input_value())

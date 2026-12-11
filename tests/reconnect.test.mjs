@@ -2572,17 +2572,17 @@ test('room number copy icon replaces online badge and redundant toolbar button',
 });
 
 
-test('orbit pairing view preserves the real controller and uses a flush avatar pill', () => {
+test('orbit pairing view preserves the real controller and uses an unboxed device row', () => {
   const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
   const card = html.match(/<div class="entry-panel">([\s\S]*?)<button id="enter-room"/)?.[1];
   assert.ok(card, 'pairing controls exist');
-  for (const token of ['class="device-pill"', 'id="home-device-avatar"', 'id="home-device-label"', 'id="edit-home-device-name"', 'class="entry-device-chip"', 'id="room-code-input"', 'id="regenerate-code"', 'class="home-core-stage"']) assert.ok(card.includes(token), token);
-  assert.match(card, /class="entry-device-chip"[^>]*>当前设备<\/span>/);
+  for (const token of ['class="entry-device"', 'id="home-device-avatar"', 'id="home-device-label"', 'id="edit-home-device-name"', 'id="room-code-input"', 'id="regenerate-code"', 'class="home-core-stage"']) assert.ok(card.includes(token), token);
+  assert.doesNotMatch(card, /entry-device-chip|device-pill|当前设备/);
   assert.match(card, /for="room-code-input"[^>]*>配对码<\/label>/);
   assert.doesNotMatch(card, /id="device-name"|id="room-device-name"/);
   assert.doesNotMatch(html, /id="entry-button-arrow"/);
   const css = readFileSync(new URL('../public/styles.css', import.meta.url), 'utf8');
-  assert.match(css, /#home-device-avatar\s*\{width:var\(--home-device-pill\); height:var\(--home-device-pill\)/);
+  assert.match(css, /#home-device-avatar\s*\{width:var\(--home-avatar-size\); height:var\(--home-avatar-size\)/);
   assert.match(css, /@keyframes home-breathe/);
 });
 
