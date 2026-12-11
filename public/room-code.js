@@ -12,3 +12,18 @@ export function normalizeRoomCode(value) {
   }
   return code;
 }
+
+
+// A share link contains only an alphanumeric room code in the fragment.
+// Fragments are not part of HTTP requests; no token, device ID, QA/debug
+// flags or file metadata are copied. A link is not an authentication token.
+export function createRoomShareLink(origin, value) {
+  const url = new URL('/', origin);
+  if (!['http:', 'https:'].includes(url.protocol)) throw Error('无效的网站地址');
+  url.hash = 'room=' + normalizeRoomCode(value);
+  return url.href;
+}
+export function parseRoomShareHash(hash) {
+  const match = typeof hash === 'string' && /^#room=([A-Za-z0-9]{4,16})$/.exec(hash);
+  return match && match[0].length === hash.length ? normalizeRoomCode(match[1]) : null;
+}

@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs';
 import { isHostCandidateLine, inspectSelectedPath as inspectRealPath } from '../public/route-policy.js';
 import { sha256Hex as realSha256Hex, isSha256Hex as realIsSha256Hex, verifySha256 as realVerifySha256, WEBCRYPTO_BLOB_LIMIT, createIncrementalSha256 } from '../public/checksum.js';
 
+import { createRoomShareLink, parseRoomShareHash } from '../public/room-code.js';
 import * as streamProtocol from '../public/stream-protocol.js';
 import { createStreamReceiver } from '../public/stream-receive.js';
 
@@ -14,7 +15,7 @@ const appSource = readFileSync(new URL('../public/app.js', import.meta.url), 'ut
   .split('\n').filter(line => !line.startsWith('import ')).join('\n');
 
 // Exercise the real room controller against DOM/WebSocket stubs, without network access.
-function harness({debug = false, realRoutePolicy = false, realChecksum = false, qa = false, compactDom = false} = {}) {
+function harness({debug = false, realRoutePolicy = false, realChecksum = false, qa = false, compactDom = false, hash = '', rememberedCode = null} = {}) {
   const debugMessages = [];
   const savedBlobs = [];
   const revokedUrls = [];
@@ -43,6 +44,7 @@ function harness({debug = false, realRoutePolicy = false, realChecksum = false, 
   let nextIntervalId = 0;
   let nextTimer = 0;
   const storage = new Map();
+  if (rememberedCode) storage.set('lan-room-session', JSON.stringify({code:rememberedCode,id:'old-id',token:'old-token'}));
   const sessionStorage = {
     getItem: key => storage.get(key) ?? null,
     setItem: (key, value) => storage.set(key, value),
@@ -109,11 +111,12 @@ function harness({debug = false, realRoutePolicy = false, realChecksum = false, 
     },
     sessionStorage,
     location: {
-      protocol: 'https:', host: 'test.example',
+      protocol: 'https:', host: 'test.example', origin:'https://test.example', pathname:'/', hash,
       search: debug ? '?debug=1' : qa ? '?qa=1' : '',
       href: debug ? 'https://test.example/?debug=1'
         : qa ? 'https://test.example/?qa=1' : 'https://test.example/',
     },
+    history: {state:null,replaceState(_state,_title,_url) { context.location.hash=''; }},
     WebSocket: FakeWebSocket,
     RTCPeerConnection: FakeRTCPeerConnection,
     isHostCandidateLine,
@@ -140,7 +143,7 @@ function harness({debug = false, realRoutePolicy = false, realChecksum = false, 
     getOrCreateDeviceName: () => 'Amber Fox',
     generateDeviceName: () => 'Amber Fox',
     deviceAvatar: () => '🦊',
-    normalizeRoomCode: code => code,
+    normalizeRoomCode: code => code, createRoomShareLink, parseRoomShareHash,
     generateRandomRoomCode: () => '5832',
   });
   vm.runInContext(appSource, context, {filename:'app.js'});
@@ -3761,4 +3764,53 @@ test('unsettled writer blocks a new stream until actual abort result after recov
   await flushUntil(()=>job.streamSession===null);
   assert.equal(h.run("Boolean(streamWriterSession)"),false);
   assert.equal(job.recovering,false);
+});
+
+
+test('room invitation overrides prior input but does not enter until explicit click', async () => {
+  const t=harness({hash:'#room=next2026',rememberedCode:'PREVIOUS'});
+  assert.equal(t.elements.get('room-code-input').value,'NEXT2026');
+  assert.equal(t.FakeWebSocket.sockets.length,0);
+  await t.elements.get('enter-room').onclick();
+  const socket=t.FakeWebSocket.sockets[0];
+  assert.ok(socket);
+  socket.open();
+  assert.equal(socket.sent[0].code,'NEXT2026');
+  assert.equal(socket.sent[0].token,undefined);
+  assert.equal(socket.sent[0].id,undefined);
+  assert.equal(t.run('location.hash'),'');
+});
+test('room invitation hashchange fills home input without changing active room',()=>{
+  const t=harness();
+  t.run("location.hash='#room=ABCD';window.handlers.hashchange()");
+  assert.equal(t.elements.get('room-code-input').value,'ABCD');
+  assert.equal(t.FakeWebSocket.sockets.length,0);
+  t.state.code='ABCD';
+  t.run("location.hash='#room=EFGH';window.handlers.hashchange()");
+  assert.equal(t.elements.get('room-code-input').value,'ABCD');
+  assert.equal(t.state.code,'ABCD');
+});
+test('room link copy uses only origin and room code, with truthful fallback',async()=>{
+  const t=harness({debug:true,hash:'#room=ROOM42'});
+  t.state.code='ROOM42';t.state.token='not-shared';t.state.id='not-shared-id';
+  t.run("navigator.clipboard={writeText:async text=>{window.copied=text}}");
+  await t.elements.get('copy-room-link').onclick();
+  assert.equal(t.run('window.copied'),'https://test.example/#room=ROOM42');
+  assert.equal(t.elements.get('toast-message').textContent,'房间链接已复制');
+  const fallback=harness();
+  fallback.state.code='0007';
+  await fallback.elements.get('copy-room-link').onclick();
+  assert.equal(fallback.elements.get('feedback').textContent,'房间链接：https://test.example/#room=0007');
+  assert.equal(fallback.run('toastTimer'),null);
+});
+
+
+test('pending suggested code cannot replace an invitation equal to the prior input',async()=>{
+  const t=harness();
+  t.run("fetch=()=>new Promise(resolve=>{window.resolveSuggestion=resolve;})");
+  const pending=t.run('suggestCode()');
+  t.run("location.hash='#room=5832';window.handlers.hashchange();window.resolveSuggestion({ok:true,json:async()=>({code:'9999'})})");
+  await pending;
+  assert.equal(t.elements.get('room-code-input').value,'5832');
+  assert.equal(t.FakeWebSocket.sockets.length,0);
 });

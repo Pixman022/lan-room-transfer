@@ -10,6 +10,10 @@
 
 This is a **developer proof of concept**, not a production deployment or a verified LAN-only product. End users will access the public HTTPS site without installing or hosting a local signalling server. `server.py` serves both the UI and WebSocket signalling; the included `render.yaml` prepares the service for hosted testing. Running it locally is only for development.
 
+## Join by room code or link
+
+Use the existing room code, or click the link icon next to the room number to copy a room invitation. Opening the link only fills the input; each device still explicitly clicks Enter Room. The URL fragment contains the room code only, not session credentials, QA/debug options or file information. A room link is not authentication, and the first entrant may create a room if it no longer exists. Share it only with intended participants.
+
 ## Deploy from your GitHub repository
 
 This application **cannot run on GitHub Pages alone** because its Python WebSocket signalling server requires a running backend. For one public URL, keep the source on GitHub and host both the website and signalling server as one Render web service.
