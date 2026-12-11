@@ -3803,3 +3803,14 @@ test('room link copy uses only origin and room code, with truthful fallback',asy
   assert.equal(fallback.elements.get('feedback').textContent,'房间链接：https://test.example/#room=0007');
   assert.equal(fallback.run('toastTimer'),null);
 });
+
+
+test('pending suggested code cannot replace an invitation equal to the prior input',async()=>{
+  const t=harness();
+  t.run("fetch=()=>new Promise(resolve=>{window.resolveSuggestion=resolve;})");
+  const pending=t.run('suggestCode()');
+  t.run("location.hash='#room=5832';window.handlers.hashchange();window.resolveSuggestion({ok:true,json:async()=>({code:'9999'})})");
+  await pending;
+  assert.equal(t.elements.get('room-code-input').value,'5832');
+  assert.equal(t.FakeWebSocket.sockets.length,0);
+});

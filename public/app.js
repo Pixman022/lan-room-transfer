@@ -3263,13 +3263,14 @@ for (const [buttonId, labelId, avatarId] of [
   label.addEventListener('blur', () => finishDeviceNameEdit(labelId));
 }
 const codeInput = $('room-code-input');
+let codeInputRevision = 0;
 async function suggestCode() {
-  const current = codeInput.value;
+  const current = codeInput.value, revision = codeInputRevision;
   try {
     const response = await fetch('/api/suggest-code', { cache: 'no-store' });
     if (!response.ok) throw new Error('暂时无法获取新房间码');
     const { code } = await response.json();
-    if (codeInput.value === current) codeInput.value = normalizeRoomCode(code);
+    if (codeInputRevision === revision && codeInput.value === current) codeInput.value = normalizeRoomCode(code);
   } catch { /* Keep the locally generated four-digit fallback. */ }
 }
 const priorSession = remembered();
@@ -3298,15 +3299,18 @@ function clearRoomShareHash() {
 window.addEventListener('hashchange', () => {
   const code = parseRoomShareHash(location.hash);
   if (code && !state.code && !ownerRoomChannel && !mirroredRoom && !$('enter-room').disabled) {
+    codeInputRevision++;
     codeInput.value = code;
   }
 });
 $('regenerate-code').onclick = () => {
+  codeInputRevision++;
   clearRoomShareHash();
   codeInput.value = generateRandomRoomCode();
   suggestCode();
 };
 codeInput.oninput = event => {
+  codeInputRevision++;
   clearRoomShareHash();
   event.target.value = event.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 16);
 };
@@ -3314,6 +3318,7 @@ $('enter-room').onclick = async () => {
   if ($('enter-room').disabled) return;
   try {
     const code = normalizeRoomCode(codeInput.value);
+    codeInputRevision++;
     clearRoomShareHash();
     currentRoomExitRevision = readRoomExitRevision(code);
     setEntryLoading(true);

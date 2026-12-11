@@ -57,7 +57,7 @@ main { min-height: calc(100vh - 76px); }
 .quiet-button:hover { border-color: var(--line-strong); color: var(--text); }
 .wide { width: 100%; }
 .small-button { font-size: 12px; padding: 8px 12px; border-radius: 9px; }
-.feedback { margin: 18px 0 0; min-height: 23px; color: var(--muted); font-size: 13px; text-align: center; }
+.feedback { margin: 18px 0 0; min-height: 23px; color: var(--muted); font-size: 13px; text-align: center; overflow-wrap: anywhere; }
 .feedback.error { color: var(--danger); }
 /* Pairing already shows progress in the Enter button; keep errors and in-room feedback visible. */
 #home-screen:not([hidden]) ~ #feedback:not(.error) { display: none; }
