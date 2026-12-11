@@ -3814,3 +3814,94 @@ test('pending suggested code cannot replace an invitation equal to the prior inp
   assert.equal(t.elements.get('room-code-input').value,'5832');
   assert.equal(t.FakeWebSocket.sockets.length,0);
 });
+
+
+test('receive rate uses monotonic samples, smoothing, stall expiry and new-attempt reset',()=>{
+  const t=harness();
+  t.run("window.rateClock=0;performance={now:()=>window.rateClock};state.active={size:10485760,received:0,status:'传输中',cancelled:false};resetReceiveRate(state.active)");
+  assert.equal(t.run('receiveRateText(state.active)'),'正在估算速度…');
+  t.run('window.rateClock=250;state.active.received=262144;recordReceiveProgress(state.active)');
+  assert.equal(t.run('receiveRateSnapshot(state.active).bytesPerSecond'),0);
+  t.run('window.rateClock=500;state.active.received=524288;recordReceiveProgress(state.active)');
+  assert.equal(t.run('receiveRateSnapshot(state.active).bytesPerSecond'),1048576);
+  assert.equal(t.run('receiveRateText(state.active)'),'1.0 MB/s · 剩余约 10 秒');
+  t.run('window.rateClock=1000;state.active.received=1572864;recordReceiveProgress(state.active)');
+  assert.equal(t.run('receiveRateSnapshot(state.active).bytesPerSecond'),1415577.6);
+  t.run('window.rateClock=3500');
+  assert.equal(t.run('receiveRateText(state.active)'),'暂时无进度');
+  assert.equal(t.run('receiveRateSnapshot(state.active).bytesPerSecond'),0);
+  t.run('state.active.received+=16384;recordReceiveProgress(state.active)');
+  assert.equal(t.run('receiveRateText(state.active)'),'正在估算速度…');
+  t.run('window.rateClock=4000;state.active.received+=524288;recordReceiveProgress(state.active)');
+  assert.equal(t.run('receiveRateSnapshot(state.active).bytesPerSecond'),1048576);
+  t.run("state.active.received=0;resetReceiveRate(state.active)");
+  assert.equal(t.run('receiveRateSnapshot(state.active).bytesPerSecond'),0);
+  for(const status of ['排队中','等待发送端','校验中','正在提交文件','已取消','失败：连接中断']){
+    t.state.active.status=status;
+    assert.equal(t.run('receiveRateText(state.active)'),'');
+    assert.equal(t.run('receiveRateSnapshot(state.active)'),null);
+  }
+  t.run("state.active.status='传输中';state.active.size=0");
+  assert.equal(t.run('receiveRateText(state.active)'),'');
+});
+
+test('real ordinary receive counts accepted bytes and idle tick updates only rate label',async()=>{
+  const t=harness({compactDom:true});
+  t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  await join(t,t.FakeWebSocket.sockets[0]);
+  await t.run('createPeer("sender","Desktop",true,"gen-sender")');
+  const peer=t.state.peers.get('sender');peer.ready=true;peer.channel.readyState='open';
+  t.run("window.rateClock=0;performance={now:()=>window.rateClock}");
+  t.state.offers.set('sender:rate-offer',{peerId:'sender',offerId:'rate-offer',files:[{id:'f1',name:'rate.bin',size:65536,status:'pending'}]});
+  t.run("acceptFile(state.offers.get('sender:rate-offer'),state.offers.get('sender:rate-offer').files[0])");
+  await t.run("receiveChannel(state.peers.get('sender'),JSON.stringify({kind:'file-start',offerId:'rate-offer',fileId:'f1',size:65536}))");
+  t.run("window.rateClock=500;handleBinary(state.peers.get('sender'),new ArrayBuffer(16384))");
+  assert.equal(t.state.active.received,16384);
+  assert.equal(t.run('receiveRateLabel.node.textContent'),'32.0 KB/s · 剩余约 2 秒');
+  assert.equal(t.run('roomViewSnapshot().jobs[0].transferRate.bytesPerSecond'),32768);
+  const interval=t.run('receiveRateTimer');
+  const label=t.run('receiveRateLabel.node');
+  t.run('window.rateClock=3000');
+  t.intervals.get(interval).cb();
+  assert.equal(label.textContent,'暂时无进度');
+  assert.equal(t.run('receiveRateLabel.node'),label,'ticker updates only the rate node');
+  t.run('cancelJob(state.active)');
+  assert.equal(t.run('receiveRateTimer'),null);
+  assert.equal(t.intervals.has(interval),false);
+  assert.equal(t.run('roomViewSnapshot().jobs[0].transferRate'),undefined);
+});
+
+test('stream progress measures completed writes, never buffered frames',async()=>{
+  const s=await actualStreamPeers({holdWrite:true});
+  const h=s.t.receiver;
+  h.run('window.rateClock=0;performance={now:()=>window.rateClock}');
+  let releaseSecond;
+  const second=new Promise(resolve=>{releaseSecond=resolve;});
+  const realWrite=s.writable.write;
+  let count=0;
+  s.writable.write=async bytes=>{count++;if(count===2)await second;return realWrite(bytes);};
+  assert.equal(s.start(),true);
+  await flushUntil(()=>h.state.active.streamSession.receiver.stats.pendingBytes===SW);
+  assert.equal(h.state.active.received,0);
+  assert.equal(h.run('receiveRateSnapshot(state.active).bytesPerSecond'),0);
+  h.run('window.rateClock=500');
+  s.release();
+  await flushUntil(()=>h.state.active.received===SC);
+  assert.equal(h.run('receiveRateSnapshot(state.active).bytesPerSecond'),32768);
+  assert.match(h.run('receiveRateText(state.active)'),/^写入 32\.0 KB\/s/);
+  h.run('cancelJob(state.active)');
+  releaseSecond();
+  await flushUntil(()=>{pumpStreamWait(s.t);return !h.state.active;});
+  assert.equal(h.run('receiveRateTimer'),null);
+  assert.equal(s.closes,0);
+});
+
+test('mirror uses owner speed, expires stale samples and owner takeover ignores old sample',()=>{
+  const t=harness();
+  t.run("window.rateClock=0;performance={now:()=>window.rateClock};state.active={size:1048576,received:524288,status:'传输中',transferRate:{bytesPerSecond:262144,stalled:false}};mirroredRoom={lastUpdate:Date.now(),stale:false}");
+  assert.equal(t.run('receiveRateText(state.active)'),'256.0 KB/s · 剩余约 2 秒');
+  t.run('mirroredRoom.lastUpdate-=3500');
+  assert.equal(t.run('receiveRateText(state.active)'),'等待进度同步');
+  t.run('mirroredRoom=null');
+  assert.equal(t.run('receiveRateText(state.active)'),'正在估算速度…');
+});

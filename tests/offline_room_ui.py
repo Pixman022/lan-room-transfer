@@ -384,12 +384,18 @@ with sync_playwright() as playwright:
         page.evaluate('''() => {
             const d = window.__demo;
             const job = d.state.jobs[0];
-            job.received = job.size / 2;
             job.status = '传输中';
+            d.state.active = job;
+            job.received = 0;
+            resetReceiveRate(job, performance.now()-1000);
+            job.received = job.size / 2;
+            recordReceiveProgress(job);
             d.renderRoomFiles();
         }''')
         assert '传输中' in page.locator('#incoming-requests .job-row').first.inner_text()
         assert page.locator('#incoming-requests .job-row .progress > div').first.get_attribute('style') == 'width: 50%;'
+        assert '/s · 剩余约 ' in page.locator('#incoming-requests .job-row .transfer-rate').first.inner_text()
+        assert page.locator('#incoming-requests .job-row .transfer-rate').count() == 1
         page.evaluate('''() => {
             const d = window.__demo;
             const job = d.state.jobs[0];
@@ -402,6 +408,7 @@ with sync_playwright() as playwright:
         }''')
         assert page.locator('#incoming-requests .file-row').count() == 2
         assert page.locator('#incoming-requests a.download-link[download="Design.pdf"]').count() == 1
+        assert page.locator('#incoming-requests .transfer-rate').count() == 0
 
         # The next file can fail and expose Retry in its original row.
         page.evaluate('''() => {

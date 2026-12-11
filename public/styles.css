@@ -161,6 +161,7 @@ main { min-height: calc(100vh - 76px); }
 .request-footer { display: flex; justify-content: flex-end; margin-top: 10px; }
 .progress { height: 6px; border-radius: 99px; background: var(--tint-blue); margin: 8px 0 0; overflow: hidden; }
 .progress div { height: 100%; background: var(--accent-hover); transition: width .15s; }
+.item-info .transfer-rate { margin-top: 4px; font-variant-numeric: tabular-nums; }
 .job-row { align-items: flex-start; }
 .job-row .item-info { min-width: 0; flex: 1; }
 .job-actions { display: flex; flex-wrap: wrap; gap: 6px; }

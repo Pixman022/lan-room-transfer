@@ -195,6 +195,7 @@ function roomViewSnapshot() {
       status: job.status, url: job.url || null, cancelled: job.cancelled,
       active: state.active === job, queued: state.queue.includes(job),
       recovering: job.recovering === true,
+      ...(showsReceiveRate(job) ? {transferRate:receiveRateSnapshot(job)} : {}),
       ...(job.streamMode ? {streamMode:true, streamSaved:job.streamSaved === true} : {}),
     })),
     diagnostics: diagnosticsSnapshot(),
@@ -601,6 +602,91 @@ function addButton(parent, text, action, cls = 'secondary small-button') {
 const humanSize = bytes => bytes < 1024 ? `${bytes} B` : bytes < 1048576
   ? `${(bytes / 1024).toFixed(1)} KB` : bytes < 1073741824
     ? `${(bytes / 1048576).toFixed(1)} MB` : `${(bytes / 1073741824).toFixed(2)} GB`;
+// UI-only receive rate. One meter per attempt; use a monotonic clock and
+// count accepted Blob bytes or completed stream writes, never queued bytes.
+// No wire protocol, transfer deadlines or persistence changes.
+const RECEIVE_RATE_SAMPLE_MS = 500;
+const RECEIVE_RATE_STALL_MS = 2500;
+const receiveRateMeters = new WeakMap();
+let receiveRateTimer = null, receiveRateLabel = null;
+
+function resetReceiveRate(job, now = performance.now()) {
+  receiveRateMeters.set(job, {sampleAt:now, sampleBytes:job.received,
+    lastAt:now, lastBytes:job.received, rate:0});
+}
+function recordReceiveProgress(job, now = performance.now()) {
+  const meter = receiveRateMeters.get(job);
+  if (!meter || job.received < meter.lastBytes || now - meter.lastAt >= RECEIVE_RATE_STALL_MS) {
+    resetReceiveRate(job,now);
+    return;
+  }
+  if (job.received <= meter.lastBytes) return;
+  meter.lastAt = now;
+  meter.lastBytes = job.received;
+  const elapsed = now - meter.sampleAt;
+  if (elapsed < RECEIVE_RATE_SAMPLE_MS) return;
+  const instant = (job.received - meter.sampleBytes) * 1000 / elapsed;
+  // Smooth short bursts; after a stall, the new sample starts fresh.
+  meter.rate = meter.rate > 0 ? meter.rate * 0.65 + instant * 0.35 : instant;
+  meter.sampleAt = now;
+  meter.sampleBytes = job.received;
+}
+function showsReceiveRate(job) {
+  return state.active === job && job.status === '传输中' && !job.cancelled &&
+    !job.recovering && job.size > 0 && job.received < job.size;
+}
+function receiveRateSnapshot(job, now = performance.now()) {
+  if (!showsReceiveRate(job)) return null;
+  if (mirroredRoom) {
+    // Mirror displays owner's sample, not a second rate based on delayed
+    // snapshots. Expire it when the owner stops updating.
+    if (mirroredRoom.stale || Date.now() - mirroredRoom.lastUpdate >= 3500) return null;
+    return job.transferRate || null;
+  }
+  const meter = receiveRateMeters.get(job);
+  if (!meter) return null;
+  const stalled = now - meter.lastAt >= RECEIVE_RATE_STALL_MS;
+  return {bytesPerSecond:stalled ? 0 : meter.rate, stalled};
+}
+function receiveEtaText(seconds) {
+  if (seconds > 86400) return '超过 24 小时';
+  if (seconds >= 3600) {
+    const minutes = Math.ceil(seconds / 60);
+    return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分钟`;
+  }
+  if (seconds >= 60) return `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
+  return `${seconds} 秒`;
+}
+function receiveRateText(job) {
+  if (!showsReceiveRate(job)) return '';
+  const sample = receiveRateSnapshot(job);
+  if (sample?.stalled) return '暂时无进度';
+  const rate = sample?.bytesPerSecond;
+  if (!Number.isFinite(rate) || rate < 1) return mirroredRoom && !sample ? '等待进度同步' : '正在估算速度…';
+  const seconds = Math.max(1, Math.ceil((job.size - job.received) / rate));
+  return `${job.streamMode ? '写入 ' : ''}${humanSize(Math.round(rate))}/s · 剩余约 ${receiveEtaText(seconds)}`;
+}
+function stopReceiveRateTicker() {
+  if (receiveRateTimer !== null) clearInterval(receiveRateTimer);
+  receiveRateTimer = null;
+  receiveRateLabel = null;
+}
+function syncReceiveRateTicker() {
+  if (!receiveRateLabel) { stopReceiveRateTicker(); return; }
+  if (receiveRateTimer !== null) return;
+  receiveRateTimer = setInterval(() => {
+    const label = receiveRateLabel;
+    if (!label || !showsReceiveRate(label.job)) {
+      if (label) label.node.textContent = '';
+      stopReceiveRateTicker();
+      return;
+    }
+    // Only update the rate text on idle ticks, not the whole file list.
+    label.node.textContent = receiveRateText(label.job);
+    scheduleRoomView();
+  },1000);
+}
+
 function feedback(text, error = false) {
   $('feedback').textContent = text;
   $('feedback').className = error ? 'feedback error' : 'feedback';
@@ -624,6 +710,7 @@ function setEntryLoading(loading) {
   $('entry-button-label').textContent = loading ? '正在连接房间…' : '进入房间';
 }
 function showRoom(visible) {
+  if (!visible) stopReceiveRateTicker();
   $('room-screen').hidden = !visible;
   $('home-screen').hidden = visible;
   if (visible) setEntryLoading(false);
@@ -1628,6 +1715,7 @@ async function receiveChannel(peer, data) {
       failActive('文件校验初始化失败'); return;
     }
     job.status = '传输中'; job.received = 0; job.chunks = [];
+    resetReceiveRate(job);
     armJobTimer(job, TRANSFER_IDLE_MS, '传输停滞超时'); renderRoomFiles();
   } else if (msg.kind === 'file-end') {
     const job = state.active;
@@ -1732,6 +1820,7 @@ function handleBinary(peer, data) {
     job.wireLastByteAt = Date.now();
   }
   job.received += data.byteLength;
+  if (!job.cancelled && data.byteLength > 0) recordReceiveProgress(job);
   armJobTimer(job, TRANSFER_IDLE_MS, '传输停滞超时');
   renderRoomFiles();
 }
@@ -2145,6 +2234,7 @@ function startStreamReceive(offer, file, writable) {
   s.receiver = createStreamReceiver({size:file.size,writable,onWritten:written=>{
     if (state.active !== job || job.streamSession !== s || s.stopStatus) return;
     job.received = written;
+    if (job.status === '传输中') recordReceiveProgress(job);
     if (!s.terminal && !streamControl(s,'stream-credit',{written})) {
       stopStreamReceive(job,'失败：写入确认发送失败'); return;
     }
@@ -2190,6 +2280,7 @@ function handleStreamReceiveControl(peer, msg) {
     }
     s.started = true;
     job.status = '传输中';
+    resetReceiveRate(job);
     armStreamReceiveTimer(job);
     renderRoomFiles();
   } else {
@@ -3086,6 +3177,7 @@ function renderSentFiles() {
 }
 function renderRoomFiles() {
   scheduleRoomView();
+  receiveRateLabel = null;
   const root = $('incoming-requests');
   root.replaceChildren();
   const offers = [...state.offers.values()];
@@ -3106,6 +3198,11 @@ function renderRoomFiles() {
       bar.style.width = `${job.size ? Math.min(100, job.received / job.size * 100) : (job.url || job.streamSaved ? 100 : 0)}%`;
       progress.append(bar);
       info.append(progress);
+      if (showsReceiveRate(job)) {
+        const rate = elem('span','transfer-rate',receiveRateText(job));
+        info.append(rate);
+        receiveRateLabel = {job,node:rate};
+      }
       if (job.url && job.size === 0) {
         info.append(elem('span', '', '空文件（0 B）可能无法在部分设备保存；校验通过不代表已保存到本地'));
       }
@@ -3213,6 +3310,7 @@ function renderRoomFiles() {
 
   $('request-count').textContent = `${count} 个文件`;
   if (!count) root.append(elem('p', 'empty', '暂无文件'));
+  syncReceiveRateTicker();
   qaRender();
 }
 
@@ -3445,7 +3543,11 @@ $('send-files').addEventListener('change', event => {
 window.addEventListener('beforeunload', event => {
   if (state.active) { event.preventDefault(); event.returnValue = ''; }
 });
+window.addEventListener('pageshow', event => {
+  if (event.persisted && state.active) renderRoomFiles();
+});
 window.addEventListener('pagehide', () => {
+  stopReceiveRateTicker();
   // A tab/window close does not remove the logical device's shared files.
   // The controller republishes its existing File handles to surviving tabs
   // before its Web Lock is released; a mirror simply closes.
