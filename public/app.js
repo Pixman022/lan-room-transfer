@@ -60,6 +60,7 @@ let qaLastOutcome = '未开始';
 const debugStartedAt = Date.now();
 const debugEvents = [];
 const $ = id => document.getElementById(id);
+let homeEnglish = false;
 
 // Debug is deliberately explicit: logs contain room codes, credentials,
 // unredacted SDP/ICE candidates, browser-visible IPs and file names.
@@ -254,7 +255,7 @@ function updateMirrorControls() {
 function sendMirrorAction(action) {
   if (!mirroredRoom) return;
   if (mirrorActionsUnavailable()) {
-    feedback('房间连接正在恢复，请稍后重试', true);
+    feedback('连接正在恢复，请稍后重试', true);
     return;
   }
   mirroredRoom.channel.postMessage({ type: 'action', tabId: localRoomTabId, action });
@@ -355,7 +356,7 @@ function applyMirroredView(view) {
   renderDiagnostics();
   updateMirrorControls();
   $('qa-panel').hidden = true;
-  feedback(view.feedback || '房间信息已同步', view.feedbackError);
+  feedback(view.feedback || '配对信息已同步', view.feedbackError);
 }
 function closeMirroredRoom() {
   if (!mirroredRoom) return;
@@ -391,7 +392,7 @@ function awaitRoomTakeover(mirror) {
     if (readRoomExitRevision(mirror.code) !== mirror.exitRevision) {
       closeMirroredRoom();
       currentRoomExitRevision = null;
-      feedback('已退出房间');
+      feedback('已断开配对');
       return;
     }
     return new Promise(release => {
@@ -401,7 +402,7 @@ function awaitRoomTakeover(mirror) {
   }).catch(error => {
     if (error?.name !== 'AbortError') {
       trace('room.tab.takeover.failed', { error: String(error) });
-      if (mirroredRoom === mirror) feedback('房间自动恢复失败，请重试进入房间', true);
+      if (mirroredRoom === mirror) feedback('自动恢复失败，请重新配对', true);
     }
   });
 }
@@ -465,14 +466,14 @@ function promoteMirroredRoom(mirror) {
   $('room-name').textContent = mirror.code;
   renderPeers(); renderSentFiles(); renderRoomFiles();
   startOwnerRoomChannel(mirror.code);
-  feedback('正在恢复房间连接…');
+  feedback('正在恢复连接…');
   connect({ type: 'enter', code: mirror.code, name: deviceName(),
     ...(state.id && state.token ? { id: state.id, token: state.token } : {}) });
 }
 async function openMirroredRoom(code) {
   if (!window.BroadcastChannel) {
     setEntryLoading(false);
-    feedback('当前浏览器不支持房间页面同步，请使用另一标签页', true);
+    feedback('当前浏览器不支持配对页面同步，请使用另一标签页', true);
     return;
   }
   const channel = new BroadcastChannel(roomChannelName(code));
@@ -490,7 +491,7 @@ async function openMirroredRoom(code) {
     mirror.view.connected = false;
     state.generation = '';
     renderPeers(); renderRoomFiles(); updateMirrorControls();
-    feedback('正在恢复房间连接…');
+    feedback('正在恢复连接…');
   }, 5000);
   // Start lock waiting immediately, even before the first snapshot: this
   // also covers the first tab closing during the second tab's entry.
@@ -502,7 +503,7 @@ async function openMirroredRoom(code) {
       if (!connected && mirroredRoom === mirror) {
         closeMirroredRoom();
         setEntryLoading(false);
-        feedback('房间暂时无法同步，请重试进入房间', true);
+        feedback('暂时无法同步，请重新配对', true);
       }
       resolve();
     }, 6000);
@@ -518,12 +519,12 @@ async function openMirroredRoom(code) {
           connected = true; clearTimeout(mirror.entryTimeout); resolve();
           state.code = code; showRoom(true);
           $('room-name').textContent = code;
-          feedback('正在同步房间信息…');
+          feedback('正在同步配对信息…');
         }
       } else if (data.type === 'owner-changing' && data.code === code) {
         mirror.streamOwnerChanging = true;
         renderRoomFiles();
-        feedback('正在恢复房间连接…');
+        feedback('正在恢复连接…');
       } else if (data.type === 'leave-all' && data.code === code) {
         leaveRoomLocally();
       }
@@ -687,8 +688,36 @@ function syncReceiveRateTicker() {
   },1000);
 }
 
+function pairingSignalMessage(text) {
+  const labels = {
+    '房间码必须是 4–16 位字母或数字':'配对码必须是 4–16 位字母或数字',
+    '房间在线设备已达到上限':'配对设备已达到上限',
+    '房间已关闭':'原配对已结束',
+    '请先离开当前房间':'请先断开当前配对',
+    '房间操作过于频繁':'配对操作过于频繁',
+    '尚未加入房间':'尚未完成配对',
+  };
+  return Object.hasOwn(labels,text) ? labels[text] : text;
+}
+function homeFeedbackText(text) {
+  if (!homeEnglish || $('home-screen').hidden) return text;
+  const labels = {
+    '配对码必须是 4–16 位字母或数字':'Enter a 4–16 character alphanumeric pairing code.',
+    '配对码需要 4–16 位字母或数字':'Enter a 4–16 character alphanumeric pairing code.',
+    '配对设备已达到上限':'This connection has reached its device limit.',
+    '配对操作过于频繁':'Too many pairing attempts. Try again later.',
+    '原配对已结束':'The previous connection has ended.',
+    '请先断开当前配对':'Disconnect before pairing again.',
+    '尚未完成配对':'Pairing is not complete.',
+    '设备名称需要为 1–40 个字符':'Device names must contain 1–40 characters.',
+    '正在配对…':'Pairing…',
+    '已断开配对，请重新连接':'Disconnected. Please pair again.',
+    '未知错误':'An unknown error occurred.',
+  };
+  return Object.hasOwn(labels,text) ? labels[text] : text;
+}
 function feedback(text, error = false) {
-  $('feedback').textContent = text;
+  $('feedback').textContent = homeFeedbackText(text);
   $('feedback').className = error ? 'feedback error' : 'feedback';
   scheduleRoomView();
 }
@@ -706,14 +735,15 @@ function setEntryLoading(loading) {
   $('enter-room').disabled = loading;
   $('enter-room').setAttribute('aria-busy', String(loading));
   $('entry-loading-icon').hidden = !loading;
-  $('entry-button-arrow').hidden = loading;
-  $('entry-button-label').textContent = loading ? '正在连接房间…' : '进入房间';
+  $('entry-button-label').textContent = homeEnglish ? (loading ? 'Pairing…' : 'Enter') : (loading ? '正在配对…' : '进入');
 }
 function showRoom(visible) {
   if (!visible) stopReceiveRateTicker();
   $('room-screen').hidden = !visible;
   $('home-screen').hidden = visible;
   if (visible) setEntryLoading(false);
+  else sizeHomeCode();
+  if (document.documentElement) document.documentElement.lang = !visible && homeEnglish ? 'en' : 'zh-CN';
   updateConnectionSummary();
 }
 // Presence is confirmed by room signalling, not by a cached P2P flag.
@@ -729,7 +759,7 @@ function updateConnectionSummary() {
     return;
   }
   if (mirrorActionsUnavailable()) {
-    status.textContent = '房间同步中断';
+    status.textContent = '配对同步中断';
     status.dataset.state = 'offline';
     return;
   }
@@ -740,7 +770,7 @@ function updateConnectionSummary() {
   }
   const peers = [...state.peers.values()];
   const ready = peers.filter(peer => peer.ready).length;
-  status.textContent = !peers.length ? '房间已连接'
+  status.textContent = !peers.length ? '已配对'
     : ready === peers.length ? '文件直连就绪'
       : ready ? '部分设备可直传' : '直连未就绪';
   status.dataset.state = !peers.length ? 'room' : ready === peers.length ? 'ready' : 'waiting';
@@ -790,7 +820,7 @@ function updateDeviceAvatar() {
 }
 function saveDeviceName(rawName) {
   if (mirrorActionsUnavailable()) {
-    feedback('房间同步中断，暂时无法修改设备名称', true);
+    feedback('配对同步中断，暂时无法修改设备名称', true);
     return null;
   }
   const name = String(rawName ?? '').replace(/\s+/g, ' ').trim();
@@ -818,7 +848,7 @@ function beginDeviceNameEdit(labelId) {
   if (label.contentEditable === 'plaintext-only') return;
   label.contentEditable = 'plaintext-only';
   label.setAttribute('role', 'textbox');
-  label.setAttribute('aria-label', '编辑设备名称，回车保存，Esc 取消');
+  label.setAttribute('aria-label', labelId === 'home-device-label' && homeEnglish ? 'Edit device name, Enter to save, Escape to cancel' : '编辑设备名称，回车保存，Esc 取消');
   label.focus();
   const range = document.createRange?.();
   const selection = window.getSelection?.();
@@ -837,7 +867,7 @@ function finishDeviceNameEdit(labelId, cancel = false) {
   label.removeAttribute('aria-label');
   const previousName = deviceName();
   if (!cancel && saveDeviceName(nextName) && deviceName() !== previousName) {
-    showToast('设备名称已修改');
+    showToast(labelId === 'home-device-label' && homeEnglish ? 'Device name updated' : '设备名称已修改');
   }
   updateDeviceAvatar();
 }
@@ -928,7 +958,7 @@ function connect(action) {
   if (state.ws && state.ws.readyState < WebSocket.CLOSING) return;
   stopReconnect();
   if (!state.code) setEntryLoading(true);
-  feedback(state.code ? '正在恢复房间连接…' : '正在连接房间…');
+  feedback(state.code ? '正在恢复连接…' : '正在配对…');
   state.leaving = false;
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
   const ws = new WebSocket(`${scheme}://${location.host}/ws`);
@@ -1012,7 +1042,7 @@ async function handleServer(msg) {
       break;
     case 'error':
       recordSignalError(msg.message);
-      feedback(msg.message || '未知错误', true);
+      feedback(pairingSignalMessage(msg.message || '未知错误'), true);
       // On reconnect, the prior room code remains set but welcome has not
       // arrived yet. Close the rejected socket so the retry loop can continue.
       if (!state.generation && state.ws) {
@@ -1033,7 +1063,7 @@ async function handleServer(msg) {
         for (const job of state.jobs) {
           if (!job.recovering) continue;
           job.recovering = false;
-          job.status = '失败：原房间已关闭，请重新选择接收';
+          job.status = '失败：原配对已结束，请重新选择接收';
         }
       }
       stopReconnect();
@@ -1051,8 +1081,8 @@ async function handleServer(msg) {
         state.ws?.send(JSON.stringify({ type: 'rename', name: currentDeviceName }));
       }
       feedback(restored && msg.created === true
-        ? '原房间已关闭，已使用原房间码创建新房间，正在重新建立 P2P 直连'
-        : restored ? '房间连接已恢复，正在重建 P2P 直连' : '已进入房间，等待设备 P2P 直连');
+        ? '原配对已结束，已使用原配对码建立新连接，正在重新建立 P2P 直连'
+        : restored ? '连接已恢复，正在重建 P2P 直连' : '已配对，等待设备 P2P 直连');
       for (const other of msg.peers) await createPeer(other.id, other.name, true, other.generation);
       renderPeers(); renderRoomFiles(); renderSentFiles(); break;
     }
@@ -2690,7 +2720,7 @@ function qaScheduleStart() {
       job.qaTriggerAt = qaTriggerAt;
     }
     qaLastOutcome = '已发起接收';
-    $('qa-status').textContent = '已同时发起接收；进度在下方房间文件列表，结束后复制普通诊断。';
+    $('qa-status').textContent = '已同时发起接收；进度在下方共享文件列表，结束后复制普通诊断。';
     qaRender();
   }, QA_START_DELAY_MS);
   $('qa-status').textContent = '已收到同步开始通知，6 秒后自动发起接收。请保持页面前台。';
@@ -2702,7 +2732,7 @@ function qaStartAll() {
   const peers = [...state.peers.values()];
   if (peers.length < 2 || peers.some(peer => !peer.ready ||
       peer.channel?.readyState !== 'open')) {
-    $('qa-status').textContent = '需要三台设备都进入房间且直连就绪';
+    $('qa-status').textContent = '需要三台设备均完成配对且直连就绪';
     qaRender();
     return false;
   }
@@ -2750,7 +2780,7 @@ function shareFiles(files, ownerTabId = localRoomTabId) {
     if (files.length) sendMirrorAction({ kind: 'share', files });
     return;
   }
-  if (!state.code) { feedback('请先进入房间', true); return; }
+  if (!state.code) { feedback('请先完成配对', true); return; }
   if (!files.length || files.length > MAX_FILES) { feedback('一次请选择 1–20 个文件', true); return; }
   if (files.some(file => !Number.isSafeInteger(file.size) || file.size < 0)) {
     feedback('文件大小无效', true); return;
@@ -2773,7 +2803,7 @@ function shareFiles(files, ownerTabId = localRoomTabId) {
   const ready = [...state.peers.values()].filter(peer => peer.ready).length;
   feedback(files.some(file => file.size > LARGE_FILE_WARNING_BYTES)
     ? '大文件已加入共享列表；实验性传输可能因浏览器内存不足而失败'
-    : ready ? '文件已加入房间共享列表' : '文件已分享，等待设备直连');
+    : ready ? '文件已加入共享列表' : '文件已分享，等待设备直连');
 }
 function withdrawSharedFile(offerId, fileId) {
   if (mirroredRoom) {
@@ -3164,7 +3194,7 @@ function renderDiagnostics() {
     root.append(elem('p','diagnostic-line','标签页同步中断，连接状态待确认'));
   }
   const roomEntry = ({created:'已创建',joined:'已加入',resumed:'已恢复'})[data.roomEntry] || '未进入';
-  root.append(elem('p','diagnostic-line', `房间连接：${data.signal === 'unknown' ? '待确认' : current ? '已连接' : '未就绪'} · 房间状态：${roomEntry}`));
+  root.append(elem('p','diagnostic-line', `配对连接：${data.signal === 'unknown' ? '待确认' : current ? '已连接' : '未就绪'} · 配对状态：${roomEntry}`));
   root.append(elem('p','diagnostic-line',current
     ? `在线设备：${data.peerCount} 台 · 可直传：${data.peers.filter(peer=>peer.canTransfer).length} 台`
     : '设备在线状态待确认'));
@@ -3172,11 +3202,11 @@ function renderDiagnostics() {
     root.append(elem('p','diagnostic-line',`连接异常：${data.signalErrors} 次 · 心跳超时：${data.signalKeepalive.timeouts} 次`));
   }
   root.append(elem('p','diagnostic-line',full
-    ? '完整调试报告含房间凭据、网络地址及文件名，请勿公开分享。'
+    ? '完整调试报告含配对凭据、网络地址及文件名，请勿公开分享。'
     : '如遇连接或接收问题，可复制脱敏诊断。'));
   if (!QA_MODE && !FULL_DEBUG) return;
   root.append(elem('p', 'diagnostic-line',
-    `信令：${data.signal} · 房间进入：${data.roomEntry || '未进入'} · 心跳响应 ${data.signalKeepalive.acksReceived}/${data.signalKeepalive.sent} · 超时 ${data.signalKeepalive.timeouts} · 断开 ${data.signalKeepalive.disconnects} · 自动重连 ${data.signalKeepalive.reconnectsScheduled}`));
+    `信令：${data.signal} · 配对状态：${data.roomEntry || '未进入'} · 心跳响应 ${data.signalKeepalive.acksReceived}/${data.signalKeepalive.sent} · 超时 ${data.signalKeepalive.timeouts} · 断开 ${data.signalKeepalive.disconnects} · 自动重连 ${data.signalKeepalive.reconnectsScheduled}`));
   if (data.signalErrors) {
     root.append(elem('p', 'diagnostic-line',
       `信令错误：${data.signalErrors} · ${data.lastSignalError}`));
@@ -3206,7 +3236,7 @@ $('toggle-diagnostics').addEventListener('click', () => {
 $('copy-diagnostics').addEventListener('click', async () => {
   const reportData = await buildDiagnosticsReport();
   const full = reportData.fullDebug === true;
-  if (full && !confirm('完整调试报告含房间凭据、网络地址及文件名。请勿公开分享。确定复制或下载？')) return;
+  if (full && !confirm('完整调试报告含配对凭据、网络地址及文件名。请勿公开分享。确定复制或下载？')) return;
   const report = JSON.stringify(reportData, null, 2);
   try { await navigator.clipboard.writeText(report); showToast('诊断已复制'); }
   catch {
@@ -3236,7 +3266,7 @@ function renderSentFiles() {
     line.append(elem('span', 'file-icon', '↑'));
     const info = elem('div', 'item-info');
     const count = [...state.peers.values()].filter(peer => peer.ready).length;
-    info.append(elem('strong', '', file.name), elem('span', '', `${humanSize(file.size)} · 已分享 · ${!present ? '等待房间连接' : count ? `可供 ${count} 台设备接收` : '等待设备直连'}`));
+    info.append(elem('strong', '', file.name), elem('span', '', `${humanSize(file.size)} · 已分享 · ${!present ? '等待配对连接' : count ? `可供 ${count} 台设备接收` : '等待设备直连'}`));
     line.append(info);
     const button = addButton(line, '移除',
       () => withdrawSharedFile(file.offerId, file.id), 'quiet-button small-button');
@@ -3425,15 +3455,21 @@ for (const [buttonId, labelId, avatarId] of [
   });
   label.addEventListener('blur', () => finishDeviceNameEdit(labelId));
 }
+function sizeHomeCode() {
+  const input = $('room-code-input');
+  const length = String(input.value || '').length;
+  input.style.width = Math.max(4.35, length + .35) + 'ch';
+  input.style.fontSize = length > 9 ? '21px' : '';
+}
 const codeInput = $('room-code-input');
 let codeInputRevision = 0;
 async function suggestCode() {
   const current = codeInput.value, revision = codeInputRevision;
   try {
     const response = await fetch('/api/suggest-code', { cache: 'no-store' });
-    if (!response.ok) throw new Error('暂时无法获取新房间码');
+    if (!response.ok) throw new Error('暂时无法获取新配对码');
     const { code } = await response.json();
-    if (codeInputRevision === revision && codeInput.value === current) codeInput.value = normalizeRoomCode(code);
+    if (codeInputRevision === revision && codeInput.value === current) { codeInput.value = normalizeRoomCode(code); sizeHomeCode(); }
   } catch { /* Keep the locally generated four-digit fallback. */ }
 }
 const priorSession = remembered();
@@ -3451,6 +3487,7 @@ if (sharedCode) {
   codeInput.value = generateRandomRoomCode();
   suggestCode();
 }
+sizeHomeCode();
 // Consume only a recognized invitation when the user edits or enters.
 // A fragment-only navigation on the home page may fill the input, but
 // never opens a socket or switches an already active room.
@@ -3464,18 +3501,21 @@ window.addEventListener('hashchange', () => {
   if (code && !state.code && !ownerRoomChannel && !mirroredRoom && !$('enter-room').disabled) {
     codeInputRevision++;
     codeInput.value = code;
+    sizeHomeCode();
   }
 });
 $('regenerate-code').onclick = () => {
   codeInputRevision++;
   clearRoomShareHash();
   codeInput.value = generateRandomRoomCode();
+  sizeHomeCode();
   suggestCode();
 };
 codeInput.oninput = event => {
   codeInputRevision++;
   clearRoomShareHash();
   event.target.value = event.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 16);
+  sizeHomeCode();
 };
 $('enter-room').onclick = async () => {
   if ($('enter-room').disabled) return;
@@ -3490,7 +3530,7 @@ $('enter-room').onclick = async () => {
       if (acquired) releaseRoomTab(false);
       currentRoomExitRevision = null;
       setEntryLoading(false);
-      feedback('房间已退出，请重新进入');
+      feedback('已断开配对，请重新连接');
       return;
     }
     if (!acquired) {
@@ -3512,7 +3552,7 @@ function leaveRoomLocally() {
   if (mirroredRoom) {
     closeMirroredRoom();
     currentRoomExitRevision = null;
-    feedback('已退出房间');
+    feedback('已断开配对');
     return;
   }
   if (!state.code && !ownerRoomChannel) return;
@@ -3524,7 +3564,7 @@ function leaveRoomLocally() {
   reconnectAttempts = 0;
   sessionStorage.removeItem('lan-room-session');
   for (const job of state.jobs) {
-    if (job.streamSession) stopStreamReceive(job,'失败：已退出房间',true);
+    if (job.streamSession) stopStreamReceive(job,'失败：已断开配对',true);
     if (job.timer) clearTimeout(job.timer);
     if (job.handoffRetryTimer) clearTimeout(job.handoffRetryTimer);
     job.timer = null;
@@ -3547,7 +3587,7 @@ function leaveRoomLocally() {
   state.generation = ''; state.lastRoomEntry = null;
   currentRoomExitRevision = null;
   setEntryLoading(false);
-  showRoom(false); renderPeers(); renderSentFiles(); feedback('已退出房间');
+  showRoom(false); renderPeers(); renderSentFiles(); feedback('已断开配对');
 }
 function leaveRoomEverywhere() {
   const code = mirroredRoom?.code || state.code;
@@ -3571,16 +3611,16 @@ window.addEventListener('storage', event => {
   }
 });
 $('copy-code').onclick = async () => {
-  try { await navigator.clipboard.writeText(state.code); showToast('房间号已复制'); }
-  catch { feedback(`房间码：${state.code}`); }
+  try { await navigator.clipboard.writeText(state.code); showToast('配对码已复制'); }
+  catch { feedback(`配对码：${state.code}`); }
 };
 $('copy-room-link').onclick = async () => {
   if (!state.code) return;
   let link;
   try { link = createRoomShareLink(location.origin, state.code); }
-  catch { feedback('无法生成房间链接', true); return; }
-  try { await navigator.clipboard.writeText(link); showToast('房间链接已复制'); }
-  catch { feedback(`房间链接：${link}`); }
+  catch { feedback('无法生成邀请链接', true); return; }
+  try { await navigator.clipboard.writeText(link); showToast('邀请链接已复制'); }
+  catch { feedback(`邀请链接：${link}`); }
 };
 $('drop-zone').addEventListener('click', () => {
   const picker = $('send-files');
@@ -3629,3 +3669,51 @@ window.addEventListener('pagehide', () => {
     broadcastRoomView();
   }
 });
+
+
+// Home-only presentation controls; real pairing and transport remain in the controller above.
+if (document.documentElement && typeof document.querySelectorAll === 'function') {
+  const root = document.documentElement;
+  const guide = $('home-guide');
+  try {
+    homeEnglish = window.localStorage.getItem('orbit-pair-language') === 'en';
+    root.dataset.homeTheme = window.localStorage.getItem('orbit-pair-theme') === 'dark' ? 'dark' : 'light';
+  } catch { root.dataset.homeTheme = 'light'; }
+  const texts = [...document.querySelectorAll('[data-home-en]')].map(node => [node, node.textContent, node.dataset.homeEn]);
+  const aria = [...document.querySelectorAll('[data-home-aria-en]')].map(node => [node, node.getAttribute('aria-label'), node.dataset.homeAriaEn]);
+  const hints = [...document.querySelectorAll('[data-home-title-en]')].map(node => [node, node.title, node.dataset.homeTitleEn]);
+  const applyHomePresentation = () => {
+    for (const [node, zh, en] of texts) node.textContent = homeEnglish ? en : zh;
+    for (const [node, zh, en] of aria) {
+      node.setAttribute('aria-label', homeEnglish ? en : zh);
+      if (node.tagName === 'BUTTON') node.title = homeEnglish ? en : zh;
+    }
+    for (const [node, zh, en] of hints) node.title = homeEnglish ? en : zh;
+    const langLabel = homeEnglish ? '切换为中文' : 'Switch to English';
+    const dark = root.dataset.homeTheme === 'dark';
+    const themeLabel = homeEnglish ? (dark ? 'Switch to light mode' : 'Switch to dark mode') : (dark ? '切换浅色模式' : '切换深色模式');
+    $('home-language').setAttribute('aria-label', langLabel); $('home-language').title = langLabel;
+    $('home-theme').setAttribute('aria-label', themeLabel); $('home-theme').title = themeLabel;
+    root.lang = !$('home-screen').hidden && homeEnglish ? 'en' : 'zh-CN';
+    document.title = homeEnglish ? 'Orbit Pair — Connect. Share. Effortlessly.' : 'Orbit Pair — 同频连接，自在分享';
+    setEntryLoading(Boolean($('enter-room').disabled));
+  };
+  $('home-language').onclick = () => {
+    homeEnglish = !homeEnglish;
+    try { window.localStorage.setItem('orbit-pair-language', homeEnglish ? 'en' : 'zh'); } catch {}
+    applyHomePresentation();
+  };
+  $('home-theme').onclick = () => {
+    root.dataset.homeTheme = root.dataset.homeTheme === 'dark' ? 'light' : 'dark';
+    try { window.localStorage.setItem('orbit-pair-theme', root.dataset.homeTheme); } catch {}
+    applyHomePresentation();
+  };
+  $('home-help').onclick = () => { if (!guide.open) guide.showModal(); };
+  $('home-guide-close').onclick = () => guide.close();
+  guide.addEventListener('click', event => {
+    if (event.target !== guide) return;
+    const rect = guide.getBoundingClientRect();
+    if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) guide.close();
+  });
+  applyHomePresentation();
+}

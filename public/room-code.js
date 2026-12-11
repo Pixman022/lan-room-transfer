@@ -8,7 +8,7 @@ export function generateRandomRoomCode(randomValues = values => crypto.getRandom
 export function normalizeRoomCode(value) {
   const code = typeof value === 'string' ? value.trim().toUpperCase() : '';
   if (!/^[A-Z0-9]{4,16}$/.test(code)) {
-    throw new Error('房间码需要 4–16 位字母或数字');
+    throw new Error('配对码需要 4–16 位字母或数字');
   }
   return code;
 }

@@ -37,29 +37,49 @@ with sync_playwright() as playwright:
         errors = []
         page.on('pageerror', lambda exc: errors.append(str(exc)))
         page.set_content(html)
-        # Pairing page hierarchy: avatar, editable device name, small badge, original room-code editor.
-        assert page.evaluate('''() => [...document.querySelector('.entry-panel').children]
-            .map(node => node.className).join('|')''') == (
-                'entry-avatar|entry-device|entry-room-code|primary wide')
-        avatar = page.locator('.entry-avatar').bounding_box()
+        # The avatar is flush with the left end of the pill. Both controls have equal heights.
+        avatar = page.locator('#home-device-avatar').bounding_box()
+        pill = page.locator('.device-pill').bounding_box()
         name = page.locator('.entry-device .device-name-line').bounding_box()
         chip = page.locator('.entry-device-chip').bounding_box()
-        code = page.locator('.entry-room-code').bounding_box()
+        editor = page.locator('.room-code-editor').bounding_box()
+        code_label = page.locator('.entry-room-code label').bounding_box()
         enter = page.locator('#enter-room').bounding_box()
-        assert avatar and name and chip and code and enter
-        assert avatar['y'] + avatar['height'] <= name['y']
-        assert name['y'] + name['height'] <= chip['y']
-        assert chip['y'] + chip['height'] <= code['y']
-        assert code['y'] + code['height'] <= enter['y']
-        assert chip['width'] < code['width'], 'current-device badge should stay compact'
-        assert page.locator('.entry-avatar #home-device-avatar').count() == 1
-        assert page.locator('.entry-device .device-name-line #edit-home-device-name').count() == 1
+        intro = page.locator('.home-intro').bounding_box()
+        assert avatar and pill and name and chip and editor and code_label and enter and intro
+        assert abs(avatar['height'] - pill['height']) <= 2
+        assert abs(pill['height'] - editor['height']) <= 2
+        assert abs(avatar['x'] - pill['x']) <= 2
+        assert avatar['x'] + avatar['width'] <= name['x']
+        assert abs(avatar['y'] + avatar['height']/2 - name['y'] - name['height']/2) <= 2
+        assert intro['y'] + intro['height'] + 20 <= pill['y']
+        assert pill['y'] + pill['height'] <= chip['y']
+        assert chip['y'] + chip['height'] <= editor['y']
+        assert editor['y'] + editor['height'] <= code_label['y']
+        assert code_label['y'] + code_label['height'] <= enter['y']
+        assert enter['x'] >= 0 and enter['x'] + enter['width'] <= width
         assert page.locator('.entry-device-chip').inner_text() == '当前设备'
-        assert page.locator('.entry-device-chip #home-device-label').count() == 0
-        assert page.locator('.entry-room-code label').inner_text() == '房间号'
+        assert page.locator('.entry-room-code label').inner_text() == '配对码'
         assert page.locator('.entry-room-code #regenerate-code').count() == 1
-        assert page.locator('.entry-room-code label').evaluate(
-            "node => getComputedStyle(node).textAlign") != 'center'
+        assert page.locator('#connection-status').is_hidden()
+        assert page.locator('.orbit-track').count() == 5
+        assert page.locator('.orbit-halo').evaluate("node => getComputedStyle(node).animationName") == 'home-breathe'
+        page.locator('#home-help').click()
+        assert page.locator('#home-guide').is_visible()
+        assert page.locator('#home-guide li').count() == 3
+        page.keyboard.press('Escape')
+        assert page.locator('#home-guide').is_hidden()
+        page.locator('#home-language').click()
+        assert page.locator('.entry-room-code label').inner_text() == 'Pairing code'
+        assert page.locator('#entry-button-label').inner_text() == 'Enter'
+        page.locator('#home-help').click()
+        assert page.locator('#home-guide-title').inner_text() == 'How to use'
+        page.locator('#home-guide-close').click()
+        page.locator('#home-language').click()
+        page.locator('#home-theme').click()
+        assert page.locator('html').get_attribute('data-home-theme') == 'dark'
+        page.locator('#home-theme').click()
+        assert page.locator('html').get_attribute('data-home-theme') == 'light'
         assert re.fullmatch(r'\d{4}', page.locator('#room-code-input').input_value())
         assert page.locator('#device-name').count() == 0
         assert page.locator('#room-device-name').count() == 0
@@ -86,15 +106,15 @@ with sync_playwright() as playwright:
         page.evaluate('setEntryLoading(true)')
         assert page.locator('#enter-room').is_disabled()
         assert page.locator('#entry-loading-icon').is_visible()
-        assert page.locator('#entry-button-label').inner_text() == '正在连接房间…'
-        assert page.locator('#entry-button-arrow').is_hidden()
+        assert page.locator('#entry-button-label').inner_text() == '正在配对…'
+        assert page.locator('#entry-button-arrow').count() == 0
         page.evaluate('setEntryLoading(false)')
         assert page.locator('#enter-room').is_enabled()
         assert page.locator('#entry-loading-icon').is_hidden()
-        assert page.locator('#entry-button-label').inner_text() == '进入房间'
+        assert page.locator('#entry-button-label').inner_text() == '进入'
         # Pairing status is already on the join button. Never repeat it above
         # the existing transfer limitations; retain real errors.
-        page.evaluate("feedback('正在连接房间…')")
+        page.evaluate("feedback('正在配对…')")
         assert page.locator('#feedback').is_hidden()
         assert page.locator('.prototype-note').is_visible()
         page.evaluate("feedback('无法连接房间，请重试', true)")
@@ -128,14 +148,14 @@ with sync_playwright() as playwright:
             d.renderPeers();
         }''')
         # Room feedback must remain visible when the room screen is active.
-        page.evaluate("feedback('房间已连接')")
+        page.evaluate("feedback('已配对')")
         assert page.locator('#feedback').is_visible()
-        assert page.locator('#feedback').inner_text() == '房间已连接'
+        assert page.locator('#feedback').inner_text() == '已配对'
         # The room title owns its copy icon; no redundant online badge or toolbar copy action.
         assert page.locator('.room-title-line #copy-code').count() == 1
-        assert page.locator('#copy-code').get_attribute('aria-label') == '复制房间号'
+        assert page.locator('#copy-code').get_attribute('aria-label') == '复制配对码'
         assert page.locator('.room-title-line #copy-room-link').count() == 1
-        assert page.locator('#copy-room-link').get_attribute('aria-label') == '复制房间链接'
+        assert page.locator('#copy-room-link').get_attribute('aria-label') == '复制邀请链接'
         assert page.locator('#copy-room-link').is_visible()
         assert page.locator('.room-title-line .chip').count() == 0
         assert page.locator('.room-actions #copy-code').count() == 0
@@ -148,7 +168,7 @@ with sync_playwright() as playwright:
             });
         }''')
         page.locator('#copy-code').click()
-        page.wait_for_function("document.getElementById('toast-message').textContent === '房间号已复制'")
+        page.wait_for_function("document.getElementById('toast-message').textContent === '配对码已复制'")
         assert page.evaluate('window.__copiedRoom') == 'HOME2026'
         assert page.locator('#toast').is_visible()
         assert page.locator('#peer-list .device-row').count() == 0
@@ -219,7 +239,7 @@ with sync_playwright() as playwright:
         assert page.evaluate('window.__messages.length') == 0
         assert page.locator('#sent-files .file-row').count() == 1
         assert page.locator('#sent-files .file-row button').inner_text() == '移除'
-        assert '等待房间连接' in page.locator('#sent-files .file-row').inner_text()
+        assert '等待配对连接' in page.locator('#sent-files .file-row').inner_text()
         assert page.locator('#shared-count').inner_text() == '1 个文件'
 
         # Verify all ready devices get the existing catalog, but unready ones do not.
@@ -256,7 +276,7 @@ with sync_playwright() as playwright:
         # a room cannot claim full connectivity with signalling disconnected.
         assert page.locator('#connection-status').inner_text() == '正在恢复连接'
         assert page.locator('#connection-status').get_attribute('data-state') == 'waiting'
-        assert '等待房间连接' in page.locator('#sent-files .file-row').first.inner_text()
+        assert '等待配对连接' in page.locator('#sent-files .file-row').first.inner_text()
         assert page.locator('#device-count').inner_text() == '在线状态待确认'
         page.locator('#toggle-diagnostics').click()
         assert page.locator('#diagnostics-panel').is_visible()
