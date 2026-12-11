@@ -37,6 +37,17 @@ with sync_playwright() as playwright:
         errors = []
         page.on('pageerror', lambda exc: errors.append(str(exc)))
         page.set_content(html)
+        # The homepage is the viewport, not an inset rounded presentation card.
+        def assert_full_bleed_home():
+            bounds = page.locator('main.app-shell').bounding_box()
+            assert bounds and abs(bounds['x']) < 1 and abs(bounds['y']) < 1
+            assert abs(bounds['width'] - width) < 1 and bounds['height'] >= height - 1
+            assert page.locator('main.app-shell').evaluate("""node => {
+                const s = getComputedStyle(node);
+                return s.borderRadius === '0px' && s.borderTopWidth === '0px' &&
+                       s.boxShadow === 'none' && document.documentElement.scrollWidth === innerWidth;
+            }"""), 'homepage must have no outer card or horizontal overflow'
+        assert_full_bleed_home()
         # The avatar is flush with the left end of the pill. Both controls have equal heights.
         avatar = page.locator('#home-device-avatar').bounding_box()
         pill = page.locator('.device-pill').bounding_box()
@@ -78,6 +89,7 @@ with sync_playwright() as playwright:
         page.locator('#home-language').click()
         page.locator('#home-theme').click()
         assert page.locator('html').get_attribute('data-home-theme') == 'dark'
+        assert_full_bleed_home()
         page.locator('#home-theme').click()
         assert page.locator('html').get_attribute('data-home-theme') == 'light'
         assert re.fullmatch(r'\d{4}', page.locator('#room-code-input').input_value())

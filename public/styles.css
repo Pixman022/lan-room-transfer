@@ -200,20 +200,18 @@ main { min-height: calc(100vh - 76px); }
   --home-stage-size:clamp(134px,calc(var(--home-orbit-size)*.175),232px);
   --home-core-size:calc(var(--home-stage-size)*.84);
   --home-pill:clamp(58px,7.4svh,70px);
-  --home-edge:clamp(12px,2.3vw,36px);
 }
 body:has(#home-screen:not([hidden])) {
-  min-height:100svh; padding:var(--home-edge);
-  background:radial-gradient(ellipse at 10% 10%,#faf7f5,transparent 60%),radial-gradient(ellipse at 90% 95%,#eeedf2,transparent 65%),#f6f5f4;
+  min-height:100svh; padding:0;
+  background:var(--home-panel);
   color:var(--home-ink);
 }
 body:has(#home-screen:not([hidden])) > .site-header {display:none;}
 main.app-shell:has(#home-screen:not([hidden])) {
   position:relative; isolation:isolate; display:flex; flex-direction:column; max-width:none; width:100%; padding:0;
-  min-height:calc(100svh - var(--home-edge)*2);
-  overflow:hidden; border:1px solid var(--home-border); border-radius:clamp(24px,2.6vw,44px);
+  min-height:100svh;
+  overflow:hidden; border:0; border-radius:0;
   background:radial-gradient(ellipse at 8% 68%,rgba(247,230,223,.31),transparent 62%),radial-gradient(ellipse at 80% 58%,rgba(222,224,238,.43),transparent 64%),radial-gradient(ellipse at 48% 15%,rgba(255,255,255,.8),transparent 70%),var(--home-panel);
-  box-shadow:0 24px 68px rgba(62,54,77,.065),inset 0 1px 0 rgba(255,255,255,.8);
 }
 #home-screen {position:relative; flex:1; display:flex; flex-direction:column; justify-content:center; width:100%; margin:0;}
 #home-screen ~ .prototype-note {position:relative;}
@@ -286,8 +284,7 @@ main.app-shell:has(#home-screen:not([hidden])) {
 .orbit-guide-steps p,.orbit-guide-note {font-size:14px; line-height:1.6; color:var(--home-muted); margin:4px 0;}
 .orbit-guide-note {padding-top:14px; border-top:1px solid rgba(140,140,160,.18); font-size:12px;}
 html[data-home-theme="dark"] {--home-ink:#f2f2f4;--home-muted:#b5b4bf;--home-icon:#bcbac7;--home-panel:#222329;--home-control:rgba(54,54,63,.89);--home-border:rgba(255,255,255,.1);--home-star:#d4d4e8;--home-core-ink:#f8f7fc;}
-html[data-home-theme="dark"] body:has(#home-screen:not([hidden])) {background:#19191f;}
-html[data-home-theme="dark"] main:has(#home-screen:not([hidden])) {background:radial-gradient(ellipse at 15% 55%,rgba(103,76,70,.12),transparent 62%),radial-gradient(ellipse at 80% 65%,rgba(100,99,135,.18),transparent 65%),var(--home-panel);box-shadow:0 20px 60px rgba(0,0,0,.2);}
+html[data-home-theme="dark"] main:has(#home-screen:not([hidden])) {background:radial-gradient(ellipse at 15% 55%,rgba(103,76,70,.12),transparent 62%),radial-gradient(ellipse at 80% 65%,rgba(100,99,135,.18),transparent 65%),var(--home-panel);}
 html[data-home-theme="dark"] .orbit-moon {display:none;} html[data-home-theme="dark"] .orbit-sun {display:block;}
 html[data-home-theme="dark"] #home-device-avatar {filter:brightness(.86) saturate(1.13);}
 html[data-home-theme="dark"] .orbit-planet {filter:saturate(.65) brightness(.90);}
