@@ -174,6 +174,14 @@ with sync_playwright() as playwright:
         assert page.locator('#toast').get_attribute('role') == 'status'
         bounds = page.locator('#toast').bounding_box()
         assert bounds and bounds['x'] >= 0 and bounds['x'] + bounds['width'] <= width
+        def assert_toast_clears_footer():
+            assert page.locator('#toast').is_visible()
+            assert page.evaluate("""() => {
+                const notice = document.querySelector('#toast').getBoundingClientRect();
+                const footer = document.querySelector('#safety-footer').getBoundingClientRect();
+                return notice.bottom <= footer.top + 1;
+            }"""), 'toast must not obscure the safety footer'
+        assert_toast_clears_footer()
         # Enter-room progress lives inside the button and prevents double entry.
         page.evaluate('setEntryLoading(true)')
         assert page.locator('#enter-room').is_disabled()
@@ -223,14 +231,32 @@ with sync_playwright() as playwright:
             return [offline, waiting, ready];
         }''')
         assert len(set(status_colors)) == 3, f'connection dot colors indistinguishable: {status_colors}'
-        page.locator('#room-code-input').fill('HOME2026')
+        # Measure the actual font, not just the input box. Uppercase W/M are
+        # wider than a digit in proportional fonts, so check worst-case codes.
+        def assert_code_input_fits():
+            for value in ['5832', 'WWWW', 'WWWWWWWWW', 'WWWWWWWWWWWWWWWW', 'HOME2026']:
+                page.locator('#room-code-input').fill(value)
+                assert page.locator('#room-code-input').evaluate("""node => {
+                    const s = getComputedStyle(node);
+                    const ctx = document.createElement('canvas').getContext('2d');
+                    ctx.font = s.fontWeight + ' ' + s.fontSize + ' ' + s.fontFamily;
+                    const spacing = parseFloat(s.letterSpacing) || 0;
+                    return ctx.measureText(node.value).width + spacing * node.value.length <= node.clientWidth + 1;
+                }"""), f'{label}: input clips {value}'
+                assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        assert_code_input_fits()
+        page.locator('#home-theme').click()
+        assert_code_input_fits()
+        page.locator('#home-theme').click()
+        page.locator('#room-code-input').blur()
+        page.evaluate("if (toastTimer !== null) { clearTimeout(toastTimer); toastTimer = null; document.getElementById('toast').hidden = true; }")
         page.screenshot(path=str(ROOT / 'docs' / f'{label}-static.png'), full_page=True)
 
         page.evaluate('''() => {
             const d = window.__demo;
             d.state.code = 'HOME2026';
             d.showRoom(true);
-            document.getElementById('room-name').textContent = 'HOME2026';
+            setRoomCodeDisplay('HOME2026');
             document.getElementById('my-device-label').textContent = 'Coral Fox';
             d.renderPeers();
         }''')
@@ -273,17 +299,51 @@ with sync_playwright() as playwright:
         assert footer.is_visible()
         assert footer.inner_text() == '为保护隐私，请仅向可信设备分享配对码。'
         assert footer.evaluate("node => node.getBoundingClientRect().top >= document.querySelector('.room-grid').getBoundingClientRect().bottom - 1")
-        heading = page.locator('.room-heading').bounding_box()
-        identity = page.locator('.room-heading .identity-strip').bounding_box()
-        code = page.locator('.room-heading-copy').bounding_box()
-        exit_action = page.locator('.room-actions').bounding_box()
-        assert heading and identity and code and exit_action
-        assert abs(code['x'] + code['width'] / 2 - width / 2) <= 2
-        assert identity['x'] + identity['width'] <= code['x'] + 1
-        assert code['x'] + code['width'] <= exit_action['x'] + 1
-        assert abs(identity['y'] + identity['height']/2 - code['y'] - code['height']/2) <= 2
-        assert abs(exit_action['y'] + exit_action['height']/2 - code['y'] - code['height']/2) <= 2
-        assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+        def assert_room_heading(viewport_width, value):
+            page.evaluate("(code) => setRoomCodeDisplay(code)", value)
+            heading = page.locator('.room-heading').bounding_box()
+            identity = page.locator('.room-heading .identity-strip').bounding_box()
+            code = page.locator('.room-heading-copy').bounding_box()
+            exit_action = page.locator('.room-actions').bounding_box()
+            assert heading and identity and code and exit_action
+            assert abs(code['x'] + code['width'] / 2 - viewport_width / 2) <= 2
+            compact = viewport_width <= 370 or (viewport_width <= 860 and len(value) > 4)
+            if compact:
+                assert identity['x'] + identity['width'] <= exit_action['x'] + 1
+                assert abs(identity['y'] + identity['height']/2 - exit_action['y'] - exit_action['height']/2) <= 2
+                assert code['y'] >= max(identity['y']+identity['height'], exit_action['y']+exit_action['height'])
+            else:
+                assert identity['x'] + identity['width'] <= code['x'] + 1
+                assert code['x'] + code['width'] <= exit_action['x'] + 1
+                assert abs(identity['y'] + identity['height']/2 - code['y'] - code['height']/2) <= 2
+                assert abs(exit_action['y'] + exit_action['height']/2 - code['y'] - code['height']/2) <= 2
+            assert page.locator('#room-name').evaluate("""node => {
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                const text = range.getBoundingClientRect();
+                const pill = node.parentElement.getBoundingClientRect();
+                const copy = document.querySelector('#copy-room-link').getBoundingClientRect();
+                return range.getClientRects().length === 1 && text.left >= pill.left - 1 &&
+                    text.right <= copy.left + 1 && copy.right <= pill.right + 1;
+            }"""), f'{viewport_width}px: room code not completely visible: {value}'
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            if viewport_width <= 600:
+                assert page.locator('#my-device-label').evaluate("""node => {
+                    const avatar = document.getElementById('my-device-avatar').getBoundingClientRect();
+                    const name = node.getBoundingClientRect();
+                    return getComputedStyle(node).whiteSpace === 'nowrap' &&
+                        name.left >= avatar.right - 1 && name.top < avatar.bottom &&
+                        node.scrollWidth <= node.clientWidth + 1;
+                }"""), f'{viewport_width}px: ordinary device name must remain readable'
+        for code_value in ['5832', 'HOME2026', 'WWWWWWWWWWWWWWWW']:
+            assert_room_heading(width, code_value)
+        if width > 860:
+            for extra_width in [360, 600, 601, 860, 861, 1600]:
+                page.set_viewport_size({'width': extra_width, 'height': height})
+                for code_value in ['5832', 'HOME2026', 'WWWWWWWWWWWWWWWW']:
+                    assert_room_heading(extra_width, code_value)
+            page.set_viewport_size({'width': width, 'height': height})
+        assert_room_heading(width, 'HOME2026')
         assert page.locator('#my-device-avatar').evaluate("node => getComputedStyle(node).fontSize === '0px' && getComputedStyle(node).backgroundImage.includes('radial-gradient')")
         avatar_size = '24px' if width <= 370 else '26px' if width <= 600 else '48px'
         assert page.locator('#my-device-avatar').evaluate("node => getComputedStyle(node).width") == avatar_size
@@ -293,14 +353,6 @@ with sync_playwright() as playwright:
         assert avatar_box and name_box
         assert name_box['x'] >= avatar_box['x'] + avatar_box['width'] - 1
         assert name_box['y'] + name_box['height']/2 <= avatar_box['y'] + avatar_box['height'] + 1
-        if width <= 600:
-            assert page.locator('#my-device-label').evaluate("node => getComputedStyle(node).whiteSpace") == 'nowrap'
-        # The longest supported pairing code remains centered without overflow.
-        page.locator('#room-name').evaluate("node => node.textContent = 'ABCDEFGHIJKLMNOP'")
-        long_code = page.locator('.room-heading-copy').bounding_box()
-        assert long_code and abs(long_code['x'] + long_code['width']/2 - width/2) <= 2
-        assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
-        page.locator('#room-name').evaluate("node => node.textContent = 'HOME2026'")
         assert page.locator('#room-screen .identity-strip').evaluate("node => getComputedStyle(node, '::before').content === 'none'")
         assert page.locator('#room-screen .room-grid').evaluate("node => getComputedStyle(node).gridTemplateColumns.split(' ').length") == (2 if width > 860 else 1)
         # Keep the reviewed desktop layout: a narrower left device panel,
@@ -355,6 +407,8 @@ with sync_playwright() as playwright:
         assert page.locator('#peer-list .empty').inner_text() == 'No connected devices'
         assert page.locator('#incoming-requests .empty').inner_text() == 'No files yet'
         assert page.locator('#connection-status').inner_text() == 'Reconnecting'
+        assert_room_heading(width, 'WWWWWWWWWWWWWWWW')
+        assert_room_heading(width, 'HOME2026')
         assert page.locator('#room-theme').get_attribute('aria-label') == 'Switch to dark mode'
         assert page.evaluate("localStorage.getItem('orbit-pair-language')") == 'en'
         assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
@@ -368,6 +422,8 @@ with sync_playwright() as playwright:
         assert page.locator('html').get_attribute('data-home-theme') == 'dark'
         assert page.locator('body').evaluate("node => getComputedStyle(node).colorScheme") == 'dark'
         assert page.locator('body').evaluate("node => getComputedStyle(node).backgroundColor") == 'rgb(23, 23, 28)'
+        assert_room_heading(width, 'WWWWWWWWWWWWWWWW')
+        assert_room_heading(width, 'HOME2026')
         assert page.locator('.drop-symbol').evaluate('node => getComputedStyle(node).backgroundImage') == 'none'
         assert page.locator('.drop-symbol').evaluate('node => getComputedStyle(node).backgroundColor') == 'rgba(128, 128, 128, 0.12)'
         assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
@@ -384,6 +440,9 @@ with sync_playwright() as playwright:
         page.wait_for_function("document.getElementById('toast-message').textContent === '邀请链接已复制'")
         assert page.evaluate('window.__copiedRoom') == 'https://samewave.test/#room=HOME2026'
         assert page.locator('#toast').is_visible()
+        footer.scroll_into_view_if_needed()
+        assert_toast_clears_footer()
+        page.evaluate('window.scrollTo(0, 0)')
         assert page.locator('#peer-list .device-row').count() == 0
         assert page.locator('#drop-target').count() == 0
         assert page.locator('#peer-list button').count() == 0
