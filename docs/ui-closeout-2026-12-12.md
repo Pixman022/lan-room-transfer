@@ -7,12 +7,13 @@ Baseline: 00f6c8010d130efe5b7f9e72fa7f9bab798f01c3. Keep the reviewed planet the
 - [x] Preserve centered pairing code; use a two-row toolbar on narrow screens or longer codes to keep device identity readable.
 - [x] Move transient toasts clear of the safety footer.
 - [x] Increase light-mode muted text contrast.
-- [ ] Pass browser and controller regression tests; visually inspect generated screenshots before deployment acceptance.
+- [x] Pass browser and controller regression tests; visually inspect generated screenshots before deployment acceptance (PR #98, live commit 6f96a89).
 
 ## Stage 2 — product usability
-- Clarify own shares versus incoming shares, and connection/empty states.
-- Make touch upload guidance appropriate for touchscreens.
-- Keep diagnostics useful but visually secondary. Prioritize Save; keep cache/record actions secondary.
+- [x] Clarify own shares versus incoming shares, and connection/empty states.
+- [x] Make touch upload guidance appropriate for touchscreens.
+- [x] Keep diagnostics useful but visually secondary. Prioritize Save; keep cache/record actions secondary.
+- [ ] Pass browser and controller regressions, including coarse-pointer and failed-connection presentation.
 
 ## Stage 3 — component consistency
 - Standardize Lucide-style file/action icons, typography, spacing, button heights and states.

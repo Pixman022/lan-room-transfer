@@ -113,7 +113,7 @@
               <div class="device-list" id="connected-peer-list"></div>
             </section>
             <section class="device-group" id="waiting-peer-group" aria-labelledby="waiting-peer-title" hidden>
-              <h3 id="waiting-peer-title" data-home-en="Waiting for connection">等待连接</h3>
+              <h3 id="waiting-peer-title" data-home-en="Not directly connected">尚未直连</h3>
               <div class="device-list" id="waiting-peer-list"></div>
             </section>
           </div>
@@ -125,16 +125,16 @@
         </section>
         <div class="stack room-right">
           <section class="panel upload-panel">
-            <div class="section-heading"><h2 data-home-en="Share files">分享文件</h2><span class="muted small" id="shared-count">0 个文件</span></div>
+            <div class="section-heading"><h2 data-home-en="My shared files">我的分享</h2><span class="muted small" id="shared-count">0 个文件</span></div>
             <button class="drop-zone" id="drop-zone" type="button">
               <span class="drop-symbol" aria-hidden="true"><svg width="27" height="27" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4m-5 5 5-5 5 5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg></span>
-              <strong data-home-en="Drag files here">拖放文件到这里</strong>
-              <span class="drop-detail" data-home-en="or click to choose">或点击选择</span>
+              <strong><span class="drop-pointer-copy" data-home-en="Drag files here">拖放文件到这里</span><span class="drop-touch-copy" data-home-en="Choose files">选择文件</span></strong>
+              <span class="drop-detail"><span class="drop-pointer-copy" data-home-en="or click to choose">或点击选择</span><span class="drop-touch-copy" data-home-en="Select one or more files">可一次选择多个文件</span></span>
             </button>
             <div class="sent-files" id="sent-files" hidden></div>
           </section>
           <section class="panel">
-            <div class="section-heading"><h2 data-home-en="Shared files">共享文件</h2><span class="muted small" id="request-count">0 个</span></div>
+            <div class="section-heading"><h2 data-home-en="Files from other devices">其他设备分享</h2><span class="muted small" id="request-count">0 个</span></div>
             <div id="incoming-requests" class="request-list"><p class="empty">暂无文件</p></div>
           </section>
         </div>

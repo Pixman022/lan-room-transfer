@@ -294,7 +294,18 @@ with sync_playwright() as playwright:
         assert page.locator('.peer-panel #my-device-avatar').count() == 0
         assert page.locator('.peer-panel h2').inner_text() == '配对设备'
         assert page.locator('#connected-peer-title').inner_text() == '已连接设备'
+        assert page.locator('.upload-panel h2').inner_text() == '我的分享'
+        assert page.locator('.room-right > .panel').nth(1).locator('h2').inner_text() == '其他设备分享'
         assert page.locator('#connected-peer-list .empty').inner_text() == '暂无已连接设备'
+        page.evaluate("""() => {
+            const d = window.__demo;
+            d.state.ws = {readyState: WebSocket.OPEN, send(){}};
+            d.state.generation = 'empty-room-test';
+            d.renderPeers();
+        }""")
+        assert page.locator('#connected-peer-list .empty').inner_text() == '请在其他设备输入相同配对码'
+        assert page.locator('#connection-status').inner_text() == '等待其他设备'
+        page.evaluate("window.__demo.state.ws = null; window.__demo.state.generation = ''; window.__demo.renderPeers()")
         assert page.locator('#waiting-peer-group').is_hidden()
         assert footer.is_visible()
         assert footer.inner_text() == '为保护隐私，请仅向可信设备分享配对码。'
@@ -401,7 +412,8 @@ with sync_playwright() as playwright:
         assert page.locator('#connected-peer-title').inner_text() == 'Connected devices'
         assert footer.inner_text() == 'For privacy, share codes only with trusted devices.'
         assert footer.evaluate("node => { const r = document.createRange(); r.selectNodeContents(node); return r.getClientRects().length === 1; }")
-        assert page.locator('.upload-panel h2').inner_text() == 'Share files'
+        assert page.locator('.upload-panel h2').inner_text() == 'My shared files'
+        assert page.locator('.room-right > .panel').nth(1).locator('h2').inner_text() == 'Files from other devices'
         assert page.locator('#drop-zone strong').inner_text() == 'Drag files here'
         assert page.locator('#leave-room').inner_text() == 'Exit'
         assert page.locator('#peer-list .empty').inner_text() == 'No connected devices'
@@ -563,9 +575,31 @@ with sync_playwright() as playwright:
         assert page.locator('#connected-peer-list .device-row').count() == 2
         assert page.locator('#waiting-peer-list .device-row').count() == 1
         assert page.locator('#waiting-peer-list strong').inner_text() == 'Sky Owl'
-        assert page.locator('#waiting-peer-title').inner_text() == '等待连接'
+        assert page.locator('#waiting-peer-title').inner_text() == '尚未直连'
         assert '可直传' not in page.locator('#waiting-peer-list').inner_text()
-        page.evaluate("window.__demo.state.peers.get('peer-3').ready = true; window.__demo.renderPeers()")
+        # Failure remains separate from active connection attempts. The
+        # presentation must not alter the peer's canonical ready flag.
+        page.evaluate("""() => {
+            const peer = window.__demo.state.peers.get('peer-3');
+            peer.reason = '直连多次尝试未成功：请检查设备网络或防火墙';
+            peer.exhaustedAt = Date.now();
+            window.__demo.renderPeers();
+        }""")
+        assert page.locator('#waiting-peer-list .device-status.failed').inner_text() == '直连暂不可用'
+        assert page.evaluate("window.__demo.state.peers.get('peer-3').ready") is False
+        page.locator('#room-language').click()
+        assert page.locator('#waiting-peer-title').inner_text() == 'Not directly connected'
+        assert page.locator('#waiting-peer-list .device-status.failed').inner_text() == 'Direct connection unavailable'
+        page.locator('#room-language').click()
+        page.evaluate("""() => {
+            const peer = window.__demo.state.peers.get('peer-3');
+            peer.exhaustedAt = null;
+            peer.reason = '等待局域网连接';
+            peer.connectTimer = 123456;
+            window.__demo.renderPeers();
+        }""")
+        assert page.locator('#waiting-peer-list .device-status.waiting').inner_text() == '正在建立直连'
+        page.evaluate("window.__demo.state.peers.get('peer-3').connectTimer = null; window.__demo.state.peers.get('peer-3').ready = true; window.__demo.renderPeers()")
         assert page.locator('#connected-peer-list .device-row').count() == 3
         assert page.locator('#waiting-peer-group').is_hidden()
         page.evaluate("""() => {
@@ -769,6 +803,9 @@ with sync_playwright() as playwright:
         assert page.locator('#incoming-requests .file-row').count() == 2
         assert page.locator('#incoming-requests a.download-link[download="Design.pdf"]').count() == 1
         assert page.locator('#incoming-requests .transfer-rate').count() == 0
+        save_link = page.locator('#incoming-requests a.download-link[download="Design.pdf"]')
+        assert save_link.evaluate("node => getComputedStyle(node).backgroundColor") == page.locator('.primary').first.evaluate("node => getComputedStyle(node).backgroundColor")
+        assert page.get_by_role('button', name='清理缓存', exact=True).evaluate("node => node.classList.contains('quiet-button')")
 
         # The next file can fail and expose Retry in its original row.
         page.evaluate('''() => {
@@ -812,4 +849,20 @@ with sync_playwright() as playwright:
         assert not errors, errors
         print(f'PASS: {label} room broadcast, late join sync, withdrawal, receive queue, rename, no overflow')
         page.close()
+    touch = browser.new_page(viewport={'width':390,'height':844}, is_mobile=True, has_touch=True)
+    touch.route('https://samewave.test/', lambda route: route.fulfill(status=200, content_type='text/html', body=html))
+    touch.route('https://samewave.test/api/**', lambda route: route.abort())
+    touch.goto('https://samewave.test/')
+    touch.evaluate("state.code = '5832'; showRoom(true); setRoomCodeDisplay('5832'); renderPeers()")
+    assert touch.evaluate("matchMedia('(hover:none) and (pointer:coarse)').matches")
+    assert touch.locator('#drop-zone strong').inner_text() == '选择文件'
+    assert touch.locator('#drop-zone .drop-detail').inner_text() == '可一次选择多个文件'
+    touch.locator('#room-language').click()
+    assert touch.locator('#drop-zone strong').inner_text() == 'Choose files'
+    assert touch.locator('#drop-zone .drop-detail').inner_text() == 'Select one or more files'
+    touch.locator('#room-theme').click()
+    assert touch.locator('#drop-zone strong').inner_text() == 'Choose files'
+    assert touch.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    touch.screenshot(path=str(ROOT / 'docs' / 'room-touch-static.png'), full_page=True)
+    touch.close()
     browser.close()

@@ -404,7 +404,7 @@ main.app-shell:has(#room-screen:not([hidden])) {display:flex;flex-direction:colu
 #room-screen .device-group h3 {margin:0 0 5px;font-size:12px;line-height:1.5;font-weight:600;color:var(--muted);}
 #room-screen #waiting-peer-group {border-top:1px solid var(--line);padding-top:12px;}
 #room-screen .device-list {grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}
-#room-screen .device-list > .empty {grid-column:1/-1;margin:16px 0 10px;text-align:center;}
+#room-screen .device-list > .empty {grid-column:1/-1;margin:7px 0 4px;text-align:center;line-height:1.6;}
 #room-screen .device-row {border:0;gap:5px;padding:12px 5px;min-width:0;}
 #room-screen .device-icon {width:40px;height:40px;font-size:0;border:0;background:var(--tint-lilac);box-shadow:inset 1px 1px 4px rgba(255,255,255,.7),0 6px 12px rgba(100,93,135,.14);}
 #room-screen .device-row .item-info strong {font-size:13px;font-weight:600;}
@@ -500,4 +500,18 @@ html[data-home-theme="dark"] #room-screen #my-device-avatar,html[data-home-theme
     row-gap:12px;
   }
   #room-screen .room-heading-copy {max-width:100%;}
+}
+
+/* Keep secondary actions quiet and distinguish failed connections from
+ * pending connections without changing the transport or admission policy. */
+#room-screen #toggle-diagnostics {color:var(--muted);font-weight:500;}
+#room-screen .device-status.failed {color:var(--danger);}
+#room-screen .device-status.ready {color:#24724f;}
+html[data-home-theme="dark"] #room-screen .device-status.ready {color:#9fd5bb;}
+#room-screen .download-link {background:var(--accent);color:var(--accent-ink);padding:8px 12px;}
+#room-screen .download-link:hover {background:var(--accent-hover);text-decoration:none;}
+.drop-touch-copy {display:none;}
+@media(hover:none) and (pointer:coarse) {
+  .drop-pointer-copy {display:none;}
+  .drop-touch-copy {display:inline;}
 }
