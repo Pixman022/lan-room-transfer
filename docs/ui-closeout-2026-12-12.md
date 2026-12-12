@@ -1,0 +1,25 @@
+# Samewave UI closeout plan (2026-12-12)
+
+Baseline: 00f6c8010d130efe5b7f9e72fa7f9bab798f01c3. Keep the reviewed planet theme, desktop device/file columns, safety guidance and the current transfer/security protocol.
+
+## Stage 1 — responsive layout and readability
+- [x] Fit long and alphabetic pairing codes in the home input.
+- [x] Preserve centered pairing code; use a two-row toolbar on narrow screens or longer codes to keep device identity readable.
+- [x] Move transient toasts clear of the safety footer.
+- [x] Increase light-mode muted text contrast.
+- [ ] Pass browser and controller regression tests; visually inspect generated screenshots before deployment acceptance.
+
+## Stage 2 — product usability
+- Clarify own shares versus incoming shares, and connection/empty states.
+- Make touch upload guidance appropriate for touchscreens.
+- Keep diagnostics useful but visually secondary. Prioritize Save; keep cache/record actions secondary.
+
+## Stage 3 — component consistency
+- Standardize Lucide-style file/action icons, typography, spacing, button heights and states.
+- Verify touch targets, keyboard focus, progress, saved/failed states and both themes.
+- Review legacy automatic names separately; do not overwrite custom names without a defined migration rule.
+
+## Stage 4 — release acceptance
+- Chinese/English, light/dark, ordinary and 320px screens, 4–16 character codes, multiple devices and multiple files.
+- Pass CI; inspect screenshots and verify real device/browser behavior. Preserve explicit technical/security limitations in project documentation.
+- Deploy each accepted increment, verify the exact deployed commit, and report unverified items honestly.

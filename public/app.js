@@ -563,7 +563,7 @@ function applyMirroredView(view) {
   state.queue = state.jobs.filter(job => job.queued);
   currentDeviceName = view.name;
   if ($('my-device-label').contentEditable !== 'plaintext-only') updateDeviceAvatar();
-  $('room-name').textContent = view.code;
+  setRoomCodeDisplay(view.code);
   $('room-code-input').value = view.code;
   showRoom(true);
   renderPeers();
@@ -679,7 +679,7 @@ function promoteMirroredRoom(mirror) {
   updateMirrorControls();
   $('qa-panel').hidden = !QA_MODE;
   showRoom(true);
-  $('room-name').textContent = mirror.code;
+  setRoomCodeDisplay(mirror.code);
   renderPeers(); renderSentFiles(); renderRoomFiles();
   startOwnerRoomChannel(mirror.code);
   feedback('正在恢复连接…');
@@ -737,7 +737,7 @@ async function openMirroredRoom(code) {
         if (!connected) {
           connected = true; clearTimeout(mirror.entryTimeout); resolve();
           state.code = code; showRoom(true);
-          $('room-name').textContent = code;
+          setRoomCodeDisplay(code);
           feedback('正在同步配对信息…');
         }
       } else if (data.type === 'owner-changing' && data.code === code) {
@@ -1301,7 +1301,7 @@ async function handleServer(msg) {
       noteSignalTransition('entry', state.lastRoomEntry);
       trace('room.joined', { roomCode: state.code, id: state.id, token: state.token,
         generation: state.generation, peers: msg.peers, resumed: restored });
-      rememberRoom(); showRoom(true); $('room-name').textContent = msg.code;
+      rememberRoom(); showRoom(true); setRoomCodeDisplay(msg.code);
       broadcastRoomHandoff();
       $('room-code-input').value = msg.code;
       if (state.ws && signalRecover) startSignalKeepalive(state.ws, signalRecover);
@@ -3700,11 +3700,21 @@ for (const [buttonId, labelId, avatarId] of [
   });
   label.addEventListener('blur', () => finishDeviceNameEdit(labelId));
 }
+// Long and alphabetic codes need predictable glyph widths, including W/M.
 function sizeHomeCode() {
   const input = $('room-code-input');
-  const length = String(input.value || '').length;
-  input.style.width = Math.max(4.35, length + .35) + 'ch';
-  input.style.fontSize = length > 9 ? '21px' : '';
+  const value = String(input.value || '');
+  input.dataset.wideCode = String(value.length > 4 || /[A-Z]/i.test(value));
+  input.dataset.extendedCode = String(value.length > 9);
+  input.style.width = Math.max(4.35, value.length + .65) + 'ch';
+}
+function setRoomCodeDisplay(code) {
+  const label = $('room-name');
+  const value = String(code || '');
+  label.textContent = value;
+  label.dataset.wideCode = String(value.length > 4 || /[A-Z]/i.test(value));
+  label.dataset.longCode = String(value.length > 4);
+  label.dataset.extendedCode = String(value.length > 9);
 }
 const codeInput = $('room-code-input');
 let codeInputRevision = 0;

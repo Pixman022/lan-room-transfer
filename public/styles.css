@@ -61,7 +61,7 @@ main { min-height: calc(100vh - 76px); }
 .feedback.error { color: var(--danger); }
 /* Pairing already shows progress in the Enter button; keep errors and in-room feedback visible. */
 #home-screen:not([hidden]) ~ #feedback:not(.error) { display: none; }
-.toast { position: fixed; z-index: 50; left: 50%; bottom: calc(22px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%); display: flex; align-items: center; gap: 9px; width: max-content; max-width: calc(100vw - 32px); padding: 11px 16px; border-radius: 12px; background: var(--brand-ink); color: #fff; font-size: 13px; font-weight: 600; box-shadow: 0 12px 30px rgba(21, 21, 21, .16); pointer-events: none; animation: toast-in .18s ease-out; }
+.toast { position: fixed; z-index: 50; left: 50%; bottom: calc(56px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%); display: flex; align-items: center; gap: 9px; width: max-content; max-width: calc(100vw - 32px); padding: 11px 16px; border-radius: 12px; background: var(--brand-ink); color: #fff; font-size: 13px; font-weight: 600; box-shadow: 0 12px 30px rgba(21, 21, 21, .16); pointer-events: none; animation: toast-in .18s ease-out; }
 .toast-icon { color: #9ce0b8; font-size: 16px; line-height: 1; flex:none; }
 .toast[data-tone="error"] .toast-icon {color:#ffb3b0;}
 .toast[data-tone="warning"] .toast-icon {color:#f5d5a1;}
@@ -193,7 +193,7 @@ html[data-home-theme="dark"] .toast {background:#3a3a43;border:1px solid rgba(25
 
 /* Samewave — code-rendered orbital home. */
 :root {
-  --home-ink:#202126; --home-muted:#76777e; --home-icon:#66686f;
+  --home-ink:#202126; --home-muted:#62646d; --home-icon:#66686f;
   --home-panel:#faf9f8; --home-control:rgba(255,255,255,.76); --home-border:rgba(255,255,255,.95);
   --home-code-surface:rgba(255,255,255,.5);
   --home-star:#9898b4; --home-core-ink:#252432;
@@ -249,6 +249,9 @@ main.app-shell:has(#home-screen:not([hidden])) {
 .entry-room-code label {margin:0; padding:0; border:0; background:none; color:var(--home-muted); font-size:13px; font-weight:500; letter-spacing:.04em; line-height:1.35; white-space:nowrap; text-align:center;}
 .room-code-editor {gap:9px; padding:0 15px 0 25px; max-width:calc(100vw - 56px);}
 #room-code-input {min-width:4.35ch; width:4.35ch; max-width:min(58vw,345px); padding:0; background:transparent; color:var(--home-ink); border:0; outline:none; font-size:clamp(28px,4.4vw,39px); font-weight:740; line-height:1.1; letter-spacing:-.025em; font-variant-numeric:tabular-nums; text-align:center;}
+/* Monospaced letters and long codes prevent input text from being clipped. */
+#room-code-input[data-wide-code="true"] {font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;letter-spacing:0;}
+#room-code-input[data-extended-code="true"] {font-size:clamp(16px,5vw,21px);}
 #room-code-input:focus-visible {outline:none;}
 .room-code-editor:focus-within {box-shadow:0 0 0 2px rgba(151,147,166,.35),0 7px 24px rgba(77,67,103,.05);}
 #regenerate-code {display:grid; place-items:center; padding:0; width:40px; height:40px; border-radius:50%; flex:none; background:transparent; color:var(--home-icon);}
@@ -373,11 +376,13 @@ body:has(#room-screen:not([hidden])) .connection-status {background:var(--home-c
 main.app-shell:has(#room-screen:not([hidden])) {display:flex;flex-direction:column;flex:1;width:100%;min-height:0;max-width:1240px;padding-inline:clamp(18px,4vw,46px);padding-bottom:8px;}
 .safety-footer {position:relative;z-index:1;flex:none;margin-top:auto;padding:14px 8px 8px;text-align:center;font-size:11px;line-height:1.5;font-weight:400;color:var(--home-muted);overflow-wrap:anywhere;}
 #home-screen:not([hidden]) ~ .safety-footer {padding:6px 12px 12px;}
-#room-screen .room-heading {display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:16px;padding:26px 0 28px;}
-#room-screen .room-heading-copy {justify-self:center;max-width:min(44vw,420px);}
-#room-screen .room-actions {justify-self:end;width:auto;flex-wrap:nowrap;}
+#room-screen .room-heading {display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);grid-template-areas:"identity code exit";align-items:center;gap:16px;padding:26px 0 28px;}
+#room-screen .room-heading-copy {grid-area:code;justify-self:center;max-width:min(44vw,420px);}
+#room-screen .room-actions {grid-area:exit;justify-self:end;width:auto;flex-wrap:nowrap;}
 #room-screen .room-title-line {background:var(--home-code-surface);border-radius:999px;padding:6px 10px 6px 18px;backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);}
-#room-screen .room-title-line h1 {font-size:clamp(30px,3.2vw,42px);font-variant-numeric:tabular-nums;font-weight:760;line-height:1.15;}
+#room-screen .room-title-line h1 {font-size:clamp(30px,3.2vw,42px);font-variant-numeric:tabular-nums;font-weight:760;line-height:1.15;white-space:nowrap;overflow-wrap:normal;flex:none;}
+#room-screen #room-name[data-wide-code="true"] {font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;letter-spacing:0;}
+#room-screen #room-name[data-extended-code="true"] {font-size:clamp(24px,2.6vw,34px);}
 #room-screen .room-heading-copy > .tiny-label {text-align:center;margin:5px 0 0;font-size:11px;font-weight:450;color:var(--home-muted);}
 #room-screen .room-actions .quiet-button {border:0;background:var(--home-code-surface);border-radius:999px;padding:10px 20px;}
 #room-screen .room-grid {grid-template-columns:minmax(0,.85fr) minmax(0,1.35fr);gap:22px;}
@@ -385,7 +390,7 @@ main.app-shell:has(#room-screen:not([hidden])) {display:flex;flex-direction:colu
 #room-screen .panel {min-width:0;border:1px solid var(--line);border-radius:24px;background:var(--paper);box-shadow:var(--shadow);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);}
 #room-screen .panel h2 {font-size:16px;font-weight:650;}
 #room-screen .peer-panel {min-height:0;}
-#room-screen .identity-strip {min-width:0;min-height:0;padding:0;margin:0;align-items:flex-start;}
+#room-screen .identity-strip {grid-area:identity;min-width:0;min-height:0;padding:0;margin:0;align-items:flex-start;}
 #room-screen .identity-main {gap:10px;width:100%;min-width:0;text-align:left;}
 #room-screen .identity-copy {display:flex;flex-direction:column;align-items:flex-start;min-width:0;max-width:100%;}
 #room-screen .identity-copy .device-name-line {max-width:100%;}
@@ -435,9 +440,10 @@ html[data-home-theme="dark"] #room-screen #my-device-avatar,html[data-home-theme
   body:has(#room-screen:not([hidden])) .connection-status {padding:5px 8px;font-size:11px;}
   main.app-shell:has(#room-screen:not([hidden])) {padding-inline:14px;}
   #room-screen .room-heading {grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);gap:6px;padding:12px 0 20px;}
-  #room-screen .room-heading-copy {max-width:min(42vw,180px);}
+  #room-screen .room-heading-copy {max-width:100%;}
   #room-screen .room-title-line {gap:3px;padding:5px 6px 5px 10px;}
   #room-screen .room-title-line h1 {font-size:clamp(22px,5.8vw,28px);}
+  #room-screen #room-name[data-extended-code="true"] {font-size:clamp(16px,5vw,22px);}
   #room-screen .room-title-line .copy-room-code {width:24px;height:30px;flex:0 0 24px;}
   #room-screen .room-title-line .copy-room-code svg {width:15px;height:15px;}
   #room-screen .identity-main {flex-direction:row;align-items:center;gap:4px;}
@@ -474,4 +480,24 @@ html[data-home-theme="dark"] #room-screen #my-device-avatar,html[data-home-theme
 @media (min-width: 861px) {
   main.app-shell:has(#room-screen:not([hidden])) {max-width:1560px;}
   #room-screen .room-grid {grid-template-columns:minmax(280px,320px) minmax(0,1fr);}
+}
+
+/* Preserve the centered single-row toolbar for short codes where it fits.
+ * On tablets/phones with longer codes, or very narrow phones, give the device
+ * identity and exit their own row. The entire code stays on one line below. */
+@media(max-width:860px) {
+  #room-screen .room-heading:has(#room-name[data-long-code="true"]) {
+    grid-template-columns:minmax(0,1fr) auto;
+    grid-template-areas:"identity exit" "code code";
+    row-gap:12px;
+  }
+  #room-screen .room-heading:has(#room-name[data-long-code="true"]) .room-heading-copy {max-width:100%;}
+}
+@media(max-width:370px) {
+  #room-screen .room-heading {
+    grid-template-columns:minmax(0,1fr) auto;
+    grid-template-areas:"identity exit" "code code";
+    row-gap:12px;
+  }
+  #room-screen .room-heading-copy {max-width:100%;}
 }
