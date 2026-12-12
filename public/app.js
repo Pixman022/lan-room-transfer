@@ -114,8 +114,10 @@ const englishMessages = {
   "直连暂不可用": "Direct connection unavailable",
   "正在恢复直连": "Reconnecting",
   "等待直连": "Waiting for direct connection",
+  "正在建立直连": "Connecting",
   "在线状态待确认": "Online status unconfirmed",
   "暂无已连接设备": "No connected devices",
+  "请在其他设备输入相同配对码": "Enter the same pairing code on another device.",
   "已分享": "Shared",
   "等待配对连接": "Waiting for pairing",
   "等待设备直连": "Waiting for direct connections",
@@ -3096,7 +3098,7 @@ function peerReadinessText(peer) {
   if (reason.startsWith('拒绝传输') || reason.startsWith('路径检查失败')) return '直连检查未通过';
   if (peer.exhaustedAt || reason.startsWith('直连多次尝试未成功')) return '直连暂不可用';
   if (peer.readyAt != null || /重新协商|已断开|重新连接/.test(reason)) return '正在恢复直连';
-  return '等待直连';
+  return peer.connectTimer != null ? '正在建立直连' : '等待直连';
 }
 function renderPeers() {
   scheduleRoomView();
@@ -3113,7 +3115,10 @@ function renderPeers() {
   $('device-count').textContent = present
     ? tr(`${peers.length} 台在线 · ${readyCount} 台可直传`, `${peers.length} online · ${readyCount} ready`)
     : $('room-screen').hidden ? tr('0 台', '0 devices') : uiText('在线状态待确认');
-  if (!readyCount) connectedList.append(elem('p', 'empty', uiText('暂无已连接设备')));
+  if (!readyCount) {
+    const empty = present && !peers.length ? '请在其他设备输入相同配对码' : '暂无已连接设备';
+    connectedList.append(elem('p', 'empty', uiText(empty)));
+  }
   for (const peer of peers) {
     const row = elem('div', 'device-row');
     const avatar = elem('div', 'device-icon');
@@ -3124,8 +3129,10 @@ function renderPeers() {
     const nameLabel = elem('strong', '', peerDisplayName(peer));
     nameLabel.title = nameLabel.textContent;
     const connected = present && peer.ready;
-    info.append(nameLabel, elem('span', '', !present
-      ? uiText('在线状态待确认') : connected ? uiText('可直传') : uiText(peerReadinessText(peer))));
+    const status = !present ? '在线状态待确认' : peerReadinessText(peer);
+    const tone = connected ? 'ready' : !present ? 'unknown'
+      : ['直连检查未通过', '直连暂不可用'].includes(status) ? 'failed' : 'waiting';
+    info.append(nameLabel, elem('span', 'device-status ' + tone, uiText(status)));
     row.append(info);
     (connected ? connectedList : waitingList).append(row);
   }
@@ -3576,7 +3583,7 @@ function renderRoomFiles() {
         if (confirm(uiText('清理此文件的接收缓存？不会删除已保存到设备的文件；未保存的文件需要重新接收。'))) {
           releaseDownloadCache(job);
         }
-      }, 'secondary small-button');
+      }, 'quiet-button small-button');
       release.disabled = mirrorActionsUnavailable();
     } else if (job && (job.recovering || state.active === job || state.queue.includes(job))) {
       if (!job.cancelled && !job.streamSession?.stopStatus) {
