@@ -13,11 +13,13 @@ Baseline: 00f6c8010d130efe5b7f9e72fa7f9bab798f01c3. Keep the reviewed planet the
 - [x] Clarify own shares versus incoming shares, and connection/empty states.
 - [x] Make touch upload guidance appropriate for touchscreens.
 - [x] Keep diagnostics useful but visually secondary. Prioritize Save; keep cache/record actions secondary.
-- [ ] Pass browser and controller regressions, including coarse-pointer and failed-connection presentation.
+- [x] Pass browser and controller regressions, including coarse-pointer and failed-connection presentation (PR #99, live commit a4695b43).
 
 ## Stage 3 — component consistency
-- Standardize Lucide-style file/action icons, typography, spacing, button heights and states.
-- Verify touch targets, keyboard focus, progress, saved/failed states and both themes.
+- [x] Standardize file icons, file action alignment and button heights; keep the existing rounded line style.
+- [x] Increase narrow-screen controls to 44px targets and use the two-row pairing toolbar on phones to preserve device identity and pairing-code readability.
+- [x] Add visible keyboard focus, localized accessible progress and distinct saved/failed presentation without changing transfer logic.
+- [ ] Pass CI and visually review mobile, desktop, both themes and languages.
 - Review legacy automatic names separately; do not overwrite custom names without a defined migration rule.
 
 ## Stage 4 — release acceptance
