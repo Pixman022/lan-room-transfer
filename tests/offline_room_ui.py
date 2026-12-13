@@ -318,7 +318,7 @@ with sync_playwright() as playwright:
             exit_action = page.locator('.room-actions').bounding_box()
             assert heading and identity and code and exit_action
             assert abs(code['x'] + code['width'] / 2 - viewport_width / 2) <= 2
-            compact = viewport_width <= 370 or (viewport_width <= 860 and len(value) > 4)
+            compact = viewport_width <= 600 or (viewport_width <= 860 and len(value) > 4)
             if compact:
                 assert identity['x'] + identity['width'] <= exit_action['x'] + 1
                 assert abs(identity['y'] + identity['height']/2 - exit_action['y'] - exit_action['height']/2) <= 2
@@ -772,6 +772,13 @@ with sync_playwright() as playwright:
         }''')
         assert '传输中' in page.locator('#incoming-requests .job-row').first.inner_text()
         assert page.locator('#incoming-requests .job-row .progress > div').first.get_attribute('style') == 'width: 50%;'
+        progress = page.locator('#incoming-requests .job-row [role="progressbar"]').first
+        assert progress.get_attribute('aria-label') == '接收进度'
+        assert progress.get_attribute('aria-valuenow') == '50'
+        for icon_selector in ['#sent-files .file-icon', '#incoming-requests .file-icon']:
+            icons = page.locator(icon_selector)
+            assert icons.count() > 0
+            assert icons.evaluate_all("(nodes) => nodes.every(n => n.getAttribute('aria-hidden') === 'true' && n.querySelector('svg path') && getComputedStyle(n.querySelector('svg')).width === '20px')")
         assert '/s · 剩余约 ' in page.locator('#incoming-requests .job-row .transfer-rate').first.inner_text()
         assert page.locator('#incoming-requests .job-row .transfer-rate').count() == 1
         # A live language switch re-renders the UI, but never rewrites file
@@ -779,6 +786,7 @@ with sync_playwright() as playwright:
         snapshot = page.evaluate("JSON.stringify(window.__demo.state.jobs.map(j => [j.fileId,j.status,j.received]))")
         page.locator('#room-language').click()
         assert 'Receiving' in page.locator('#incoming-requests .job-row').first.inner_text()
+        assert page.locator('#incoming-requests .job-row [role="progressbar"]').first.get_attribute('aria-label') == 'Receive progress'
         assert '/s · About ' in page.locator('#incoming-requests .job-row .transfer-rate').first.inner_text()
         assert page.locator('#incoming-requests .job-row button').first.inner_text() == 'Cancel'
         assert page.locator('#sent-files .file-row button').first.inner_text() == 'Remove'
@@ -806,6 +814,13 @@ with sync_playwright() as playwright:
         save_link = page.locator('#incoming-requests a.download-link[download="Design.pdf"]')
         assert save_link.evaluate("node => getComputedStyle(node).backgroundColor") == page.locator('.primary').first.evaluate("node => getComputedStyle(node).backgroundColor")
         assert page.get_by_role('button', name='清理缓存', exact=True).evaluate("node => node.classList.contains('quiet-button')")
+        clear_button = page.get_by_role('button', name='清理缓存', exact=True)
+        assert abs(save_link.bounding_box()['height'] - clear_button.bounding_box()['height']) <= 1
+        assert save_link.bounding_box()['height'] >= (44 if width <= 600 else 36)
+        page.keyboard.press('Tab')
+        save_link.focus()
+        assert save_link.evaluate("node => node.matches(':focus-visible') && getComputedStyle(node).outlineStyle === 'solid'")
+        save_link.blur()
 
         # The next file can fail and expose Retry in its original row.
         page.evaluate('''() => {
@@ -818,6 +833,7 @@ with sync_playwright() as playwright:
         }''')
         retry = page.locator('#incoming-requests').get_by_role('button', name='重试', exact=True)
         assert retry.count() == 1
+        assert page.locator('#incoming-requests .transfer-status.failed').count() == 1
         # A failed record can be removed independently of a verified Blob.
         page.once('dialog', lambda dialog: dialog.dismiss())
         page.get_by_role('button', name='清除记录', exact=True).click()
@@ -849,20 +865,30 @@ with sync_playwright() as playwright:
         assert not errors, errors
         print(f'PASS: {label} room broadcast, late join sync, withdrawal, receive queue, rename, no overflow')
         page.close()
-    touch = browser.new_page(viewport={'width':390,'height':844}, is_mobile=True, has_touch=True)
-    touch.route('https://samewave.test/', lambda route: route.fulfill(status=200, content_type='text/html', body=html))
-    touch.route('https://samewave.test/api/**', lambda route: route.abort())
-    touch.goto('https://samewave.test/')
-    touch.evaluate("state.code = '5832'; showRoom(true); setRoomCodeDisplay('5832'); renderPeers()")
-    assert touch.evaluate("matchMedia('(hover:none) and (pointer:coarse)').matches")
-    assert touch.locator('#drop-zone strong').inner_text() == '选择文件'
-    assert touch.locator('#drop-zone .drop-detail').inner_text() == '可一次选择多个文件'
-    touch.locator('#room-language').click()
-    assert touch.locator('#drop-zone strong').inner_text() == 'Choose files'
-    assert touch.locator('#drop-zone .drop-detail').inner_text() == 'Select one or more files'
-    touch.locator('#room-theme').click()
-    assert touch.locator('#drop-zone strong').inner_text() == 'Choose files'
-    assert touch.evaluate('document.documentElement.scrollWidth <= innerWidth')
-    touch.screenshot(path=str(ROOT / 'docs' / 'room-touch-static.png'), full_page=True)
-    touch.close()
+    for touch_width in [320, 390]:
+        touch = browser.new_page(viewport={'width':touch_width,'height':844}, is_mobile=True, has_touch=True)
+        touch.route('https://samewave.test/', lambda route: route.fulfill(status=200, content_type='text/html', body=html))
+        touch.route('https://samewave.test/api/**', lambda route: route.abort())
+        touch.goto('https://samewave.test/')
+        assert touch.evaluate("matchMedia('(hover:none) and (pointer:coarse)').matches")
+        def assert_touch_controls(ids):
+            for control_id in ids:
+                bounds = touch.locator('#' + control_id).bounding_box()
+                assert bounds and bounds['width'] >= 44 and bounds['height'] >= 44, (touch_width, control_id, bounds)
+                assert bounds['x'] >= 0 and bounds['x'] + bounds['width'] <= touch_width + 1
+        assert_touch_controls(['home-help','home-language','home-theme','edit-home-device-name','regenerate-code'])
+        touch.evaluate("state.code = '5832'; showRoom(true); setRoomCodeDisplay('5832'); renderPeers()")
+        assert_touch_controls(['room-help','room-language','room-theme','edit-device-name','copy-room-link','leave-room','toggle-diagnostics'])
+        assert touch.locator('#drop-zone strong').inner_text() == '选择文件'
+        assert touch.locator('#drop-zone .drop-detail').inner_text() == '可一次选择多个文件'
+        touch.locator('#room-language').click()
+        assert touch.locator('#drop-zone strong').inner_text() == 'Choose files'
+        assert touch.locator('#drop-zone .drop-detail').inner_text() == 'Select one or more files'
+        touch.locator('#room-theme').click()
+        assert touch.locator('#drop-zone strong').inner_text() == 'Choose files'
+        assert_touch_controls(['room-help','room-language','room-theme','edit-device-name','copy-room-link','leave-room','toggle-diagnostics'])
+        touch.evaluate("setRoomCodeDisplay('WWWWWWWWWWWWWWWW')")
+        assert touch.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        touch.screenshot(path=str(ROOT / 'docs' / f'room-touch-{touch_width}-static.png'), full_page=True)
+        touch.close()
     browser.close()
