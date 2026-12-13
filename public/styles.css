@@ -493,7 +493,7 @@ html[data-home-theme="dark"] #room-screen #my-device-avatar,html[data-home-theme
   }
   #room-screen .room-heading:has(#room-name[data-long-code="true"]) .room-heading-copy {max-width:100%;}
 }
-@media(max-width:370px) {
+@media(max-width:600px) {
   #room-screen .room-heading {
     grid-template-columns:minmax(0,1fr) auto;
     grid-template-areas:"identity exit" "code code";
@@ -514,4 +514,42 @@ html[data-home-theme="dark"] #room-screen .device-status.ready {color:#9fd5bb;}
 @media(hover:none) and (pointer:coarse) {
   .drop-pointer-copy {display:none;}
   .drop-touch-copy {display:inline;}
+}
+
+
+/* Shared UI controls: consistent alignment, visible focus and roomy touch targets. */
+#room-screen .file-icon svg {width:20px;height:20px;display:block;}
+#room-screen .identity-copy .edit-name-button,
+#room-screen .room-title-line .copy-room-code {flex:0 0 36px;width:36px;height:36px;border-radius:50%;}
+#room-screen .identity-copy .edit-name-button svg,
+#room-screen .room-title-line .copy-room-code svg {width:18px;height:18px;}
+#room-screen .small-button,#room-screen .download-link {
+  display:inline-flex;align-items:center;justify-content:center;
+  min-height:36px;padding:8px 12px;font-size:12px;line-height:1.4;
+}
+#room-screen .job-actions {align-items:center;}
+#room-screen .transfer-status.failed,#room-screen .chip.failed {color:var(--danger);}
+#room-screen .transfer-status.saved,#room-screen .chip.ready {color:#24724f;}
+html[data-home-theme="dark"] #room-screen .transfer-status.saved,
+html[data-home-theme="dark"] #room-screen .chip.ready {color:#9fd5bb;}
+#room-screen button:focus-visible,#room-screen .download-link:focus-visible,
+.orbit-icon:focus-visible,.orbit-help:focus-visible,
+#edit-home-device-name:focus-visible,#regenerate-code:focus-visible {
+  outline:2px solid var(--home-ink);outline-offset:2px;
+}
+@media(max-width:760px) {
+  .orbit-icon,.orbit-help,#regenerate-code {width:44px;height:44px;}
+  .entry-device .edit-name-button {flex:0 0 44px;width:44px;height:44px;}
+}
+@media(max-width:600px),(hover:none) and (pointer:coarse) {
+  #room-screen .identity-copy .edit-name-button,
+  #room-screen .room-title-line .copy-room-code {flex:0 0 44px;width:44px;height:44px;}
+  #room-screen .room-actions .quiet-button,
+  #room-screen .small-button,#room-screen .download-link,
+  #room-screen .section-tools .text-button {min-height:44px;}
+  #room-screen .section-tools .text-button {min-width:44px;}
+}
+@media(max-width:480px) {
+  #room-screen .request .file-row {flex-wrap:wrap;}
+  #room-screen .request .file-row .job-actions {flex-basis:100%;max-width:100%;}
 }
