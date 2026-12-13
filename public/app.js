@@ -3505,6 +3505,22 @@ $('copy-diagnostics').addEventListener('click', async () => {
     } catch { notify('无法复制或下载，请截图诊断区域', 'error'); }
   }
 });
+// Presentation-only file icons, using the same rounded line style as the toolbar.
+function fileDirectionIcon(direction) {
+  const icon = elem('span', 'file-icon');
+  icon.setAttribute('aria-hidden', 'true');
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  for (const [name, value] of Object.entries({viewBox:'0 0 24 24', fill:'none', stroke:'currentColor', 'stroke-width':'1.8', 'stroke-linecap':'round', 'stroke-linejoin':'round'})) {
+    svg.setAttribute(name, value);
+  }
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z M14 2v6h6 ' +
+    (direction === 'up' ? 'M12 18v-6m-3 3 3-3 3 3' : 'M12 12v6m-3-3 3 3 3-3'));
+  svg.append(path);
+  icon.append(svg);
+  return icon;
+}
 function renderSentFiles() {
   scheduleRoomView();
   const container = $('sent-files');
@@ -3515,7 +3531,7 @@ function renderSentFiles() {
   const present = roomPresenceConfirmed();
   for (const file of shared.slice().reverse()) {
     const line = elem('div', 'file-row');
-    line.append(elem('span', 'file-icon', '↑'));
+    line.append(fileDirectionIcon('up'));
     const info = elem('div', 'item-info');
     const count = [...state.peers.values()].filter(peer => peer.ready).length;
     info.append(elem('strong', '', file.name), elem('span', '', `${humanSize(file.size)} · ${uiText('已分享')} · ${!present ? uiText('等待配对连接') : count ? tr(`可供 ${count} 台设备接收`, `Available to ${count} device(s)`) : uiText('等待设备直连')}`));
@@ -3539,14 +3555,21 @@ function renderRoomFiles() {
 
   function appendFileRow(container, file, offer, job) {
     const row = elem('div', job ? 'file-row job-row' : 'file-row');
-    row.append(elem('div', 'file-icon', job ? '↓' : '↧'));
+    row.append(fileDirectionIcon('down'));
     const info = elem('div', 'item-info');
     info.append(elem('strong', '', file.name));
     if (job) {
-      info.append(elem('span', '', `${uiText(job.status)} · ${humanSize(job.received)} / ${humanSize(job.size)}`));
+      const tone = job.status.startsWith('失败') ? ' failed' : job.streamSaved ? ' saved' : '';
+      info.append(elem('span', 'transfer-status' + tone, `${uiText(job.status)} · ${humanSize(job.received)} / ${humanSize(job.size)}`));
       const progress = elem('div', 'progress');
+      const percent = job.size ? Math.min(100, job.received / job.size * 100) : (job.url || job.streamSaved ? 100 : 0);
+      progress.setAttribute('role', 'progressbar');
+      progress.setAttribute('aria-label', tr('接收进度', 'Receive progress'));
+      progress.setAttribute('aria-valuemin', '0');
+      progress.setAttribute('aria-valuemax', '100');
+      progress.setAttribute('aria-valuenow', String(Math.round(percent)));
       const bar = elem('div');
-      bar.style.width = `${job.size ? Math.min(100, job.received / job.size * 100) : (job.url || job.streamSaved ? 100 : 0)}%`;
+      bar.style.width = `${percent}%`;
       progress.append(bar);
       info.append(progress);
       if (showsReceiveRate(job)) {
@@ -3604,7 +3627,7 @@ function renderRoomFiles() {
         button.disabled = mirrorActionsUnavailable();
       }
     } else if (!job) {
-      actions.append(elem('span', file.status === 'complete' ? 'chip ready' : 'chip',
+      actions.append(elem('span', file.status === 'complete' ? 'chip ready' : file.status === 'failed' ? 'chip failed' : 'chip',
         uiText(({ queued: '已加入队列', complete: '已接收', failed: '接收失败' })[file.status] || file.status)));
     }
     if (job && canClearReceiveRecord(job)) {
