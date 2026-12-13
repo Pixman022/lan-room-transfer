@@ -547,6 +547,7 @@ html[data-home-theme="dark"] #room-screen .chip.ready {color:#9fd5bb;}
   #room-screen .room-actions .quiet-button,
   #room-screen .small-button,#room-screen .download-link,
   #room-screen .section-tools .text-button {min-height:44px;}
+  #room-screen .room-actions .quiet-button,
   #room-screen .section-tools .text-button {min-width:44px;}
 }
 @media(max-width:480px) {
