@@ -107,6 +107,7 @@ function harness({debug = false, realRoutePolicy = false, realChecksum = false, 
     document: {
       getElementById: element,
       createElement: tag => element(Symbol(tag)),
+      createElementNS(namespace, tag) { const node = this.createElement(tag); node.namespaceURI = namespace; return node; },
       createTextNode: value => ({textContent: value}),
     },
     sessionStorage,
@@ -2512,7 +2513,7 @@ test('room file rows merge receive, transfer progress and saved download without
   root.children = [];
   root.replaceChildren = (...nodes) => { root.children = [...nodes]; };
   root.append = (...nodes) => { root.children.push(...nodes); };
-  t.run("document.createElement = tag => ({tag,children:[],style:{},className:'',textContent:'',append(...nodes){this.children.push(...nodes)},replaceChildren(...nodes){this.children=[...nodes]},addEventListener(){}})");
+  t.run("document.createElement = tag => ({tag,children:[],style:{},className:'',textContent:'',attributes:{},setAttribute(name,value){this.attributes[name]=String(value)},append(...nodes){this.children.push(...nodes)},replaceChildren(...nodes){this.children=[...nodes]},addEventListener(){}})");
   t.state.peers.set('p', {id:'p',name:'Peer One',ready:true});
   const offer={peerId:'p',offerId:'o',files:[{id:'f',name:'payload.bin',size:100,status:'pending'}]};
   t.state.offers.set('p:o', offer);
@@ -2525,6 +2526,9 @@ test('room file rows merge receive, transfer progress and saved download without
     const action = row?.children[2]?.children[0];
     return {groups:groups.length,rows:rows.length,name:info?.children[0]?.textContent,
       state:info?.children[1]?.textContent,progress:info?.children[2]?.children[0]?.style.width,
+      progressAttributes:info?.children[2]?.attributes,
+      iconNamespace:row?.children[0]?.children[0]?.namespaceURI,
+      iconHidden:row?.children[0]?.attributes?.['aria-hidden'],
       action:action?.textContent,download:action?.download,
       zeroByteNotice:info?.children.some(node=>node.textContent?.includes('空文件（0 B）'))};
   };
@@ -2532,6 +2536,8 @@ test('room file rows merge receive, transfer progress and saved download without
   assert.equal(view().groups, 1);
   assert.equal(view().rows, 1);
   assert.equal(view().name, 'payload.bin');
+  assert.equal(view().iconNamespace, 'http://www.w3.org/2000/svg');
+  assert.equal(view().iconHidden, 'true');
   assert.equal(view().action, '接收');
 
   offer.files[0].status='queued';
@@ -2541,6 +2547,8 @@ test('room file rows merge receive, transfer progress and saved download without
   t.run('renderRoomFiles()');
   assert.equal(view().rows, 1);
   assert.equal(view().progress, '50%');
+  assert.equal(view().progressAttributes.role, 'progressbar');
+  assert.equal(view().progressAttributes['aria-valuenow'], '50');
   assert.equal(view().action, '取消');
 
   job.received=100; job.status='校验通过，点击保存'; job.url='blob:saved';
