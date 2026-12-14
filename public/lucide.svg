@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg">
+  <!-- Lucide 1.91.0: https://github.com/lucide-icons/lucide/tree/1.91.0/icons
+       Official geometry, unmodified. License: lucide-LICENSE.txt. -->
+  <!-- circle-question-mark: upstream blob eeb07ef84d122f97a1a2a1023685b93be6c52db2 -->
+  <symbol id="circle-question-mark" viewBox="0 0 24 24">
+    <circle cx="12" cy="12" r="10" />
+    <path d="M9 9.5a3 2.5 0 0 1 6 0c0 2-2 2-3 3.5" />
+    <path d="M12 17h.01" />
+  </symbol>
+  <!-- globe: upstream blob 53c80ee35dd294b0193642f0731010e033ba0618 -->
+  <symbol id="globe" viewBox="0 0 24 24">
+    <circle cx="12" cy="12" r="10" />
+    <path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" />
+    <path d="M2 12h20" />
+  </symbol>
+  <!-- moon: upstream blob 3c4bc3110eb5f7d4caababf5da4ad51af1145a5b -->
+  <symbol id="moon" viewBox="0 0 24 24">
+    <path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401" />
+  </symbol>
+  <!-- sun: upstream blob 3ecadd68c530e3124e6378f32954c27659b79c11 -->
+  <symbol id="sun" viewBox="0 0 24 24">
+    <circle cx="12" cy="12" r="4" />
+    <path d="M12 2v2" />
+    <path d="M12 20v2" />
+    <path d="m4.93 4.93 1.41 1.41" />
+    <path d="m17.66 17.66 1.41 1.41" />
+    <path d="M2 12h2" />
+    <path d="M20 12h2" />
+    <path d="m6.34 17.66-1.41 1.41" />
+    <path d="m19.07 4.93-1.41 1.41" />
+  </symbol>
+  <!-- pencil-line: upstream blob c30c8510846ef45b4bfdc04f1827452410d9c27d -->
+  <symbol id="pencil-line" viewBox="0 0 24 24">
+    <path d="M13 21h8" />
+    <path d="m15 5 4 4" />
+    <path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z" />
+  </symbol>
+  <!-- refresh-cw: upstream blob c27b3a9677e35fb2353167b01553d3d4cc4e3091 -->
+  <symbol id="refresh-cw" viewBox="0 0 24 24">
+    <path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" />
+    <path d="M21 3v5h-5" />
+    <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" />
+    <path d="M8 16H3v5" />
+  </symbol>
+  <!-- link: upstream blob b002dd7b0a89d6dcbdecb2eb96c31cea38cc1df7 -->
+  <symbol id="link" viewBox="0 0 24 24">
+    <path d="m11 6 1.5-1.5a5 5 0 0 1 8.415 3.51A5 5 0 0 1 19.5 11.5L18 13" />
+    <path d="m13 18-1.5 1.5a5 5 0 0 1-8.415-3.51A5 5 0 0 1 4.5 12.5L6 11" />
+    <path d="m9 15 6-6" />
+  </symbol>
+  <!-- upload: upstream blob ce355073f92b8947dd9e439c6ff67e6a13b837ae -->
+  <symbol id="upload" viewBox="0 0 24 24">
+    <path d="M12 3v12" />
+    <path d="m17 8-5-5-5 5" />
+    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+  </symbol>
+  <!-- x: upstream blob e31794349d3eecea1b3ae8e974b68bb8f4becda7 -->
+  <symbol id="x" viewBox="0 0 24 24">
+    <path d="M18 6 6 18" />
+    <path d="m6 6 12 12" />
+  </symbol>
+  <!-- triangle-exclamation-point: upstream blob 3232fb062dc26463279016cd7483677de9ef9bbd -->
+  <symbol id="triangle-exclamation-point" viewBox="0 0 24 24">
+    <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" />
+    <path d="M12 9v4" />
+    <path d="M12 17h.01" />
+  </symbol>
+  <!-- check: upstream blob 5abe1527434e7b251bde0661f99af96178976d8c -->
+  <symbol id="check" viewBox="0 0 24 24">
+    <path d="M20 6 9 17l-5-5" />
+  </symbol>
+  <!-- info: upstream blob 2a46eac2b55a1ead226035d1efa8721f6f08bd17 -->
+  <symbol id="info" viewBox="0 0 24 24">
+    <circle cx="12" cy="12" r="10" />
+    <path d="M12 16v-4" />
+    <path d="M12 8h.01" />
+  </symbol>
+  <!-- circle-x: upstream blob e210b2d10168c3b8b8ab6ac33cdb75e3cf88322d -->
+  <symbol id="circle-x" viewBox="0 0 24 24">
+    <circle cx="12" cy="12" r="10" />
+    <path d="m15 9-6 6" />
+    <path d="m9 9 6 6" />
+  </symbol>
+  <!-- file-up: upstream blob d8d5bc8c36ac07d87555556e2acc44efa2a630fd -->
+  <symbol id="file-up" viewBox="0 0 24 24">
+    <path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z" />
+    <path d="M14 2v5a1 1 0 0 0 1 1h5" />
+    <path d="M12 12v6" />
+    <path d="m15 15-3-3-3 3" />
+  </symbol>
+  <!-- file-down: upstream blob b20ab6a760aa32197f2f4a04851a0dc02ec6fc00 -->
+  <symbol id="file-down" viewBox="0 0 24 24">
+    <path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z" />
+    <path d="M14 2v5a1 1 0 0 0 1 1h5" />
+    <path d="M12 18v-6" />
+    <path d="m9 15 3 3 3-3" />
+  </symbol>
+  <!-- loader-circle: upstream blob cc065ca41b26aadf640ed2bbd9828f72796a9332 -->
+  <symbol id="loader-circle" viewBox="0 0 24 24">
+    <path d="M21 12a9 9 0 1 1-6.219-8.56" />
+  </symbol>
+</svg>

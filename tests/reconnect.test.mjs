@@ -2626,6 +2626,30 @@ test('top status dot distinguishes offline, room-only, partial, waiting and full
   assert.equal(status.textContent, '等待其他设备');
 });
 
+test('functional icons use only the pinned local Lucide sprite', () => {
+  const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+  const sprite = readFileSync(new URL('../public/lucide.svg', import.meta.url), 'utf8');
+  const ids = new Set([...sprite.matchAll(/<symbol id="([^"]+)"/g)].map(m=>m[1]));
+  assert.equal(ids.size,16);
+  assert.match(sprite,/Lucide 1\.91\.0/);
+  for (const svg of html.matchAll(/<svg\b[^>]*>[\s\S]*?<\/svg>/g)) {
+    if (/class="(?:orbit-brand-mark|home-stars)"/.test(svg[0])) continue;
+    const name = svg[0].match(/data-lucide="([^"]+)"/)?.[1];
+    assert.ok(ids.has(name), 'all functional static SVGs must reference official icons');
+    assert.ok(svg[0].includes('href="/static/lucide.svg#' + name + '"'));
+    assert.doesNotMatch(svg[0], /<(?:path|circle|rect|line|polyline)\b/);
+  }
+  const t = harness();
+  t.run("document.createElement = tag => ({tag,children:[],attributes:{},className:'',setAttribute(name,value){this.attributes[name]=String(value)},append(...nodes){this.children.push(...nodes)},replaceChildren(...nodes){this.children=[...nodes]}})");
+  for(const name of ['file-up','file-down','check','info','circle-x','triangle-exclamation-point']){
+    const icon = t.run("lucideIcon(" + JSON.stringify(name) + ")");
+    assert.equal(icon.attributes['data-lucide'],name);
+    assert.equal(icon.attributes['aria-hidden'],'true');
+    assert.equal(icon.children[0].attributes.href,'/static/lucide.svg#'+name);
+    assert.ok(ids.has(name));
+  }
+});
+
 test('room file rows merge receive, transfer progress and saved download without duplicates', () => {
   const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
   assert.match(html, /id="incoming-requests"/);

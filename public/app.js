@@ -956,7 +956,8 @@ function showToast(message, tone = 'success') {
   const toast = $('toast');
   toast.dataset.tone = tone;
   toast.setAttribute('aria-live', tone === 'error' ? 'assertive' : 'polite');
-  $('toast-icon').textContent = tone === 'success' ? '✓' : tone === 'info' ? 'i' : '!';
+  $('toast-icon').replaceChildren(lucideIcon(tone === 'success' ? 'check' :
+    tone === 'info' ? 'info' : tone === 'error' ? 'circle-x' : 'triangle-exclamation-point', 16));
   $('toast-message').textContent = uiText(lastToastText);
   toast.hidden = false;
   toastTimer = setTimeout(() => {
@@ -3557,20 +3558,24 @@ $('copy-diagnostics').addEventListener('click', async () => {
     } catch { notify('无法复制或下载，请截图诊断区域', 'error'); }
   }
 });
-// Presentation-only file icons, using the same rounded line style as the toolbar.
+// All functional icons reference the locally vendored official Lucide sprite.
+function lucideIcon(name, size = 24) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  for (const [key, value] of Object.entries({'data-lucide':name, width:String(size), height:String(size),
+    viewBox:'0 0 24 24', fill:'none', stroke:'currentColor', 'stroke-width':'2',
+    'stroke-linecap':'round', 'stroke-linejoin':'round', 'aria-hidden':'true'})) {
+    svg.setAttribute(key, value);
+  }
+  const use = document.createElementNS(ns, 'use');
+  use.setAttribute('href', '/static/lucide.svg#' + name);
+  svg.append(use);
+  return svg;
+}
 function fileDirectionIcon(direction) {
   const icon = elem('span', 'file-icon');
   icon.setAttribute('aria-hidden', 'true');
-  const ns = 'http://www.w3.org/2000/svg';
-  const svg = document.createElementNS(ns, 'svg');
-  for (const [name, value] of Object.entries({viewBox:'0 0 24 24', fill:'none', stroke:'currentColor', 'stroke-width':'1.8', 'stroke-linecap':'round', 'stroke-linejoin':'round'})) {
-    svg.setAttribute(name, value);
-  }
-  const path = document.createElementNS(ns, 'path');
-  path.setAttribute('d', 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z M14 2v6h6 ' +
-    (direction === 'up' ? 'M12 18v-6m-3 3 3-3 3 3' : 'M12 12v6m-3-3 3 3 3-3'));
-  svg.append(path);
-  icon.append(svg);
+  icon.append(lucideIcon(direction === 'up' ? 'file-up' : 'file-down', 20));
   return icon;
 }
 function renderSentFiles() {
