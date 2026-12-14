@@ -2100,7 +2100,11 @@ async function requireTransferPath(peer, token, phase) {
   const safeKinds = new Set(['mdns', 'hidden', 'redacted', 'private-ipv4']);
   let code = 'stats-error';
   let proofRequested = false;
-  for (let retry = 0; retry < 3; retry += 1) {
+  // Normally allow two paused rechecks. A fully masked, attested and
+  // nominated selected host/prflx pair still in progress gets a longer
+  // settling window (at most eight 250 ms waits). Approval still requires
+  // a fresh succeeded pair; this is not permission to send on old evidence.
+  for (let retry = 0; retry <= 8; retry += 1) {
     if (token.cancelled) return false;
     if (!peer.ready || peer.channel?.readyState !== 'open' ||
         peer.pc.connectionState !== 'connected' ||
@@ -2133,7 +2137,12 @@ async function requireTransferPath(peer, token, phase) {
     if (safeReflexive && !proofRequested && !peer.remoteHostPairVerified) {
       proofRequested = sendPeer(peer, { kind: 'route-proof-request' });
     }
-    if ((!transient.has(code) && !safeReflexive) || retry === 2) break;
+    const settlingAttestedPair = safeReflexive && evidence.pairState === 'in-progress' &&
+      evidence.nominated === 'yes' && evidence.selectedByTransport &&
+      evidence.remoteReady && evidence.remoteHostPairVerified && evidence.channelOpen &&
+      ['mdns', 'hidden', 'redacted'].includes(evidence.localAddressKind) &&
+      ['mdns', 'hidden', 'redacted'].includes(evidence.remoteAddressKind);
+    if ((!transient.has(code) && !safeReflexive) || retry >= (settlingAttestedPair ? 8 : 2)) break;
     countTransfer(peer, 'route-check-retried');
     await new Promise(resolve => setTimeout(resolve, 250));
   }
@@ -3154,6 +3163,9 @@ function receiveFailureCode(job) {
   if (status.includes('传输停滞超时')) return 'transfer-timeout';
   if (status.includes('等待发送端超时')) return 'sender-timeout';
   if (status.includes('上一笔传输尚未结束')) return 'sender-busy';
+  if (status.startsWith('失败：文件启动前路径检查失败（') ||
+      status.startsWith('失败：传输途中路径检查失败（')) return 'path-check-failed';
+  if (status === '失败：设备直连状态已改变，已停止发送') return 'transport-interrupted';
   return 'other-failure';
 }
 function receiveJobOutcome(job) {
