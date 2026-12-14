@@ -9,6 +9,8 @@ import { generateRandomRoomCode, normalizeRoomCode, createRoomShareLink, parseRo
 // Advisory only: the receiver still buffers complete files in browser memory.
 const LARGE_FILE_WARNING_BYTES = 32 * 1024 * 1024;
 const CHUNK_SIZE = 16 * 1024;
+const ORDINARY_SEND_BUFFER_MAX = 512 * 1024;
+const ORDINARY_SEND_BUFFER_LOW = 384 * 1024;
 const MAX_FILES = 20;
 const PEER_CONNECT_TIMEOUT_MS = 15000;
 const PEER_PRIMARY_ATTEMPTS = 2;
@@ -831,6 +833,22 @@ const RECEIVE_RATE_SAMPLE_MS = 500;
 const RECEIVE_RATE_STALL_MS = 2500;
 const receiveRateMeters = new WeakMap();
 let receiveRateTimer = null, receiveRateLabel = null;
+// Accepted bytes, checksum and the watchdog still update on every frame.
+// Bound only ordinary progress presentation; state transitions render immediately.
+const RECEIVE_PROGRESS_RENDER_MS = 100;
+let receiveProgressRenderTimer = null, lastReceiveRenderAt = -Infinity;
+function renderReceiveProgress(job) {
+  const remaining = RECEIVE_PROGRESS_RENDER_MS - (performance.now() - lastReceiveRenderAt);
+  if (remaining <= 0) {
+    renderRoomFiles();
+    return;
+  }
+  if (receiveProgressRenderTimer !== null) return;
+  receiveProgressRenderTimer = setTimeout(() => {
+    receiveProgressRenderTimer = null;
+    if (state.active === job && job.status === '传输中' && !job.cancelled) renderRoomFiles();
+  }, Math.ceil(remaining));
+}
 
 function resetReceiveRate(job, now = performance.now()) {
   receiveRateMeters.set(job, {sampleAt:now, sampleBytes:job.received,
@@ -1774,7 +1792,9 @@ function attachChannel(peer, channel) {
   peer.streamChannelId = crypto.randomUUID();
   peer.nextReceiveAttempt = 0;
   channel.binaryType = 'arraybuffer';
-  channel.bufferedAmountLowThreshold = 128 * 1024;
+  // Wake the ordinary sender as soon as there is useful buffer headroom.
+  // The QA streaming window and its polling remain unchanged.
+  channel.bufferedAmountLowThreshold = ORDINARY_SEND_BUFFER_LOW;
   channel.onmessage = event => {
     if (state.peers.get(peer.id) === peer && peer.channel === channel) receiveChannel(peer, event.data);
   };
@@ -2094,7 +2114,7 @@ function handleBinary(peer, data) {
   job.received += data.byteLength;
   if (!job.cancelled && data.byteLength > 0) recordReceiveProgress(job);
   armJobTimer(job, TRANSFER_IDLE_MS, '传输停滞超时');
-  renderRoomFiles();
+  renderReceiveProgress(job);
 }
 
 // During a transfer, a browser can briefly omit its selected ICE pair from
@@ -2234,9 +2254,21 @@ async function startSendingFile(peer, request) {
         // Other control packets may have used buffer space while reading.
         if (await waitForStreamCapacity(length) && !await requireTransferPath(peer, token, '传输途中')) break;
       }
-      while (!stream && peer.channel.bufferedAmount > 512 * 1024 && !token.cancelled) {
-        if (peer.channel.readyState !== 'open') throw new Error('连接断开');
-        await new Promise(resolve => setTimeout(resolve, 45));
+      while (!stream && channel.bufferedAmount + length > ORDINARY_SEND_BUFFER_MAX && !token.cancelled) {
+        if (!isCurrentSend()) throw new Error('设备直连状态已改变，已停止发送');
+        // Refill promptly on the native low-water event instead of always
+        // sleeping 45 ms. The bounded fallback also covers missed events,
+        // cancellation and browsers which do not expose EventTarget here.
+        await new Promise(resolve => {
+          const wake = () => {
+            clearTimeout(timer);
+            channel.removeEventListener?.('bufferedamountlow', wake);
+            resolve();
+          };
+          const timer = setTimeout(wake, 45);
+          if (typeof channel.removeEventListener === 'function')
+            channel.addEventListener?.('bufferedamountlow', wake);
+        });
       }
       if (token.cancelled) break;
       if (!isCurrentSend()) throw new Error('设备直连状态已改变，已停止发送');
@@ -3563,6 +3595,9 @@ function renderSentFiles() {
   }
 }
 function renderRoomFiles() {
+  if (receiveProgressRenderTimer !== null) clearTimeout(receiveProgressRenderTimer);
+  receiveProgressRenderTimer = null;
+  lastReceiveRenderAt = performance.now();
   scheduleRoomView();
   receiveRateLabel = null;
   const root = $('incoming-requests');

@@ -150,8 +150,9 @@ function harness({debug = false, realRoutePolicy = false, realChecksum = false, 
   vm.runInContext(appSource, context, {filename:'app.js'});
   const run = expression => vm.runInContext(expression, context);
   return {state: run('state'), run, timers, intervals, elements, FakeWebSocket, FakeRTCPeerConnection, debugMessages, savedBlobs, revokedUrls,
-    // Keep controller timing assertions independent of presentation-only toasts.
-    get transportTimers() { return new Map([...timers].filter(([id]) => id !== run('toastTimer'))); },
+    // Keep controller timing assertions independent of presentation-only timers.
+    get transportTimers() { return new Map([...timers].filter(([id]) =>
+      id !== run('toastTimer') && id !== run('receiveProgressRenderTimer'))); },
   };
 }
 const join = async (t, socket, generation='gen-1') => {
@@ -4014,6 +4015,54 @@ test('real ordinary receive counts accepted bytes and idle tick updates only rat
   assert.equal(t.run('receiveRateTimer'),null);
   assert.equal(t.intervals.has(interval),false);
   assert.equal(t.run('roomViewSnapshot().jobs[0].transferRate'),undefined);
+});
+
+test('ordinary binary progress coalesces burst renders and terminal state cancels trailing render', async()=>{
+  const t=await linkedFilePeers({captureBinary:false,compactDom:true});
+  t.receiver.run("window.rateClock=0;performance={now:()=>window.rateClock};window.renderCount=0;window.originalRender=renderRoomFiles;renderRoomFiles=()=>{window.renderCount++;window.originalRender();}");
+  const payload=new Blob([new Uint8Array(16*16384).fill(52)]);
+  t.sender.state.outbound.set('offer-progress',new Map([['f',payload]]));
+  t.receiver.state.offers.set('sender:offer-progress',{peerId:'sender',offerId:'offer-progress',files:[{id:'f',name:'progress.bin',size:payload.size,status:'pending'}]});
+  t.receiver.run("acceptFile(state.offers.get('sender:offer-progress'),state.offers.get('sender:offer-progress').files[0])");
+  await flushUntil(()=>t.receiver.state.jobs[0].status==='校验通过，点击保存');
+  assert.equal(t.receiver.state.jobs[0].received,payload.size);
+  assert.ok(t.receiver.run('window.renderCount')<12,'16 frames in one UI interval must not rebuild 16 file lists');
+  assert.equal(t.receiver.run('receiveProgressRenderTimer'),null);
+  assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(payload));
+});
+
+test('ordinary sender wakes on low buffer event and cleans up its polling fallback', async()=>{
+  const t=await linkedFilePeers({realRoutePolicy:true});
+  t.a.pc.getStats=async()=>goodPathStats();
+  const channel=t.a.channel;
+  const listeners=new Set();
+  channel.addEventListener=(type,fn)=>{if(type==='bufferedamountlow')listeners.add(fn);};
+  channel.removeEventListener=(type,fn)=>{if(type==='bufferedamountlow')listeners.delete(fn);};
+  channel.bufferedAmount=512*1024;
+  const original=offerLargeFile(t);
+  await flushUntil(()=>listeners.size===1);
+  assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,0);
+  assert.equal(channel.bufferedAmountLowThreshold,384*1024);
+  assert.ok([...t.sender.transportTimers.values()].some(timer=>timer.ms===45));
+  channel.bufferedAmount=0;
+  for(const wake of [...listeners])wake();
+  await flushUntil(()=>t.receiver.state.jobs[0].status==='校验通过，点击保存');
+  assert.equal(listeners.size,0);
+  assert.ok(![...t.sender.transportTimers.values()].some(timer=>timer.ms===45));
+  assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(original));
+});
+
+test('ordinary sender has timer fallback if low buffer event is not delivered', async()=>{
+  const t=await linkedFilePeers();
+  t.a.channel.bufferedAmount=512*1024;
+  const original=offerLargeFile(t);
+  await flushUntil(()=>[...t.sender.transportTimers.values()].some(timer=>timer.ms===45));
+  assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,0);
+  t.a.channel.bufferedAmount=0;
+  const [id,timer]=[...t.sender.transportTimers.entries()].find(([,timer])=>timer.ms===45);
+  t.sender.timers.delete(id);timer.cb();
+  await flushUntil(()=>t.receiver.state.jobs[0].status==='校验通过，点击保存');
+  assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(original));
 });
 
 test('stream progress measures completed writes, never buffered frames',async()=>{
