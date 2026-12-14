@@ -699,9 +699,9 @@ function goodPathStats(remoteType='host') {
     ['remote',{type:'remote-candidate',candidateType:remoteType,address:'192.168.15.5'}],
   ]);
 }
-function routeTimer(t) {
-  const found=[...t.sender.transportTimers.entries()].find(([, timer])=>timer.ms===250);
-  assert.ok(found,'expected 250 ms fail-closed route recheck wait');
+function routeTimer(t, delay=250) {
+  const found=[...t.sender.transportTimers.entries()].find(([, timer])=>timer.ms===delay);
+  assert.ok(found,`expected ${delay} ms fail-closed route recheck wait`);
   const [id, timer]=found;
   t.sender.timers.delete(id);
   timer.cb();
@@ -722,17 +722,62 @@ test('a missing selected-pair getStats sample pauses file bytes, then recovers s
   let checks=0;
   t.a.pc.getStats=async()=>++checks===3?new Map():goodPathStats();
   const original=offerLargeFile(t);
-  await flushUntil(()=>[...t.sender.transportTimers.values()].some(x=>x.ms===250));
+  await flushUntil(()=>[...t.sender.transportTimers.values()].some(x=>x.ms===25));
   assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,16,
     'file bytes must pause at the failed checkpoint');
   // The linked fake DataChannel delivers events on the next event-loop turn.
   await flushUntil(()=>t.receiver.state.jobs[0].status==='传输中');
-  routeTimer(t);
+  routeTimer(t,25);
   await flushUntil(()=>t.receiver.state.jobs[0].status==='校验通过，点击保存');
   assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(original));
   assert.equal(t.sender.run('diagnosticsSnapshot().peers[0].transfer.pathRechecksRetried'),1);
   assert.equal(t.sender.run('diagnosticsSnapshot().peers[0].transfer.pathRechecksRecovered'),1);
   assert.equal(t.sender.run('diagnosticsSnapshot().peers[0].transfer.pathRechecksFailed'),0);
+  assert.equal(t.sender.run('diagnosticsSnapshot().peers[0].transfer.pathRecheckScheduledMs'),25);
+});
+
+test('intermittent missing selection records can recover quickly or beyond the old retry limit', async()=>{
+  const t=await linkedFilePeers({realRoutePolicy:true});
+  let checks=0;
+  t.a.pc.getStats=async()=>{
+    checks++;
+    if(checks>=3 && checks<=7) {
+      const report=attestedReflexiveStats();
+      report.get('transport').selectedCandidatePairId='missing-record';
+      return report;
+    }
+    return goodPathStats();
+  };
+  const original=offerLargeFile(t);
+  for(const delay of [25,75,150,250,250]){
+    await flushUntil(()=>[...t.sender.transportTimers.values()].some(timer=>timer.ms===delay));
+    assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,16);
+    routeTimer(t,delay);
+  }
+  await flushUntil(()=>t.receiver.state.jobs[0].status==='校验通过，点击保存');
+  assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(original));
+  const diag=t.sender.run('diagnosticsSnapshot().peers[0].transfer');
+  assert.equal(diag.pathRechecksRetried,5);
+  assert.equal(diag.pathRecheckScheduledMs,750);
+  assert.equal(diag.pathRechecksRecovered,1);
+  assert.equal(diag.lastPathRecheckEvidence.kind,'selected-record-missing');
+});
+
+test('unsafe path discovered after missing selection aborts without sending extra bytes',async()=>{
+  const t=await linkedFilePeers({realRoutePolicy:true});
+  let checks=0;
+  t.a.pc.getStats=async()=>{
+    checks++;
+    return checks<=2?goodPathStats():checks===3?new Map():goodPathStats('relay');
+  };
+  offerLargeFile(t);
+  await flushUntil(()=>[...t.sender.transportTimers.values()].some(timer=>timer.ms===25));
+  routeTimer(t,25);
+  await flushUntil(()=>t.receiver.state.jobs[0].status.includes('传输途中路径检查失败'));
+  assert.match(t.receiver.state.jobs[0].status,/non-host/);
+  assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,16);
+  assert.equal(t.receiver.savedBlobs.length,0);
+  assert.equal(t.sender.run('diagnosticsSnapshot().peers[0].transfer.pathRechecksRetried'),1);
 });
 
 test('an unsafe selected candidate immediately stops transfer without retrying or sending more bytes', async () => {
@@ -750,30 +795,31 @@ test('an unsafe selected candidate immediately stops transfer without retrying o
   assert.equal(t.sender.run('diagnosticsSnapshot().peers[0].transfer.pathRechecksFailed'),1);
 });
 
-test('persistent absent ICE statistics fail closed after only two paused rechecks', async () => {
+test('persistent absent ICE statistics fail closed after a bounded adaptive pause', async () => {
   const t=await linkedFilePeers({realRoutePolicy:true});
   let checks=0;
   t.a.pc.getStats=async()=>++checks>=3?new Map():goodPathStats();
   offerLargeFile(t);
-  await flushUntil(()=>[...t.sender.transportTimers.values()].some(x=>x.ms===250));
-  assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,16);
-  routeTimer(t);
-  await flushUntil(()=>[...t.sender.transportTimers.values()].some(x=>x.ms===250));
-  assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,16);
-  routeTimer(t);
+  for (const delay of [25,75,150,250,250,250,500,500]) {
+    await flushUntil(()=>[...t.sender.transportTimers.values()].some(x=>x.ms===delay));
+    assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,16);
+    routeTimer(t,delay);
+  }
   await flushUntil(()=>t.receiver.state.jobs[0].status.includes('传输途中路径检查失败'));
   assert.match(t.receiver.state.jobs[0].status,/pair-unavailable/);
   assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,16);
   assert.equal(t.receiver.savedBlobs.length,0);
   const diag=t.sender.run('diagnosticsSnapshot().peers[0].transfer');
-  assert.equal(diag.pathRechecksRetried,2);
+  assert.equal(diag.pathRechecksRetried,8);
+  assert.equal(diag.pathRecheckScheduledMs,2000);
   assert.equal(diag.pathRechecksRecovered,0);
   assert.equal(diag.pathRechecksFailed,1);
   assert.equal(diag.lastPathRecheckCode,'pair-unavailable');
   const retained = diag.lastFailedPath;
   assert.equal(retained.attempt, t.a.attempt);
   assert.equal(retained.code, 'pair-unavailable');
-  assert.equal(retained.evidence, null);
+  assert.equal(retained.evidence.kind, 'selection-not-reported');
+  assert.equal(retained.evidence.candidatePairs, 0);
   // The next ICE object resets current counters, but the last failure
   // remains available to ordinary diagnostics for the same generation.
   await t.sender.run('createPeer("receiver","Phone",true,"receiver-generation",4,true)');
@@ -1179,6 +1225,41 @@ test('a retry before the sender completes its previous file gets an explicit bus
   assert.match(JSON.parse(t.senderMessages.find(x=>typeof x==='string' &&
     JSON.parse(x).kind==='file-error')).message,/上一笔传输尚未结束/);
 });
+test('distinct ordinary files cannot interleave on one outgoing channel', async()=>{
+  const t=await linkedFilePeers();
+  let release;
+  const first={size:5,slice(){return {arrayBuffer:()=>new Promise(resolve=>{release=resolve;})};}};
+  const second=new Blob(['world']);
+  t.sender.state.outbound.set('offer-a',new Map([['f1',first],['f2',second]]));
+  t.b.channel.send(JSON.stringify({kind:'request-file',offerId:'offer-a',fileId:'f1'}));
+  await flushUntil(()=>typeof release==='function');
+  t.b.channel.send(JSON.stringify({kind:'request-file',offerId:'offer-a',fileId:'f2'}));
+  await flushUntil(()=>t.senderMessages.some(x=>typeof x==='string' && JSON.parse(x).kind==='file-error'));
+  const controls=t.senderMessages.filter(x=>typeof x==='string').map(JSON.parse);
+  assert.equal(controls.filter(x=>x.kind==='file-start').length,1);
+  assert.equal(controls.find(x=>x.kind==='file-error').fileId,'f2');
+  assert.match(controls.find(x=>x.kind==='file-error').message,/上一笔传输尚未结束/);
+  assert.equal(t.a.sending.size,1);
+  t.a.sending.get('f1').cancel();
+  release(new Uint8Array(5).buffer);
+  await flushUntil(()=>t.a.sending.size===0);
+  assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,0);
+});
+
+test('ignored ordinary frames are classified without revealing file metadata',async()=>{
+  const t=await linkedFilePeers();
+  const count=()=>t.receiver.run('diagnosticsSnapshot().peers[0].transfer');
+  t.receiver.run("handleBinary(state.peers.get('sender'),new ArrayBuffer(2))");
+  t.b.ready=false;
+  t.receiver.run("handleBinary(state.peers.get('sender'),new ArrayBuffer(2))");
+  t.b.ready=true;
+  assert.equal(count().binaryIgnored,2);
+  assert.equal(count().binaryIgnoredReasons.noActiveJob,1);
+  assert.equal(count().binaryIgnoredReasons.notReady,1);
+  assert.equal(t.receiver.run("receiveFailureCode({status:'失败：设备连接中断'})"),'transport-interrupted');
+  assert.equal(t.receiver.run("receiveFailureCode({status:'失败：数据块超过允许大小'})"),'invalid-chunk');
+});
+
 test('checksum failure quarantines corrupted bytes, then retry succeeds with original payload', async () => {
   let corruption=true;
   const t=await linkedFilePeers({tamperBinary:data=>corruption && data instanceof ArrayBuffer});
