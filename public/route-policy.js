@@ -125,7 +125,9 @@ export async function inspectSelectedPath(pc, {
     nominated: pair?.nominated === true ? 'yes' : pair?.nominated === false ? 'no' : 'missing',
   });
   if (!pair || pair.type !== 'candidate-pair' || !pair.localCandidateId || !pair.remoteCandidateId) {
-    const kind = !pair ? (selectedByTransport ? 'selected-record-missing' : 'selection-not-reported')
+    const kind = !pair ? (selectedByTransport ? 'selected-record-missing'
+      : entries.some(s => s.type === 'candidate-pair' && s.selected === true)
+        ? 'selected-pair-not-succeeded' : 'selection-not-reported')
       : 'selected-record-incomplete';
     return { ...assessPair(null, null), code: 'pair-unavailable', reason: '浏览器尚未公开已选择的 ICE 候选连接对',
       pairEvidence: pairEvidence(kind) };
