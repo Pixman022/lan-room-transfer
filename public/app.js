@@ -2093,7 +2093,12 @@ function handleBinary(peer, data) {
     return;
   }
   if (!peer.ready || !job || job.peerId !== peer.id || job.status !== '传输中' || !(data instanceof ArrayBuffer)) {
-    if (data instanceof ArrayBuffer) countTransfer(peer, 'binary-ignored');
+    if (data instanceof ArrayBuffer) {
+      const reason = !peer.ready ? 'not-ready' : !job ? 'no-active-job'
+        : job.peerId !== peer.id ? 'different-peer' : 'not-receiving';
+      countTransfer(peer, 'binary-ignored:' + reason);
+      countTransfer(peer, 'binary-ignored');
+    }
     return;
   }
   if (data.byteLength > CHUNK_SIZE || job.received + data.byteLength > job.size) { failActive('数据块超过允许大小'); return; }
@@ -2126,10 +2131,12 @@ async function requireTransferPath(peer, token, phase) {
   const safeKinds = new Set(['mdns', 'hidden', 'redacted', 'private-ipv4']);
   let code = 'stats-error';
   let proofRequested = false;
-  // Normally allow two paused rechecks. A fully masked, attested and
-  // nominated selected host/prflx pair still in progress gets a longer
-  // settling window (at most eight 250 ms waits). Approval still requires
-  // a fresh succeeded pair; this is not permission to send on old evidence.
+  // Missing selection records are sampled sooner: a short stats gap need
+  // not always impose a 250 ms stall. Allow at most 2 s of scheduled waits
+  // per checkpoint; every retry still requires a fresh approved pair.
+  // Explicitly unsuccessful selected pairs retain the ordinary retry limit.
+  const missingSelectionDelays = [25, 75, 150, 250, 250, 250, 500, 500];
+  let scheduledWaitMs = 0;
   for (let retry = 0; retry <= 8; retry += 1) {
     if (token.cancelled) return false;
     if (!peer.ready || peer.channel?.readyState !== 'open' ||
@@ -2152,7 +2159,7 @@ async function requireTransferPath(peer, token, phase) {
     }
     code = verdict.code || 'stats-error';
     peer.lastRouteCheckCode = code;
-    peer.lastRouteCheckEvidence = verdict.reflexiveEvidence || null;
+    peer.lastRouteCheckEvidence = verdict.reflexiveEvidence || verdict.pairEvidence || null;
     // A selected host/prflx pair may be temporarily unverified while browser
     // stats settle or a reciprocal host/host attestation is being refreshed.
     // Recheck with bytes PAUSED; never treat an unsafe or unverified verdict
@@ -2168,9 +2175,15 @@ async function requireTransferPath(peer, token, phase) {
       evidence.remoteReady && evidence.remoteHostPairVerified && evidence.channelOpen &&
       ['mdns', 'hidden', 'redacted'].includes(evidence.localAddressKind) &&
       ['mdns', 'hidden', 'redacted'].includes(evidence.remoteAddressKind);
-    if ((!transient.has(code) && !safeReflexive) || retry >= (settlingAttestedPair ? 8 : 2)) break;
+    const missingSelection = code === 'pair-unavailable' &&
+      ['selected-record-missing', 'selection-not-reported', 'selected-record-incomplete'].includes(verdict.pairEvidence?.kind);
+    const retryLimit = missingSelection || settlingAttestedPair ? 8 : 2;
+    if ((!transient.has(code) && !safeReflexive) || retry >= retryLimit || scheduledWaitMs >= 2000) break;
+    const delay = Math.min(missingSelection ? missingSelectionDelays[retry] : 250, 2000 - scheduledWaitMs);
+    scheduledWaitMs += delay;
+    peer.routeRecheckScheduledMs = (peer.routeRecheckScheduledMs || 0) + delay;
     countTransfer(peer, 'route-check-retried');
-    await new Promise(resolve => setTimeout(resolve, 250));
+    await new Promise(resolve => setTimeout(resolve, delay));
   }
   countTransfer(peer, 'route-check-failed');
   peer.lastFailedPath = { attempt: peer.attempt, code,
@@ -2196,10 +2209,11 @@ async function startSendingFile(peer, request) {
     sendControl('file-error', { fileId: request.fileId, message: '原文件已不可用，请重新选择发送' });
     return;
   }
-  // Stream frames are isolated from ordinary raw frames on this channel.
-  // A streamed transfer and any other outgoing file may not overlap.
-  if (peer.sending.has(request.fileId) || (stream && peer.sending.size) ||
-      [...peer.sending.values()].some(sending => sending.stream)) {
+  // One outgoing file per ordered DataChannel. Ordinary frames have no
+  // file identifier: a receiver that timed out can request another file
+  // before the old sender unwinds, and overlapping raw frames are ambiguous.
+  // Other peers and the opposite transfer direction remain independent.
+  if (peer.sending.size) {
     countTransfer(peer, 'duplicate-request-ignored');
     sendControl('file-error', { fileId: request.fileId,
       message: '上一笔传输尚未结束，请稍后重试' });
@@ -3205,7 +3219,15 @@ function receiveFailureCode(job) {
   if (status.includes('上一笔传输尚未结束')) return 'sender-busy';
   if (status.startsWith('失败：文件启动前路径检查失败（') ||
       status.startsWith('失败：传输途中路径检查失败（')) return 'path-check-failed';
-  if (status === '失败：设备直连状态已改变，已停止发送') return 'transport-interrupted';
+  if (['失败：设备直连状态已改变，已停止发送', '失败：设备连接中断',
+    '失败：发送设备已离线', '失败：连接已中断', '失败：连接断开',
+    '失败：设备连接断开', '失败：设备暂不可用',
+    '失败：连接中断，请重新选择保存位置'].includes(status)) return 'transport-interrupted';
+  if (status === '失败：原配对已结束，请重新选择接收') return 'pairing-ended';
+  if (status === '失败：发送端已响应，但未开始发送') return 'file-start-timeout';
+  if (status === '失败：文件请求发送失败') return 'request-failed';
+  if (status === '失败：文件校验初始化失败') return 'checksum-error';
+  if (status === '失败：数据块超过允许大小') return 'invalid-chunk';
   return 'other-failure';
 }
 function receiveJobOutcome(job) {
@@ -3322,6 +3344,7 @@ function diagnosticsSnapshot() {
         cancelAcksSent: peer.transferEvents?.['file-canceled:sent'] || 0,
         cancelAcksReceived: peer.transferEvents?.['file-canceled:received'] || 0,
         pathRechecksRetried: peer.transferEvents?.['route-check-retried'] || 0,
+        pathRecheckScheduledMs: peer.routeRecheckScheduledMs || 0,
         pathRechecksRecovered: peer.transferEvents?.['route-check-recovered'] || 0,
         pathRechecksFailed: peer.transferEvents?.['route-check-failed'] || 0,
         lastPathRecheckCode: peer.lastRouteCheckCode || null,
@@ -3345,6 +3368,12 @@ function diagnosticsSnapshot() {
         endsVerified: peer.transferEvents?.['end-verified'] || 0,
         endsChecksumError: peer.transferEvents?.['end-checksum-error'] || 0,
         binaryIgnored: peer.transferEvents?.['binary-ignored'] || 0,
+        binaryIgnoredReasons: {
+          notReady: peer.transferEvents?.['binary-ignored:not-ready'] || 0,
+          noActiveJob: peer.transferEvents?.['binary-ignored:no-active-job'] || 0,
+          differentPeer: peer.transferEvents?.['binary-ignored:different-peer'] || 0,
+          notReceiving: peer.transferEvents?.['binary-ignored:not-receiving'] || 0,
+        },
         lastEvent: peer.lastTransferEvent || 'none',
         activeReceiveStage: state.active?.peerId !== peer.id ? null
           : state.active.status === '等待发送端' ? 'awaiting-response'
