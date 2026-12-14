@@ -1295,13 +1295,14 @@ function connect(action) {
     trace('websocket.open', { action });
     if (state.ws === ws) debugSend(ws, action);
   });
+  const reportMessageError = err => {
+    trace('websocket.message.handler.error', { error: String(err), stack: err?.stack });
+    recordSignalError(err.message);
+    notify('连接处理失败，请检查网络后重试', 'error');
+  };
   const processMessage = orderedMessageHandler(
     msg => state.ws === ws ? handleServer(msg) : undefined,
-    err => {
-      trace('websocket.message.handler.error', { error: String(err), stack: err?.stack });
-      recordSignalError(err.message);
-      notify('连接处理失败，请检查网络后重试', 'error');
-    },
+    reportMessageError,
   );
   ws.addEventListener('message', event => {
     let msg;
@@ -1312,7 +1313,7 @@ function connect(action) {
     // valid ack waiting behind an asynchronous createOffer/setRemoteDescription.
     // The current-socket check still rejects old sockets after reconnect.
     if (msg?.type === 'keepalive-ack') {
-      if (state.ws === ws) void handleServer(msg);
+      if (state.ws === ws) void handleServer(msg).catch(reportMessageError);
       return;
     }
     void processMessage(msg);
@@ -1330,7 +1331,8 @@ function connect(action) {
 async function handleServer(msg) {
   switch (msg.type) {
     case 'keepalive-ack':
-      if (msg.seq === signalKeepalivePending && state.ws?.readyState === WebSocket.OPEN) {
+      if (signalKeepalivePending !== null && msg.seq === signalKeepalivePending &&
+          state.ws?.readyState === WebSocket.OPEN) {
         signalKeepalivePending = null;
         signalKeepaliveSentAt = null;
         signalLastAckAt = Date.now();
