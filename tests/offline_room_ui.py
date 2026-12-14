@@ -20,6 +20,22 @@ code += '\n' + app + '\nwindow.__demo = {state, showRoom, renderPeers, renderRoo
 code += 'syncSharedOffers, receiveChannel, handleServer, shareFiles, withdrawSharedFile, orderedMessageHandler, createPeer};'
 html = (ROOT / 'public/index.html').read_text()
 css = (ROOT / 'public/styles.css').read_text()
+lucide_sprite = (ROOT / 'public/lucide.svg').read_text()
+def serve_icons(route):
+    route.fulfill(status=200, content_type='image/svg+xml', body=lucide_sprite)
+
+def assert_visible_lucide_icons(page):
+    # Check actual geometry, not merely the presence of a placeholder.
+    page.wait_for_function("""() => {
+      const icons = [...document.querySelectorAll('svg[data-lucide]')].filter(svg =>
+        svg.getClientRects().length > 0 && getComputedStyle(svg).visibility !== 'hidden');
+      return icons.length > 0 && icons.every(svg => {
+        const use = svg.querySelector('use');
+        if (!use || use.getAttribute('href') !== '/static/lucide.svg#' + svg.dataset.lucide) return false;
+        const box = use.getBBox();
+        return box.width > 0 && box.height > 0;
+      });
+    }""")
 html = html.replace('<link rel="stylesheet" href="/static/styles.css" />', '<style>' + css + '</style>')
 html = html.replace('<script type="module" src="/static/app.js"></script>', '')
 html = html.replace('</body>', '<script>\n' +
@@ -40,7 +56,9 @@ with sync_playwright() as playwright:
         # invite-link handler can be tested without any external network.
         page.route('https://samewave.test/', lambda route: route.fulfill(status=200, content_type='text/html', body=html))
         page.route('https://samewave.test/api/**', lambda route: route.abort())
+        page.route('https://samewave.test/static/lucide.svg', serve_icons)
         page.goto('https://samewave.test/')
+        assert_visible_lucide_icons(page)
         # The homepage is the viewport, not an inset rounded presentation card.
         def assert_full_bleed_home():
             bounds = page.locator('main.app-shell').bounding_box()
@@ -794,10 +812,15 @@ with sync_playwright() as playwright:
         progress = page.locator('#incoming-requests .job-row [role="progressbar"]').first
         assert progress.get_attribute('aria-label') == '接收进度'
         assert progress.get_attribute('aria-valuenow') == '50'
-        for icon_selector in ['#sent-files .file-icon', '#incoming-requests .file-icon']:
+        for icon_selector, name in [('#sent-files .file-icon', 'file-up'), ('#incoming-requests .file-icon', 'file-down')]:
             icons = page.locator(icon_selector)
             assert icons.count() > 0
-            assert icons.evaluate_all("(nodes) => nodes.every(n => n.getAttribute('aria-hidden') === 'true' && n.querySelector('svg path') && getComputedStyle(n.querySelector('svg')).width === '20px')")
+            assert icons.evaluate_all("""(nodes, name) => nodes.every(n =>
+                n.getAttribute('aria-hidden') === 'true' &&
+                n.querySelector('svg').dataset.lucide === name &&
+                n.querySelector('svg use').getAttribute('href') === '/static/lucide.svg#' + name &&
+                getComputedStyle(n.querySelector('svg')).width === '20px')""", name)
+        assert_visible_lucide_icons(page)
         assert '/s · 剩余约 ' in page.locator('#incoming-requests .job-row .transfer-rate').first.inner_text()
         assert page.locator('#incoming-requests .job-row .transfer-rate').count() == 1
         # A live language switch re-renders the UI, but never rewrites file
@@ -888,7 +911,9 @@ with sync_playwright() as playwright:
         touch = browser.new_page(viewport={'width':touch_width,'height':844}, is_mobile=True, has_touch=True)
         touch.route('https://samewave.test/', lambda route: route.fulfill(status=200, content_type='text/html', body=html))
         touch.route('https://samewave.test/api/**', lambda route: route.abort())
+        touch.route('https://samewave.test/static/lucide.svg', serve_icons)
         touch.goto('https://samewave.test/')
+        assert_visible_lucide_icons(touch)
         assert touch.evaluate("matchMedia('(hover:none) and (pointer:coarse)').matches")
         def assert_touch_controls(ids):
             for control_id in ids:
