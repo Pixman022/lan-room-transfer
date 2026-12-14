@@ -844,6 +844,74 @@ test('if peer cannot attest host/host, prflx rechecks fail closed with no extra 
   assert.equal(diag.pathProofRepliesReceived,1);
 });
 
+// Reproduce the field report: a previously allowed masked host/prflx
+// pair remains selected, nominated and reciprocally attested, but its
+// stats temporarily return in-progress instead of succeeded.
+function attestedReflexiveStats(state = 'succeeded') {
+  const stats = maskedReflexivePathStats();
+  stats.get('pair').state = state;
+  stats.get('pair').nominated = true;
+  return stats;
+}
+test('attested selected prflx in progress can settle beyond the original two rechecks', async () => {
+  const t = await linkedFilePeers({realRoutePolicy:true});
+  t.a.remoteHostPairVerified = true;
+  let checks = 0;
+  t.a.pc.getStats = async () => {
+    checks++;
+    return attestedReflexiveStats(checks >= 2 && checks <= 5 ? 'in-progress' : 'succeeded');
+  };
+  const original = offerLargeFile(t);
+  for (let i = 0; i < 4; i++) {
+    await flushUntil(() => [...t.sender.transportTimers.values()].some(timer => timer.ms === 250));
+    assert.equal(t.senderMessages.filter(x => x instanceof ArrayBuffer).length, 0,
+      'no new payload may be sent while the candidate pair is not succeeded');
+    routeTimer(t);
+  }
+  await flushUntil(() => t.receiver.state.jobs[0].status === '校验通过，点击保存');
+  assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]), await realSha256Hex(original));
+  const diag = t.sender.run('diagnosticsSnapshot().peers[0].transfer');
+  assert.equal(diag.pathRechecksRetried, 4);
+  assert.equal(diag.pathRechecksRecovered, 1);
+  assert.equal(diag.pathRechecksFailed, 0);
+});
+
+for (const outcome of ['persistent', 'unsafe', 'cancelled']) {
+  test(`attested prflx settling remains fail-closed when ${outcome}`, async () => {
+    const t = await linkedFilePeers({realRoutePolicy:true});
+    t.a.remoteHostPairVerified = true;
+    let checks = 0;
+    t.a.pc.getStats = async () => {
+      checks++;
+      if (outcome === 'unsafe' && checks >= 6) return goodPathStats('relay');
+      return attestedReflexiveStats(checks <= 2 ? 'succeeded' : 'in-progress');
+    };
+    offerLargeFile(t);
+    const waits = outcome === 'persistent' ? 8 : outcome === 'unsafe' ? 3 : 1;
+    for (let i = 0; i < waits; i++) {
+      await flushUntil(() => [...t.sender.transportTimers.values()].some(timer => timer.ms === 250));
+      assert.equal(t.senderMessages.filter(x => x instanceof ArrayBuffer).length, 16);
+      if (outcome === 'cancelled') {
+        t.receiver.run('cancelJob(state.jobs[0])');
+        await flushUntil(() => t.a.sending.get('big')?.cancelled === true);
+      }
+      routeTimer(t);
+    }
+    await flushUntil(() => outcome === 'cancelled' ?
+      t.receiver.state.jobs[0].status === '已取消' :
+      t.receiver.state.jobs[0].status.includes('传输途中路径检查失败'));
+    assert.equal(t.senderMessages.filter(x => x instanceof ArrayBuffer).length, 16);
+    assert.equal(t.receiver.savedBlobs.length, 0);
+    const diag = t.sender.run('diagnosticsSnapshot().peers[0].transfer');
+    assert.equal(diag.pathRechecksRetried, waits);
+    assert.equal(diag.pathRechecksFailed, outcome === 'cancelled' ? 0 : 1);
+    if (outcome !== 'cancelled') {
+      assert.equal(diag.lastPathRecheckCode, outcome === 'unsafe' ? 'non-host' : 'prflx-unverified');
+      assert.equal(t.receiver.run('diagnosticsSnapshot().receive.recent[0].failure'), 'path-check-failed');
+    }
+  });
+}
+
 test('cancel active file waits for the sender acknowledgement before starting the next queued file', async () => {
   const t=await linkedFilePeers();
   let releaseSlice;
