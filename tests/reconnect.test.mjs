@@ -2567,6 +2567,80 @@ test('R06: repeated offline WebSocket closes retain earlier room transitions in 
     'retain a bounded ring of the most recent distinct transitions');
 });
 
+test('keepalive acknowledgement bypasses a slow ordered ICE operation',async()=>{
+  const t=harness();
+  t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  const socket=t.FakeWebSocket.sockets[0];
+  await join(t,socket);
+  t.run(`window.ackTestBlocked=false;window.ackTestRelease=null;
+    window.originalHandleServer=handleServer;
+    handleServer=async msg=>{
+      if(msg.type==='signal'){
+        window.ackTestBlocked=true;
+        await new Promise(resolve=>{window.ackTestRelease=resolve;});
+        return;
+      }
+      return window.originalHandleServer(msg);
+    };`);
+  socket.emit('message',{data:JSON.stringify({type:'signal'})});
+  await flushUntil(()=>t.run('window.ackTestBlocked'));
+  const tick=[...t.intervals.values()][0].cb;
+  tick();
+  const seq=socket.sent.at(-1).seq;
+  socket.emit('message',{data:JSON.stringify({type:'keepalive-ack',seq:seq+100})});
+  assert.equal(t.run('diagnosticsSnapshot().signalKeepalive.pending'),true);
+  socket.emit('message',{data:JSON.stringify({type:'keepalive-ack',seq})});
+  assert.equal(t.run('diagnosticsSnapshot().signalKeepalive.pending'),false);
+  assert.equal(t.run('diagnosticsSnapshot().signalKeepalive.acksReceived'),1);
+  tick();
+  assert.equal(t.state.ws,socket,'slow ICE must not cause a false liveness timeout');
+  assert.equal(t.run('diagnosticsSnapshot().signalKeepalive.timeouts'),0);
+  t.run('window.ackTestRelease()');
+  await new Promise(resolve=>setImmediate(resolve));
+});
+
+test('socket-close preserves safe disconnect detail and old transfer summary across reconnect',async()=>{
+  const t=harness();
+  t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  const socket=t.FakeWebSocket.sockets[0];
+  await join(t,socket);
+  await t.run('createPeer("private-member-id","Private Device",false,"private-generation")');
+  const peer=t.state.peers.get('private-member-id');
+  peer.transferEvents={'request-file:received':3,'file-end:sent':2,'file-error:sent':1,
+    'route-check-retried':5,'route-check-recovered':4,'route-check-failed':1,'binary-ignored':17};
+  peer.routeRecheckScheduledMs=425;
+  peer.lastFailedPath={attempt:1,code:'pair-unavailable',evidence:{kind:'selection-not-reported'}};
+  t.run("document.visibilityState='hidden';signalLastAckAt=Date.now()-2000;");
+  socket.emit('close',{code:1006,wasClean:false,reason:'private-member-id SECRET 192.168.1.4'});
+  let report=t.run('diagnosticsSnapshot()');
+  assert.equal(report.signal,'disconnected');
+  assert.equal(report.peerCount,0);
+  assert.equal(report.signalKeepalive.lastDisconnectDetail.cause,'socket-close');
+  assert.equal(report.signalKeepalive.lastDisconnectDetail.closeCode,1006);
+  assert.equal(report.signalKeepalive.lastDisconnectDetail.wasClean,false);
+  assert.equal(report.signalKeepalive.lastDisconnectDetail.visibility,'hidden');
+  assert.equal(report.signalKeepalive.lastDisconnectDetail.secondsSinceAck,2);
+  assert.equal(report.closedTransferHistory.length,1);
+  assert.equal(report.closedTransferHistory[0].cause,'signal-lost');
+  assert.equal(report.closedTransferHistory[0].endsSent,2);
+  assert.equal(report.closedTransferHistory[0].pathRecheckScheduledMs,425);
+  assert.equal(report.closedTransferHistory[0].lastFailedPath.code,'pair-unavailable');
+  const evidence=JSON.stringify([report.closedTransferHistory,report.signalKeepalive.lastDisconnectDetail]);
+  for(const secret of ['private-member-id','Private Device','private-generation','SECRET','192.168.1.4'])
+    assert.ok(!evidence.includes(secret));
+  fireNextTimer(t);
+  const next=t.FakeWebSocket.sockets.at(-1);
+  await join(t,next,'gen-2');
+  await t.run('createPeer("new-peer","New Device",false,"new-generation")');
+  report=t.run('diagnosticsSnapshot()');
+  assert.equal(report.closedTransferHistory[0].pathRechecksRetried,5);
+  assert.equal(report.peers[0].transfer.pathRechecksRetried,0);
+  t.run("for(let i=0;i<10;i++) rememberClosedTransfer({attempt:1,transferEvents:{'request-file:received':i+1}},'peer-removed')");
+  assert.equal(t.run('diagnosticsSnapshot().closedTransferHistory.length'),6);
+  t.run('leaveRoomLocally()');
+  assert.equal(t.run('diagnosticsSnapshot().closedTransferHistory.length'),0);
+});
+
 test('R06 active idle socket replies to keepalive and manual Leave stops watchdog', async () => {
   const t=harness();
   t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
