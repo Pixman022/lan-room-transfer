@@ -115,13 +115,26 @@ export async function inspectSelectedPath(pc, {
   // An explicit transport-selected ID is authoritative, even if its stats
   // are missing. Never fall back to a previously selected pair in that case.
   if (!selectedByTransport) pair = entries.find(s => s.type === 'candidate-pair' && s.selected === true && s.state === 'succeeded');
+  // Report only categories and counts, never the selected ID or addresses.
+  // Distinguish missing selection evidence from an explicitly failed pair.
+  const pairEvidence = kind => ({
+    kind, selectedByTransport,
+    candidatePairs: entries.filter(s => s.type === 'candidate-pair').length,
+    explicitSelectedPairs: entries.filter(s => s.type === 'candidate-pair' && s.selected === true).length,
+    pairState: ['frozen','waiting','in-progress','failed','succeeded'].includes(pair?.state) ? pair.state : 'unavailable',
+    nominated: pair?.nominated === true ? 'yes' : pair?.nominated === false ? 'no' : 'missing',
+  });
   if (!pair || pair.type !== 'candidate-pair' || !pair.localCandidateId || !pair.remoteCandidateId) {
-    return { ...assessPair(null, null), code: 'pair-unavailable', reason: '浏览器尚未公开已选择的 ICE 候选连接对' };
+    const kind = !pair ? (selectedByTransport ? 'selected-record-missing' : 'selection-not-reported')
+      : 'selected-record-incomplete';
+    return { ...assessPair(null, null), code: 'pair-unavailable', reason: '浏览器尚未公开已选择的 ICE 候选连接对',
+      pairEvidence: pairEvidence(kind) };
   }
   const local = report.get(pair.localCandidateId);
   const remote = report.get(pair.remoteCandidateId);
   if (local?.type !== 'local-candidate' || remote?.type !== 'remote-candidate') {
-    return result(false, 'stats-unavailable', '浏览器没有提供完整的候选统计信息，无法验证局域网路径', local, remote);
+    return { ...result(false, 'stats-unavailable', '浏览器没有提供完整的候选统计信息，无法验证局域网路径', local, remote),
+      pairEvidence: pairEvidence('candidate-record-missing') };
   }
   // Some browsers omit "nominated" in getStats(). The transport's selected
   // pair ID (or Firefox's explicit selected flag) is evidence of the actively
@@ -159,5 +172,8 @@ export async function inspectSelectedPath(pc, {
       remoteReady, remoteHostPairVerified, channelOpen,
       localAddressKind: verdict.localAddressKind, remoteAddressKind: verdict.remoteAddressKind,
     } : null;
-  return { ...verdict, hostHostVerified, reflexiveEvidence };
+  return { ...verdict, hostHostVerified, reflexiveEvidence,
+    ...(verdict.code === 'pair-unavailable' ? {
+      pairEvidence: pairEvidence(pair.state !== 'succeeded' ? 'selected-pair-not-succeeded' : 'selected-pair-not-nominated'),
+    } : {}) };
 }
