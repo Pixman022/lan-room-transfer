@@ -69,6 +69,17 @@ with sync_playwright() as p:
     errors = []
     page.on("pageerror", lambda err: errors.append(str(err)))
     page.goto(BASE + "/?qa=1")
+    icon_asset = page.request.get(BASE + "/static/lucide.svg")
+    assert icon_asset.ok and "image/svg+xml" in icon_asset.headers["content-type"]
+    assert 'id="file-down"' in icon_asset.text()
+    license_asset = page.request.get(BASE + "/static/lucide-LICENSE.txt")
+    assert license_asset.ok and "Lucide Icons and Contributors" in license_asset.text()
+    page.wait_for_function("""() => {
+      const icon = document.querySelector('#home-language svg[data-lucide="globe"] use');
+      if (!icon) return false;
+      const box = icon.getBBox();
+      return box.width > 0 && box.height > 0;
+    }""")
     page.wait_for_function("typeof window.__compatStage === 'function'")
     page.locator("#room-code-input").fill("COMP" + uuid.uuid4().hex[:10].upper())
     page.locator("#enter-room").click()
@@ -78,6 +89,14 @@ with sync_playwright() as p:
         payload = (b"S" * (size - 1) + b"{") if size else b""
         rows.append([name, size, hashlib.sha256(payload).hexdigest()])
     page.evaluate("rows=>window.__compatStage(rows)", rows)
+    page.wait_for_function("""() => {
+      const icons = [...document.querySelectorAll('#incoming-requests svg[data-lucide="file-down"] use')];
+      return icons.length === 3 && icons.every(icon => {
+        const box = icon.getBBox();
+        return box.width > 0 && box.height > 0;
+      });
+    }""")
+    print("PASS: local official Lucide icons render under the production CSP")
     assert page.get_by_role("button", name="检测流式支持", exact=True).count() == 0
     assert page.get_by_role("button", name="接收并保存（测试）", exact=True).count() == 0
     for name, size, expected in rows:
