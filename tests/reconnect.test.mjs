@@ -769,6 +769,21 @@ test('persistent absent ICE statistics fail closed after only two paused recheck
   assert.equal(diag.pathRechecksRecovered,0);
   assert.equal(diag.pathRechecksFailed,1);
   assert.equal(diag.lastPathRecheckCode,'pair-unavailable');
+  const retained = diag.lastFailedPath;
+  assert.equal(retained.attempt, t.a.attempt);
+  assert.equal(retained.code, 'pair-unavailable');
+  assert.equal(retained.evidence, null);
+  // The next ICE object resets current counters, but the last failure
+  // remains available to ordinary diagnostics for the same generation.
+  await t.sender.run('createPeer("receiver","Phone",true,"receiver-generation",4,true)');
+  let current = t.sender.run('diagnosticsSnapshot().peers[0].transfer');
+  assert.equal(current.pathRechecksFailed, 0);
+  assert.equal(current.lastPathRecheckCode, null);
+  assert.deepEqual(current.lastFailedPath, retained);
+  // A different generation cannot inherit another connection's evidence.
+  await t.sender.run('createPeer("receiver","Phone",true,"new-generation",1,true)');
+  current = t.sender.run('diagnosticsSnapshot().peers[0].transfer');
+  assert.equal(current.lastFailedPath, null);
 });
 
 function maskedReflexivePathStats() {
@@ -1742,6 +1757,44 @@ test('original answerer offers on attempt 3 and can retry that role once at atte
   assert.equal(t.state.peers.get('other'),reversed4);
   assert.equal(socket.sent.length,before,'no retry after attempt 4');
 });
+
+for (const oldAttempt of [1, 2]) {
+  test(`same-generation reverse request supersedes stale ready attempt ${oldAttempt}`, async () => {
+    const t = harness();
+    t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
+    const socket = t.FakeWebSocket.sockets[0];
+    await join(t, socket);
+    await t.run('handleServer({type:"peer-online",id:"other",name:"Sky Deer",generation:"gen-peer"})');
+    await t.run(`handleSignal("other","gen-peer",{type:"offer",attempt:${oldAttempt},sdp:"old-offer"})`);
+    const old = t.state.peers.get('other');
+    old.pc.connectionState = 'connected';
+    old.pc.iceConnectionState = 'connected';
+    old.pc.ondatachannel({channel:{label:'room-files',ordered:true,readyState:'open',send(){}}});
+    old.ready = true;
+    old.verified = true;
+    old.remoteReady = true;
+    old.remoteHostPairVerified = true;
+    // A stale generation must not be able to replace the ready peer.
+    await t.run('handleSignal("other","stale-generation",{type:"retry",attempt:3})');
+    assert.equal(t.state.peers.get('other'),old);
+    // The original offerer has moved to attempt 3 and closed its previous
+    // PC, but our local state still reports an open, ready older connection.
+    await t.run('handleSignal("other","gen-peer",{type:"retry",attempt:3})');
+    const reversed = t.state.peers.get('other');
+    assert.notEqual(reversed,old);
+    assert.equal(old.pc.connectionState,'closed');
+    assert.equal(reversed.attempt,3);
+    assert.equal(reversed.initiator,true);
+    assert.equal(reversed.ready,false);
+    assert.equal(reversed.verified,false);
+    assert.equal(reversed.remoteHostPairVerified,false);
+    assert.deepEqual(socket.sent.at(-1).signal,{type:'offer',attempt:3,sdp:'offer-sdp'});
+    await t.run('handleSignal("other","gen-peer",{type:"retry",attempt:2})');
+    await t.run('handleSignal("other","gen-peer",{type:"answer",attempt:2,sdp:"stale"})');
+    assert.equal(t.state.peers.get('other'),reversed);
+    assert.equal(reversed.pc.remoteDescription,null);
+  });
+}
 
 test('healthy connected channel awaiting reciprocal ready never triggers reverse offer', async () => {
   const t=harness();
