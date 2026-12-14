@@ -1458,6 +1458,9 @@ async function createPeer(id, name, initiator, generation, attempt = initiator ?
     ? [...(previous.attemptHistory || []),
         ...(previous.attempt > 0 ? [iceAttemptSnapshot(previous, 'replaced')] : [])].slice(-3)
     : [];
+  // Retain the last fixed-code path failure across attempts of this same
+  // peer generation, even if a once-ready connection has been replaced.
+  const lastFailedPath = previous?.generation === generation ? previous.lastFailedPath ?? null : null;
   if (previous) dropPeer(id, previous.generation);
   const pc = new RTCPeerConnection({ iceServers: [], iceTransportPolicy: 'all' });
   const peer = { id, name, generation, initiator, attempt, retryRequests: 0,
@@ -1466,7 +1469,7 @@ async function createPeer(id, name, initiator, generation, attempt = initiator ?
     ready: false, reason: '正在建立连接', candidates: [], sending: new Map(), syncedOffers: new Set(),
     catalogRequested: false, catalogReplayDone: false,
     catalogRefreshSeq: 0, lastCatalogRefreshSeq: 0, recoveryCheckInFlight: false,
-    routeInfo: null,
+    routeInfo: null, lastFailedPath,
     stage: initiator ? 'preparing-offer' : 'waiting-offer', localSdpSent: false,
     localCandidates: [], candidateCount: 0, acceptedCandidates: 0, rejectedCandidates: 0,
     startedAt: Date.now(), firstAttemptStartedAt, readyAt: null, connectTimer: null,
@@ -1570,10 +1573,12 @@ async function handleSignal(id, fromGeneration, signal) {
     return;
   }
   if (signal.type === 'retry') {
-    if (!peer.initiator && !peer.ready && signal.attempt === PEER_PRIMARY_ATTEMPTS + 1 &&
-        peer.attempt === PEER_PRIMARY_ATTEMPTS &&
-        !(peer.channel?.readyState === 'open' && peer.pc.connectionState === 'connected')) {
-      // Original answerer becomes offerer only on the explicit role-swap.
+    if (!peer.initiator && signal.attempt === PEER_PRIMARY_ATTEMPTS + 1 &&
+        peer.attempt <= PEER_PRIMARY_ATTEMPTS) {
+      // A same-generation explicit role swap is a newer attempt, just like
+      // an incoming newer offer. The other endpoint already replaced its
+      // old PC. Do not deadlock on our old ready state or a missed offer 2.
+      // The new connection still starts unverified and must pass every gate.
       tracePeer(peer, 'peer.renegotiate.reverse-role.accept');
       await createPeer(id, peer.name, true, peer.generation, PEER_PRIMARY_ATTEMPTS + 1, true);
     } else if (peer.initiator && !peer.ready && signal.attempt === peer.attempt &&
@@ -2147,6 +2152,8 @@ async function requireTransferPath(peer, token, phase) {
     await new Promise(resolve => setTimeout(resolve, 250));
   }
   countTransfer(peer, 'route-check-failed');
+  peer.lastFailedPath = { attempt: peer.attempt, code,
+    evidence: peer.lastRouteCheckEvidence || null };
   throw new Error(`${phase}路径检查失败（${code}）`);
 }
 
@@ -3286,6 +3293,7 @@ function diagnosticsSnapshot() {
         pathRechecksFailed: peer.transferEvents?.['route-check-failed'] || 0,
         lastPathRecheckCode: peer.lastRouteCheckCode || null,
         lastPathRecheckEvidence: peer.lastRouteCheckEvidence || null,
+        lastFailedPath: peer.lastFailedPath || null,
         pathProofRequestsSent: peer.transferEvents?.['route-proof-request:sent'] || 0,
         pathProofRepliesReceived: peer.transferEvents?.['route-proof:received'] || 0,
         catalogsSent: peer.transferEvents?.['file-list:sent'] || 0,
