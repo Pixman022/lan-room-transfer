@@ -244,10 +244,15 @@ with sync_playwright() as playwright:
                     return ctx.measureText(node.value).width + spacing * node.value.length <= node.clientWidth + 1;
                 }"""), f'{label}: input clips {value}'
                 assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-        assert_code_input_fits()
-        page.locator('#home-theme').click()
-        assert_code_input_fits()
-        page.locator('#home-theme').click()
+        # Exercise every language/theme combination, not just the default pair.
+        for theme in ['light', 'dark']:
+            assert page.locator('html').get_attribute('data-home-theme') == theme
+            for lang, label_text in [('zh-CN', '配对码'), ('en', 'Pairing code')]:
+                assert page.locator('html').get_attribute('lang') == lang
+                assert page.locator('.entry-room-code label').inner_text() == label_text
+                assert_code_input_fits()
+                page.locator('#home-language').click()
+            page.locator('#home-theme').click()
         page.locator('#room-code-input').blur()
         page.evaluate("if (toastTimer !== null) { clearTimeout(toastTimer); toastTimer = null; document.getElementById('toast').hidden = true; }")
         page.screenshot(path=str(ROOT / 'docs' / f'{label}-static.png'), full_page=True)
@@ -440,6 +445,20 @@ with sync_playwright() as playwright:
         assert page.locator('.drop-symbol').evaluate('node => getComputedStyle(node).backgroundColor') == 'rgba(128, 128, 128, 0.12)'
         assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
         page.screenshot(path=str(ROOT / 'docs' / f'room-{label}-dark.png'), full_page=True)
+        # English and dark theme together must preserve the same layout.
+        page.locator('#room-language').click()
+        assert page.locator('html').get_attribute('lang') == 'en'
+        assert page.locator('html').get_attribute('data-home-theme') == 'dark'
+        assert page.locator('.room-heading-copy > .tiny-label').inner_text() == 'Pairing code'
+        assert page.locator('#leave-room').inner_text() == 'Exit'
+        assert page.locator('#room-theme').get_attribute('aria-label') == 'Switch to light mode'
+        assert footer.inner_text() == 'For privacy, share codes only with trusted devices.'
+        assert footer.evaluate("node => { const r = document.createRange(); r.selectNodeContents(node); return r.getClientRects().length === 1; }")
+        for code_value in ['5832', 'HOME2026', 'WWWWWWWWWWWWWWWW']:
+            assert_room_heading(width, code_value)
+        assert_room_heading(width, 'HOME2026')
+        assert_workspace_geometry(width)
+        page.locator('#room-language').click()
         page.locator('#room-theme').click()
         assert page.locator('html').get_attribute('data-home-theme') == 'light'
         page.evaluate('''() => {
