@@ -308,3 +308,29 @@ test('explicit transport pair is authoritative and must be a successful nominate
   stats.get('old').nominated=false;
   assert.equal((await check()).allowed,false);
 });
+
+test('missing selection evidence is redacted and never substitutes a stale candidate pair',async()=>{
+  const stats=new Map([
+    ['transport',{type:'transport',selectedCandidatePairId:'private-pair-id'}],
+    ['old',{type:'candidate-pair',selected:true,state:'succeeded',localCandidateId:'a',remoteCandidateId:'b'}],
+    ['a',{type:'local-candidate',candidateType:'host',address:'192.168.1.10'}],
+    ['b',{type:'remote-candidate',candidateType:'host',address:'192.168.1.20'}],
+  ]);
+  const pc={getStats:async()=>stats,connectionState:'connected',iceConnectionState:'connected'};
+  let result=await inspectSelectedPath(pc,{channelOpen:true});
+  assert.equal(result.allowed,false);
+  assert.equal(result.code,'pair-unavailable');
+  assert.equal(result.pairEvidence.kind,'selected-record-missing');
+  assert.equal(result.pairEvidence.candidatePairs,1);
+  assert.equal(result.pairEvidence.selectedByTransport,true);
+  assert.doesNotMatch(JSON.stringify(result.pairEvidence),/192\.168|private-pair-id/);
+  stats.delete('transport');
+  stats.get('old').state='failed';
+  result=await inspectSelectedPath(pc,{channelOpen:true});
+  assert.equal(result.allowed,false);
+  assert.equal(result.pairEvidence.kind,'selected-pair-not-succeeded');
+  stats.get('old').selected=false;
+  result=await inspectSelectedPath(pc,{channelOpen:true});
+  assert.equal(result.allowed,false);
+  assert.equal(result.pairEvidence.kind,'selection-not-reported');
+});
