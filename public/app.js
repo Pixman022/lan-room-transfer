@@ -27,12 +27,37 @@ let signalKeepaliveTimer = null;
 let signalRecover = null;
 let signalKeepalivePending = null;
 let signalKeepaliveSequence = 0;
+let signalKeepaliveSentAt = null, signalLastAckAt = null;
 const signalHealth = { sent: 0, acksReceived: 0, timeouts: 0, disconnects: 0, reconnectsScheduled: 0,
-  lastDisconnect: null };
+  lastDisconnect: null, lastDisconnectDetail: null };
 // This short, tab-local event order is safer than sharing full debug logs.
 // In particular, it distinguishes a new "created" room from "resumed" after
 // an idle disconnect without exposing room/session identifiers or IPs.
 const signalHistory = [];
+// Keep completed connection summaries, not old peers, file metadata or bytes.
+const closedTransferHistory = [];
+function rememberClosedTransfer(peer, cause) {
+  const events = peer.transferEvents || {};
+  if (!Object.keys(events).some(key => ['request-file:sent','request-file:received',
+    'file-start:sent','file-start:received','file-end:sent','end-verified',
+    'sender-failed','route-check-retried','route-check-failed','binary-ignored'].includes(key))) return;
+  closedTransferHistory.push({
+    cause, attempt: peer.attempt,
+    requestsSent: events['request-file:sent'] || 0,
+    requestsReceived: events['request-file:received'] || 0,
+    endsSent: events['file-end:sent'] || 0,
+    endsVerified: events['end-verified'] || 0,
+    errorsSent: events['file-error:sent'] || 0,
+    errorsReceived: events['file-error:received'] || 0,
+    pathRechecksRetried: events['route-check-retried'] || 0,
+    pathRecheckScheduledMs: peer.routeRecheckScheduledMs || 0,
+    pathRechecksRecovered: events['route-check-recovered'] || 0,
+    pathRechecksFailed: events['route-check-failed'] || 0,
+    lastFailedPath: peer.lastFailedPath || null,
+    binaryIgnored: events['binary-ignored'] || 0,
+  });
+  if (closedTransferHistory.length > 6) closedTransferHistory.shift();
+}
 function noteSignalTransition(event, value) {
   const entering = event === 'entry';
   const allowed = entering ? ['created', 'resumed', 'joined']
@@ -1154,6 +1179,8 @@ function stopSignalKeepalive() {
   if (signalKeepaliveTimer !== null) clearInterval(signalKeepaliveTimer);
   signalKeepaliveTimer = null;
   signalKeepalivePending = null;
+  signalKeepaliveSentAt = null;
+  signalLastAckAt = null;
 }
 // Browser JavaScript cannot observe native WebSocket ping/pong frames. An
 // application-level ack makes even a silent one-member room observable.
@@ -1176,6 +1203,7 @@ function startSignalKeepalive(ws, onLost) {
       ws.send(JSON.stringify({ type: 'keepalive', seq }));
       signalHealth.sent += 1;
       signalKeepalivePending = seq;
+      signalKeepaliveSentAt = Date.now();
       trace('websocket.keepalive.sent', { seq });
       renderDiagnostics();
     } catch (error) {
@@ -1213,8 +1241,19 @@ function connect(action) {
   const ws = new WebSocket(`${scheme}://${location.host}/ws`);
   state.ws = ws;
   trace('websocket.created', { url: ws.url, action, reconnectAttempts });
-  const onDisconnected = (reason = 'socket-close') => {
+  const onDisconnected = (reason = 'socket-close', event = null) => {
     if (state.ws !== ws) return;
+    // Close reason strings can contain arbitrary server text. Keep only
+    // known close codes and coarse local timing/visibility information.
+    signalHealth.lastDisconnectDetail = {
+      cause: reason,
+      closeCode: event ? ([1000,1001,1002,1003,1005,1006,1007,1008,1009,1010,1011,1012,1013,1014,1015,4001].includes(event.code)
+        ? event.code : 'other') : null,
+      wasClean: typeof event?.wasClean === 'boolean' ? event.wasClean : null,
+      visibility: ['visible','hidden'].includes(document.visibilityState) ? document.visibilityState : 'unknown',
+      secondsSinceAck: signalLastAckAt === null ? null : Math.max(0, Math.round((Date.now() - signalLastAckAt) / 1000)),
+      pendingSeconds: signalKeepaliveSentAt === null ? null : Math.max(0, Math.round((Date.now() - signalKeepaliveSentAt) / 1000)),
+    };
     stopSignalKeepalive();
     signalRecover = null;
     if (reason !== 'keepalive-timeout' && reason !== 'keepalive-send-failed') {
@@ -1230,6 +1269,7 @@ function connect(action) {
     const oldPeers = [...state.peers.values()];
     state.peers.clear();
     for (const peer of oldPeers) {
+      rememberClosedTransfer(peer, 'signal-lost');
       clearTimeout(peer.connectTimer);
       peer.pc.close();
     }
@@ -1255,24 +1295,32 @@ function connect(action) {
     trace('websocket.open', { action });
     if (state.ws === ws) debugSend(ws, action);
   });
+  const reportMessageError = err => {
+    trace('websocket.message.handler.error', { error: String(err), stack: err?.stack });
+    recordSignalError(err.message);
+    notify('连接处理失败，请检查网络后重试', 'error');
+  };
   const processMessage = orderedMessageHandler(
     msg => state.ws === ws ? handleServer(msg) : undefined,
-    err => {
-      trace('websocket.message.handler.error', { error: String(err), stack: err?.stack });
-      recordSignalError(err.message);
-      notify('连接处理失败，请检查网络后重试', 'error');
-    },
+    reportMessageError,
   );
   ws.addEventListener('message', event => {
     let msg;
     try { msg = JSON.parse(event.data); }
     catch { return; }
     trace('websocket.receive', msg);
+    // Liveness acknowledgments need no SDP/ICE ordering. Never leave a
+    // valid ack waiting behind an asynchronous createOffer/setRemoteDescription.
+    // The current-socket check still rejects old sockets after reconnect.
+    if (msg?.type === 'keepalive-ack') {
+      if (state.ws === ws) void handleServer(msg).catch(reportMessageError);
+      return;
+    }
     void processMessage(msg);
   });
   ws.addEventListener('close', event => {
     trace('websocket.close', { code: event.code, reason: event.reason, wasClean: event.wasClean });
-    onDisconnected();
+    onDisconnected('socket-close', event);
   });
   ws.addEventListener('error', event => {
     trace('websocket.error', { type: event.type, readyState: ws.readyState });
@@ -1283,8 +1331,11 @@ function connect(action) {
 async function handleServer(msg) {
   switch (msg.type) {
     case 'keepalive-ack':
-      if (msg.seq === signalKeepalivePending && state.ws?.readyState === WebSocket.OPEN) {
+      if (signalKeepalivePending !== null && msg.seq === signalKeepalivePending &&
+          state.ws?.readyState === WebSocket.OPEN) {
         signalKeepalivePending = null;
+        signalKeepaliveSentAt = null;
+        signalLastAckAt = Date.now();
         signalHealth.acksReceived += 1;
         trace('websocket.keepalive.ack', { seq: msg.seq });
         renderDiagnostics();
@@ -1361,6 +1412,7 @@ function dropPeer(id, generation) {
   const peer = state.peers.get(id);
   if (!peer || (generation && peer.generation !== generation)) return false;
   tracePeer(peer, 'peer.dropped');
+  rememberClosedTransfer(peer, 'peer-removed');
   if (qaArmed?.peerId === id) qaCancelPlan();
   clearTimeout(peer.connectTimer);
   state.peers.delete(id);
@@ -3269,10 +3321,12 @@ function diagnosticsSnapshot() {
       timeouts: signalHealth.timeouts, pending: signalKeepalivePending !== null,
       disconnects: signalHealth.disconnects, reconnectsScheduled: signalHealth.reconnectsScheduled,
       lastDisconnect: signalHealth.lastDisconnect,
+      lastDisconnectDetail: signalHealth.lastDisconnectDetail,
     },
     peerCount: state.peers.size,
     roomEntry: state.lastRoomEntry,
     signalHistory: signalHistory.slice(),
+    closedTransferHistory: closedTransferHistory.slice(),
     localSharedFiles: state.ownOffers.reduce((n, offer) => n + offer.files.length, 0),
     visibleRemoteFiles: [...state.offers.values()].reduce((n, offer) => n + offer.files.length, 0),
     receive: {
@@ -3961,6 +4015,7 @@ function leaveRoomLocally() {
   state.peers.clear();
   state.code = ''; state.id = ''; state.token = '';
   state.generation = ''; state.lastRoomEntry = null;
+  closedTransferHistory.length = 0;
   currentRoomExitRevision = null;
   setEntryLoading(false);
   showRoom(false); renderPeers(); renderSentFiles(); feedback(''); notify('已断开配对');
