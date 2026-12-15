@@ -17,6 +17,7 @@ const PEER_PRIMARY_ATTEMPTS = 2;
 const PEER_MAX_ATTEMPTS = 4;
 const READY_REANNOUNCE_MAX = 2;
 const READY_REANNOUNCE_DELAY_MS = 5000;
+const READY_PATH_RECHECK_MAX = 3;
 // Only receives resumed after a tab takeover get a bounded, P2P-only retry.
 const HANDOFF_RECEIVE_RETRY_DELAYS_MS = [2000, 5000];
 const RECONNECT_MAX_DELAY_MS = 15000;
@@ -1453,6 +1454,35 @@ function schedulePeerTimeout(peer, delay = PEER_CONNECT_TIMEOUT_MS) {
         peer.pc.iceConnectionState !== 'failed') {
       // RTC transport is healthy; a missing app-level ready must not trigger
       // ICE renegotiation, but must not appear to be a completed transfer path.
+      if (!peer.verified || (peer.readyAt !== null && !peer.ready)) {
+        // An open RTC channel is not proof of a verified file path. The
+        // initial poll (or recovery check) may still be running. Once it
+        // finishes, retry only a transient denial, not an unsafe verdict.
+        if (peer.initialPathPolling || peer.recoveryCheckInFlight) return;
+        if (peer.readyPathRetryable && peer.readyPathRechecks < READY_PATH_RECHECK_MAX) {
+          peer.readyPathRechecks += 1;
+          peer.reason = '正在检查 P2P 连接';
+          const check = peer.verified
+            ? restorePeerAfterTransientDisconnect(peer) : verifyPeerPath(peer);
+          void check.catch(err => {
+            tracePeer(peer, 'webrtc.route.recheck.failed', { error: String(err) });
+            peer.readyPathRetryable = false;
+          }).finally(() => {
+            if (state.peers.get(peer.id) !== peer || peer.ready ||
+                peer.channel?.readyState !== 'open' || peer.pc.connectionState !== 'connected') return;
+            if (peer.verified && peer.readyAt === null && !peer.remoteReady) {
+              schedulePeerTimeout(peer, READY_REANNOUNCE_DELAY_MS);
+            } else if (peer.readyPathRetryable && peer.readyPathRechecks < READY_PATH_RECHECK_MAX) {
+              schedulePeerTimeout(peer, READY_REANNOUNCE_DELAY_MS);
+            } else {
+              peer.reason = '拒绝传输：当前路径未通过安全验证';
+              renderPeers();
+            }
+          });
+          renderPeers();
+        }
+        return;
+      }
       if (peer.verified && !peer.remoteReady) {
         peer.reason = '文件通道已打开，但尚未收到对端的安全路径确认';
         tracePeer(peer, 'datachannel.ready.timeout', {
@@ -1541,6 +1571,8 @@ async function createPeer(id, name, initiator, generation, attempt = initiator ?
     catalogRequested: false, catalogReplayDone: false,
     catalogRefreshSeq: 0, lastCatalogRefreshSeq: 0, recoveryCheckInFlight: false,
     routeInfo: null, lastFailedPath,
+    initialPathPolling: false, readyPathRechecks: 0, readyPathRetryable: false,
+    lastReadyPathEvidence: null,
     stage: initiator ? 'preparing-offer' : 'waiting-offer', localSdpSent: false,
     localCandidates: [], candidateCount: 0, acceptedCandidates: 0, rejectedCandidates: 0,
     startedAt: Date.now(), firstAttemptStartedAt, readyAt: null, connectTimer: null,
@@ -1724,6 +1756,30 @@ function inspectPeerPath(peer) {
     channelOpen: peer.channel?.readyState === 'open',
   });
 }
+// Store the current verdict, not a prior allowed route after a failed check.
+// The retry decision changes scheduling only; approval always comes from
+// inspectSelectedPath. Known unsafe candidates never gain transfer permission.
+function recordReadyPathVerdict(peer, verdict) {
+  peer.routeInfo = {
+    code: verdict.code ?? 'stats-error',
+    localAddressKind: verdict.localAddressKind ?? 'unavailable',
+    remoteAddressKind: verdict.remoteAddressKind ?? 'unavailable',
+    localCandidateType: verdict.localCandidateType ?? 'unavailable',
+    remoteCandidateType: verdict.remoteCandidateType ?? 'unavailable',
+  };
+  const evidence = verdict.pairEvidence;
+  const safeKinds = ['mdns', 'hidden', 'redacted', 'private-ipv4'];
+  peer.lastReadyPathEvidence = verdict.allowed ? null : verdict.reflexiveEvidence || evidence || null;
+  peer.readyPathRetryable = !verdict.allowed && (
+    ['stats-unavailable', 'stats-error'].includes(peer.routeInfo.code) ||
+    (peer.routeInfo.code === 'pair-unavailable' &&
+      (['selected-record-missing', 'selection-not-reported', 'selected-record-incomplete'].includes(evidence?.kind) ||
+       (evidence?.kind === 'selected-pair-not-succeeded' && evidence.pairState === 'in-progress' &&
+        evidence.nominated !== 'no'))) ||
+    (peer.routeInfo.code === 'prflx-unverified' &&
+      safeKinds.includes(verdict.localAddressKind) && safeKinds.includes(verdict.remoteAddressKind))
+  );
+}
 // A transient RTC disconnect revokes transfer readiness. A healthy transport
 // alone cannot restore it: re-attest the CURRENT selected path first, then
 // refresh both catalogs because file-list controls may have been dropped while
@@ -1740,19 +1796,19 @@ async function restorePeerAfterTransientDisconnect(peer) {
     try { verdict = await inspectPeerPath(peer); }
     catch { verdict = { allowed: false, reason: '当前路径检查失败', code: 'stats-error' }; }
     if (!eligible()) return;
+    recordReadyPathVerdict(peer, verdict);
     if (!verdict?.allowed) {
-      peer.reason = `拒绝传输：${verdict?.reason || '当前路径未通过安全验证'}`;
+      if (peer.readyPathRetryable && peer.readyPathRechecks < READY_PATH_RECHECK_MAX) {
+        peer.reason = '正在检查 P2P 连接';
+        schedulePeerTimeout(peer, READY_REANNOUNCE_DELAY_MS);
+      } else {
+        peer.reason = `拒绝传输：${verdict?.reason || '当前路径未通过安全验证'}`;
+      }
       renderPeers();
       return;
     }
-    peer.routeInfo = {
-      code: verdict.code ?? 'unknown',
-      localAddressKind: verdict.localAddressKind ?? 'unavailable',
-      remoteAddressKind: verdict.remoteAddressKind ?? 'unavailable',
-      localCandidateType: verdict.localCandidateType ?? 'unavailable',
-      remoteCandidateType: verdict.remoteCandidateType ?? 'unavailable',
-    };
     peer.ready = true;
+    peer.readyPathRechecks = 0;
     peer.reason = '文件直连就绪';
     clearTimeout(peer.connectTimer);
     // Metadata is safe to replay on a freshly re-verified P2P connection.
@@ -1772,21 +1828,24 @@ async function verifyPeerPath(peer) {
   if (state.peers.get(peer.id) !== peer || peer.channel?.readyState !== 'open') return false;
   if (peer.verified) return true;
   tracePeer(peer, 'webrtc.route.verdict', { verdict });
-  peer.reason = verdict.reason;
-  peer.routeInfo = {
-    code: verdict.code ?? 'stats-error',
-    localAddressKind: verdict.localAddressKind ?? 'unavailable',
-    remoteAddressKind: verdict.remoteAddressKind ?? 'unavailable',
-    localCandidateType: verdict.localCandidateType ?? 'unavailable',
-    remoteCandidateType: verdict.remoteCandidateType ?? 'unavailable',
-  };
+  recordReadyPathVerdict(peer, verdict);
+  peer.reason = peer.readyPathRetryable ? '正在检查 P2P 连接' : verdict.reason;
   if (verdict.allowed) {
-    peer.verified = true;
     tracePeer(peer, 'datachannel.send.ready');
     // The limited masked host/prflx exception requires a verified host/host
     // declaration; legacy ready packets never qualify for that exception.
-    peer.channel.send(JSON.stringify(verdict.hostHostVerified
-      ? { kind: 'ready', hostHostVerified: true } : { kind: 'ready' }));
+    try {
+      peer.channel.send(JSON.stringify(verdict.hostHostVerified
+        ? { kind: 'ready', hostHostVerified: true } : { kind: 'ready' }));
+    } catch (err) {
+      tracePeer(peer, 'datachannel.send.ready.failed', { error: String(err) });
+      peer.readyPathRetryable = true;
+      peer.reason = '正在检查 P2P 连接';
+      renderPeers();
+      return false;
+    }
+    peer.verified = true;
+    peer.readyPathRechecks = 0;
     peer.localReadySent = true;
     peer.ready = peer.remoteReady;
     peer.reason = peer.ready ? '文件直连就绪' : '文件通道已打开，等待对端完成安全路径验证';
@@ -1870,15 +1929,27 @@ function attachChannel(peer, channel) {
     tracePeer(peer, 'datachannel.open');
     void traceStats(peer, 'datachannel.open.stats');
     if (state.peers.get(peer.id) !== peer) return;
-    for (let count = 0; count < 20 && channel.readyState === 'open' &&
-         state.peers.get(peer.id) === peer; count += 1) {
-      if (await verifyPeerPath(peer)) return;
-      await new Promise(resolve => setTimeout(resolve, 600));
+    if (peer.initialPathPolling) return;
+    peer.initialPathPolling = true;
+    try {
+      for (let count = 0; count < 20 && channel.readyState === 'open' &&
+           state.peers.get(peer.id) === peer; count += 1) {
+        if (await verifyPeerPath(peer)) return;
+        await new Promise(resolve => setTimeout(resolve, 600));
+      }
+      if (state.peers.get(peer.id) !== peer || peer.verified || channel.readyState !== 'open') return;
+      peer.ready = false;
+      if (peer.readyPathRetryable && peer.readyPathRechecks < READY_PATH_RECHECK_MAX &&
+          peer.pc.connectionState === 'connected') {
+        peer.reason = '正在检查 P2P 连接';
+        schedulePeerTimeout(peer, READY_REANNOUNCE_DELAY_MS);
+      } else {
+        peer.reason = `拒绝传输：${peer.reason}`;
+      }
+      renderPeers();
+    } finally {
+      peer.initialPathPolling = false;
     }
-    if (state.peers.get(peer.id) !== peer || peer.verified) return;
-    peer.reason = `拒绝传输：${peer.reason}`;
-    peer.ready = false;
-    renderPeers();
   };
 }
 
@@ -3373,6 +3444,9 @@ function diagnosticsSnapshot() {
       readyEchoesSent: peer.readyEchoesSent || 0,
       remoteHostPairVerified: Boolean(peer.remoteHostPairVerified),
       route: peer.routeInfo,
+      readyPathRechecks: peer.readyPathRechecks || 0,
+      readyPathRetryable: Boolean(peer.readyPathRetryable),
+      lastReadyPathEvidence: peer.lastReadyPathEvidence || null,
       stage: peer.stage || 'unknown',
       attempt: peer.attempt,
       signalingState: peer.pc?.signalingState ?? 'unknown',
