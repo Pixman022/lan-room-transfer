@@ -647,11 +647,11 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
         assert hashlib.sha256(saved_bytes).hexdigest() == staged['sha256']
         blob_url = link.get_attribute('href')
         row = link.locator('xpath=../..')
-        save_page.once('dialog', lambda dialog: dialog.dismiss())
         row.get_by_role('button', name='清理缓存').click()
+        save_page.locator('#action-confirm-cancel').click()
         assert link.count() == 1, 'dismiss must preserve the download'
-        save_page.once('dialog', lambda dialog: dialog.accept())
         row.get_by_role('button', name='清理缓存').click()
+        save_page.locator('#action-confirm-accept').click()
         assert link.count() == 0, 'released cache must no longer expose a download link'
         assert save_page.evaluate('(name) => !window.__smokeReceiveJobs().some(job => job.name === name)', name)
         assert save_page.evaluate('async url => { try { await fetch(url); return false; } catch { return true; } }', blob_url), 'released object URL must not resolve'
@@ -667,8 +667,8 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
     assert info.value.suggested_filename == large_name
     assert hashlib.sha256(Path(info.value.path()).read_bytes()).hexdigest() == large_hash
     large_row = large_link.locator('xpath=../..')
-    save_page.once('dialog', lambda dialog: dialog.accept())
     large_row.get_by_role('button', name='清理缓存').click()
+    save_page.locator('#action-confirm-accept').click()
     assert large_link.count() == 0
     wrong = save_page.evaluate('([name, digest]) => window.__smokeReceiveLarge(name, digest)',
                                ['corrupt-large.bin', '0' * 64])
