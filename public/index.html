@@ -93,14 +93,14 @@
         </div>
       </div>
       <section id="qa-panel" class="panel qa-panel" hidden>
-        <div class="section-heading"><h2>并发验收 · 同步接收</h2><span class="muted small">仅 QA 模式</span></div>
-        <p class="muted small">各设备先准备接收，再由 A 发起同步开始。仍需通过 P2P 安全验证。</p>
-        <label for="qa-file">本机将接收的文件</label>
-        <select id="qa-file" aria-label="选择本机准备接收的文件"></select>
+        <div class="section-heading"><h2 data-home-en="QA · Synchronized receive">并发验收 · 同步接收</h2><span class="muted small" data-home-en="QA mode only">仅 QA 模式</span></div>
+        <p class="muted small" data-home-en="Prepare each device, then start on A. P2P safety verification is still required.">各设备先准备接收，再由 A 发起同步开始。仍需通过 P2P 安全验证。</p>
+        <label for="qa-file" data-home-en="File to receive on this device">本机将接收的文件</label>
+        <select id="qa-file" aria-label="选择本机准备接收的文件" data-home-aria-en="Choose a file to receive"></select>
         <div class="qa-actions">
-          <button id="qa-arm" class="secondary small-button" type="button">准备接收</button>
-          <button id="qa-start" class="primary small-button" type="button">同步开始（只在 A 点击）</button>
-          <button id="qa-cancel" class="quiet-button small-button" type="button">取消准备</button>
+          <button id="qa-arm" class="secondary small-button" type="button" data-home-en="Prepare receive">准备接收</button>
+          <button id="qa-start" class="primary small-button" type="button" data-home-en="Start together (on A only)">同步开始（只在 A 点击）</button>
+          <button id="qa-cancel" class="quiet-button small-button" type="button" data-home-en="Cancel preparation">取消准备</button>
         </div>
         <p id="qa-status" class="muted small" role="status" aria-live="polite">请选择文件后准备，三台设备均准备完成再统一开始。</p>
       </section>
@@ -155,6 +155,14 @@
         <p data-home-en="Files are sent directly between devices over an encrypted connection, without a server relay. To protect your files and privacy, use a trusted local network and share pairing codes only with people you trust.">文件通过设备间的加密连接直接传输，不经服务器中转。为保护文件安全与个人隐私，请使用可信的局域网，并仅向信任的对象分享配对码。</p>
       </div>
     </aside>
+  </dialog>
+  <dialog id="action-confirmation" class="orbit-guide action-confirmation" aria-labelledby="action-confirm-title" aria-describedby="action-confirm-message">
+    <h2 id="action-confirm-title"></h2>
+    <p id="action-confirm-message"></p>
+    <form method="dialog" class="confirmation-actions">
+      <button id="action-confirm-cancel" class="quiet-button" value="cancel" autofocus data-home-en="Cancel">取消</button>
+      <button id="action-confirm-accept" class="primary" value="confirm">确认</button>
+    </form>
   </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true" hidden>
     <span id="toast-icon" class="toast-icon" aria-hidden="true"><svg data-lucide="check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/static/lucide.svg#check"></use></svg></span>
