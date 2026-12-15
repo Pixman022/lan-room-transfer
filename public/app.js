@@ -1779,7 +1779,6 @@ function recordReadyPathVerdict(peer, verdict) {
     (peer.routeInfo.code === 'prflx-unverified' &&
       safeKinds.includes(verdict.localAddressKind) && safeKinds.includes(verdict.remoteAddressKind))
   );
-  if (verdict.allowed) peer.readyPathRechecks = 0;
 }
 // A transient RTC disconnect revokes transfer readiness. A healthy transport
 // alone cannot restore it: re-attest the CURRENT selected path first, then
@@ -1809,6 +1808,7 @@ async function restorePeerAfterTransientDisconnect(peer) {
       return;
     }
     peer.ready = true;
+    peer.readyPathRechecks = 0;
     peer.reason = '文件直连就绪';
     clearTimeout(peer.connectTimer);
     // Metadata is safe to replay on a freshly re-verified P2P connection.
@@ -1831,12 +1831,21 @@ async function verifyPeerPath(peer) {
   recordReadyPathVerdict(peer, verdict);
   peer.reason = peer.readyPathRetryable ? '正在检查 P2P 连接' : verdict.reason;
   if (verdict.allowed) {
-    peer.verified = true;
     tracePeer(peer, 'datachannel.send.ready');
     // The limited masked host/prflx exception requires a verified host/host
     // declaration; legacy ready packets never qualify for that exception.
-    peer.channel.send(JSON.stringify(verdict.hostHostVerified
-      ? { kind: 'ready', hostHostVerified: true } : { kind: 'ready' }));
+    try {
+      peer.channel.send(JSON.stringify(verdict.hostHostVerified
+        ? { kind: 'ready', hostHostVerified: true } : { kind: 'ready' }));
+    } catch (err) {
+      tracePeer(peer, 'datachannel.send.ready.failed', { error: String(err) });
+      peer.readyPathRetryable = true;
+      peer.reason = '正在检查 P2P 连接';
+      renderPeers();
+      return false;
+    }
+    peer.verified = true;
+    peer.readyPathRechecks = 0;
     peer.localReadySent = true;
     peer.ready = peer.remoteReady;
     peer.reason = peer.ready ? '文件直连就绪' : '文件通道已打开，等待对端完成安全路径验证';
