@@ -654,6 +654,7 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
         assert link.count() == 1, 'dismiss must preserve the download'
         row.get_by_role('button', name='清理缓存').click()
         save_page.locator('#action-confirm-accept').click()
+        link.wait_for(state='detached')
         assert link.count() == 0, 'released cache must no longer expose a download link'
         assert save_page.evaluate('(name) => !window.__smokeReceiveJobs().some(job => job.name === name)', name)
         assert save_page.evaluate('async url => { try { await fetch(url); return false; } catch { return true; } }', blob_url), 'released object URL must not resolve'
@@ -671,6 +672,7 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
     large_row = large_link.locator('xpath=../..')
     large_row.get_by_role('button', name='清理缓存').click()
     save_page.locator('#action-confirm-accept').click()
+    large_link.wait_for(state='detached')
     assert large_link.count() == 0
     wrong = save_page.evaluate('([name, digest]) => window.__smokeReceiveLarge(name, digest)',
                                ['corrupt-large.bin', '0' * 64])
