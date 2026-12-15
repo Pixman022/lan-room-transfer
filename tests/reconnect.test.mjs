@@ -4201,6 +4201,49 @@ test('T03: a newly created same-code room does not revive an absent remote sende
 });
 
 
+test('empty ordinary binary frames never retain chunks or extend the receive stall deadline', async()=>{
+  const t=harness({realChecksum:true});
+  t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  await join(t,t.FakeWebSocket.sockets[0]);
+  await t.run('createPeer("sender","Desktop",true,"gen-sender")');
+  const peer=t.state.peers.get('sender');peer.ready=true;peer.channel.readyState='open';
+  peer.pc.connectionState='connected';peer.pc.iceConnectionState='connected';
+  t.state.offers.set('sender:offer-empty-frames',{peerId:'sender',offerId:'offer-empty-frames',
+    files:[{id:'f',name:'valid.txt',size:5,status:'pending'}]});
+  t.run("acceptFile(state.offers.get('sender:offer-empty-frames'),state.offers.get('sender:offer-empty-frames').files[0])");
+  const start=()=>t.run("receiveChannel(state.peers.get('sender'),JSON.stringify({kind:'file-start',offerId:'offer-empty-frames',fileId:'f',size:5}))");
+  const empty=()=>t.run("for(let i=0;i<100;i++)handleBinary(state.peers.get('sender'),new ArrayBuffer(0))");
+  await start();
+  const job=t.state.active;
+  const timerId=job.timer;
+  const timer=t.timers.get(timerId);
+  empty();
+  assert.equal(job.chunks.length,0);
+  assert.equal(job.received,0);
+  assert.equal(job.timer,timerId);
+  assert.equal(t.timers.get(timerId),timer);
+  t.timers.delete(timerId);timer.cb();
+  assert.equal(job.status,'失败：传输停滞超时');
+  assert.equal(t.state.active,null);
+  t.run('retryJob(state.jobs[0])');
+  await start();
+  empty();
+  // The harness exposes the host ArrayBuffer constructor; construct the
+  // payload with it rather than a VM-realm Uint8Array-owned buffer.
+  t.run("window.validFrame=new ArrayBuffer(5);new Uint8Array(window.validFrame).set([104,101,108,108,111]);handleBinary(state.peers.get('sender'),window.validFrame)");
+  assert.equal(job.chunks.length,1);
+  assert.equal(job.received,5);
+  const afterProgress=job.timer;
+  empty();
+  assert.equal(job.chunks.length,1);
+  assert.equal(job.timer,afterProgress);
+  const digest=await realSha256Hex(new Blob(['hello']));
+  await t.run("receiveChannel(state.peers.get('sender'),JSON.stringify({kind:'file-end',offerId:'offer-empty-frames',fileId:'f',sha256:'"+digest+"'}))");
+  assert.equal(job.status,'校验通过，点击保存');
+  assert.equal(await job.blob.text(),'hello');
+  assert.equal(job.chunks.length,0);
+});
+
 test('terminal receive diagnostics distinguish complete file-end, missing chunks, and an ignored end', async () => {
   const t=await linkedFilePeers();
   const content=new Blob(['complete byte stream']);
