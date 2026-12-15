@@ -3886,7 +3886,7 @@ test('T03: keepalive timeout preserves active and queued receive intents for ver
 
 // Same-channel recovery must drain the old ordinary raw-frame send before
 // restarting the authorized job. A catalog replay is not a drain ACK.
-test('RTC interruption preserves active and queued intent and drains old bytes before restart',async()=>{
+test('RTC interruption retains the verified prefix and queued intent, drains old bytes and resumes',async()=>{
   const t=await linkedFilePeers({realRoutePolicy:true});
   t.a.pc.getStats=async()=>goodPathStats();
   t.b.pc.getStats=async()=>goodPathStats();
@@ -3913,7 +3913,7 @@ test('RTC interruption preserves active and queued intent and drains old bytes b
   const [active,queued]=t.receiver.state.jobs;
   t.b.pc.connectionState='disconnected';t.b.pc.onconnectionstatechange();
   assert.equal(active.recovering,true);
-  assert.equal(active.received,0,'this release restarts, not byte-resumes');
+  assert.equal(active.received,256*1024,'retain the accepted prefix in the live page');
   assert.equal(queued.recovering,true);
   assert.equal(t.receiver.state.active,null);
   assert.equal(t.receiver.state.queue.length,0);
@@ -3927,7 +3927,7 @@ test('RTC interruption preserves active and queued intent and drains old bytes b
   await t.receiver.run('receiveChannel(state.peers.get("sender"),new ArrayBuffer(16384))');
   await t.receiver.run('receiveChannel(state.peers.get("sender"),JSON.stringify({kind:"file-drain-ack",nonce:"wrong"}))');
   assert.equal(t.b.receiveDrain.nonce,nonce);
-  assert.equal(active.received,0);
+  assert.equal(active.received,256*1024);
   assert.equal(requestCount(),1);
   releaseRead(await original.slice(256*1024).arrayBuffer());
   await flushUntil(()=>t.receiver.state.jobs.every(j=>j.status==='校验通过，点击保存'),6000);
@@ -3941,8 +3941,106 @@ test('RTC interruption preserves active and queued intent and drains old bytes b
   assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(original));
   assert.equal(await t.receiver.savedBlobs[1].text(),'queued next file');
   assert.equal(t.receiver.run('diagnosticsSnapshot().receive.recent[0].connectionRestarts'),1);
+  assert.equal(t.receiver.run('diagnosticsSnapshot().receive.recent[0].resumedBytes'),256*1024);
+  assert.equal(t.receiver.run('diagnosticsSnapshot().receive.recent[0].resumeCount'),1);
+  const requests=t.receiverMessages.filter(x=>typeof x==='string').map(JSON.parse).filter(m=>m.kind==='request-file');
+  assert.equal(requests[1].offset,256*1024);
+  assert.equal(requests[1].prefixSha256,await realSha256Hex(original.slice(0,256*1024)));
+  assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).reduce((n,b)=>n+b.byteLength,0),
+    original.size+second.size,'prefix was not sent again');
   assert.equal(t.receiver.run('diagnosticsSnapshot().peers[0].transfer.drainPending'),false);
 });
+// Model the verified catalog replay on a fresh peer connection with a
+// retained, real in-page prefix. No wire bytes from the old channel exist.
+async function retainedPrefixHarness({large=false,full=false,corrupt=false,legacy=false}={}){
+  const t=await linkedFilePeers({realRoutePolicy:true});
+  t.a.pc.getStats=async()=>goodPathStats();t.b.pc.getStats=async()=>goodPathStats();
+  const size=large?WEBCRYPTO_BLOB_LIMIT+111:256*1024+77;
+  const bytes=new Uint8Array(size);
+  for(let i=0;i<size;i++)bytes[i]=(i*31+Math.floor(i/251))%256;
+  const original=new Blob([bytes]);
+  const offset=full?size:3*16384;
+  const prefix=bytes.slice(0,offset);
+  if(corrupt)prefix[7]^=255;
+  t.sender.state.outbound.set('offer-prefix',new Map([['f1',original]]));
+  t.sender.state.ownOffers.push({offerId:'offer-prefix',files:[{id:'f1',name:'prefix.bin',size}]});
+  const chunks=[];
+  for(let pos=0;pos<offset;pos+=16384)chunks.push(prefix.slice(pos,Math.min(offset,pos+16384)).buffer);
+  const job={peerId:'sender',offerId:'offer-prefix',fileId:'f1',name:'prefix.bin',size,
+    received:offset,chunks,status:'等待连接恢复后继续接收',recovering:true,cancelled:false,url:null,
+    resumeEligible:true,peerRecoveryCount:1,receiveHash:null};
+  if(large){job.receiveHash=createIncrementalSha256();for(const chunk of chunks)job.receiveHash.update(new Uint8Array(chunk));}
+  t.receiver.state.jobs.push(job);
+  if(legacy){
+    await t.receiver.run(`receiveChannel(state.peers.get('sender'),JSON.stringify({kind:'file-list',
+      offerId:'offer-prefix',files:[{id:'f1',name:'prefix.bin',size:${size}}]}))`);
+  }else t.sender.run('syncSharedOffers(state.peers.get("receiver"))');
+  return {t,job,original,offset};
+}
+for(const opts of [{},{large:true},{full:true},{corrupt:true},{legacy:true}]){
+  test('retained prefix on fresh channel: '+JSON.stringify(opts),async()=>{
+    const {t,job,original,offset}=await retainedPrefixHarness(opts);
+    await flushUntil(()=>job.url||job.status.startsWith('失败'),10000);
+    const req=t.receiverMessages.filter(x=>typeof x==='string').map(JSON.parse).find(m=>m.kind==='request-file');
+    const binaryBytes=t.senderMessages.filter(x=>x instanceof ArrayBuffer).reduce((n,b)=>n+b.byteLength,0);
+    if(opts.corrupt){
+      assert.equal(job.status,'失败：已接收数据与原文件不一致，请手动重试');
+      assert.equal(binaryBytes,0,'mismatch never releases suffix bytes');
+      assert.equal(t.receiver.savedBlobs.length,0);
+      assert.equal(job.chunks.length,0);
+      assert.equal(job.receiveHash,null);
+    }else{
+      assert.equal(job.status,'校验通过，点击保存');
+      assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(original));
+      assert.equal(binaryBytes,opts.legacy?original.size:original.size-offset);
+      assert.equal(job.resumedBytes||0,opts.legacy?0:offset);
+      assert.equal(req.offset,opts.legacy?undefined:offset);
+      assert.equal(job.chunks.length,0);
+      assert.equal(job.receiveHash,null);
+    }
+  });
+}
+test('wrong resume attempt and legacy response cannot activate a pending resumed receiver',async()=>{
+  const t=harness({realChecksum:true});
+  t.run(`state.code='5832';window.sent=[];
+    state.peers.set('sender',{id:'sender',name:'Phone',ready:true,channel:{readyState:'open',ordered:true,
+      send(data){window.sent.push(JSON.parse(data));}}});
+    state.jobs=[{peerId:'sender',offerId:'offer-a',fileId:'f1',name:'first.bin',size:32768,
+      status:'等待连接恢复后继续接收',received:16384,chunks:[new ArrayBuffer(16384)],
+      url:null,cancelled:false,recovering:true,resumeEligible:true,peerRecoveryCount:1}];`);
+  await t.run('receiveChannel(state.peers.get("sender"),JSON.stringify({kind:"file-list",resumeVersion:1,offerId:"offer-a",files:[{id:"f1",name:"first.bin",size:32768}]}))');
+  await flushUntil(()=>t.run('Boolean(state.active?.resumeAttempt?.requested)'));
+  const job=t.state.active;
+  await t.run('receiveChannel(state.peers.get("sender"),JSON.stringify({kind:"file-start",offerId:"offer-a",fileId:"f1",size:32768,offset:16384,resumeVersion:1,resumeAttempt:"wrong",prefixSha256:state.active.resumeAttempt.digest}))');
+  await t.run('receiveChannel(state.peers.get("sender"),JSON.stringify({kind:"file-start",offerId:"offer-a",fileId:"f1",size:32768}))');
+  t.run('handleBinary(state.peers.get("sender"),new ArrayBuffer(16384))');
+  assert.equal(job.received,16384);
+  assert.equal(job.status,'等待发送端');
+  await t.run('receiveChannel(state.peers.get("sender"),JSON.stringify({kind:"file-start",offerId:"offer-a",fileId:"f1",size:32768,offset:0,resumeVersion:1,resumeAttempt:state.active.resumeAttempt.id,prefixSha256:state.active.resumeAttempt.digest}))');
+  assert.equal(job.status,'失败：续传确认无效，请重新配对');
+  assert.equal(job.chunks.length,0);
+  assert.equal(t.state.peers.get('sender').receiveDrain.failed,true);
+});
+test('cancel while verifying prefix releases retained data and sends no late request',async()=>{
+  const t=harness({realChecksum:true});
+  t.run(`state.code='5832';window.sent=[];
+    sha256Hex=()=>new Promise(resolve=>{window.releasePrefixHash=resolve});
+    state.peers.set('sender',{id:'sender',name:'Phone',ready:true,channel:{readyState:'open',ordered:true,
+      send(data){window.sent.push(JSON.parse(data));}}});
+    state.jobs=[{peerId:'sender',offerId:'offer-a',fileId:'f1',name:'first.bin',size:32768,
+      status:'等待连接恢复后继续接收',received:16384,chunks:[new ArrayBuffer(16384)],
+      url:null,cancelled:false,recovering:true,resumeEligible:true,peerRecoveryCount:1}];`);
+  await t.run('receiveChannel(state.peers.get("sender"),JSON.stringify({kind:"file-list",resumeVersion:1,offerId:"offer-a",files:[{id:"f1",name:"first.bin",size:32768}]}))');
+  const job=t.state.active;
+  assert.equal(job.status,'正在验证已接收的数据');
+  t.run('cancelJob(state.active);window.releasePrefixHash("a".repeat(64))');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(job.status,'已取消');
+  assert.equal(job.chunks.length,0);
+  assert.equal(job.resumeAttempt,null);
+  assert.equal(t.run('window.sent.filter(m=>m.kind==="request-file").length'),0);
+});
+
 test('RTC peer replacement reuses receive intent only after matching fresh verified catalog',async()=>{
   const t=harness();
   t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
