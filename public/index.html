@@ -82,7 +82,7 @@
         </div>
         <div class="room-heading-copy">
           <div class="room-title-line">
-            <h1><button id="copy-code" class="copy-code-value" type="button" aria-label="复制配对码" data-home-aria-en="Copy pairing code" title="复制配对码"><span id="room-name">—</span><svg class="copy-code-icon" data-lucide="copy" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/static/lucide.svg#copy"></use></svg></button></h1>
+            <h1 id="room-name">—</h1>
             <button id="copy-room-link" class="copy-room-code invite-button" type="button" aria-label="复制邀请链接" data-home-aria-en="Copy invite link" title="复制邀请链接">
               <svg data-lucide="link" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/static/lucide.svg#link"></use></svg><span class="invite-label" data-home-en="Invite">邀请</span>
             </button>
@@ -118,8 +118,15 @@
           <input id="send-files" type="file" multiple hidden aria-label="选择要发送的文件" data-home-aria-en="Choose files to share" />
         </section>
         <div class="stack room-right">
-          <section class="panel upload-panel">
-            <div class="section-heading"><h2 data-home-en="My shared files">我的分享</h2><span class="muted small" id="shared-count">0 个文件</span></div>
+          <div id="file-tabs" class="file-tabs" hidden>
+            <div class="file-tab-list" role="tablist" aria-label="文件管理" data-home-aria-en="File management">
+              <button id="share-tab" type="button" role="tab" aria-selected="true" aria-controls="share-panel"><span data-home-en="My shared files">我的分享</span><span id="share-tab-count" class="file-tab-count">0</span></button>
+              <button id="receive-tab" type="button" role="tab" aria-selected="false" aria-controls="receive-panel" tabindex="-1"><span data-home-en="Receive files">接收文件</span><span id="receive-tab-count" class="file-tab-count">0</span></button>
+            </div>
+            <p id="receive-tab-status" class="file-tab-status" role="status" aria-live="polite" hidden></p>
+          </div>
+          <section class="panel upload-panel" id="share-panel" aria-labelledby="share-panel-title">
+            <div class="section-heading"><h2 id="share-panel-title" data-home-en="My shared files">我的分享</h2><span class="muted small" id="shared-count">0 个文件</span></div>
             <button class="drop-zone" id="drop-zone" type="button" aria-label="添加文件" data-home-aria-en="Add files">
               <span class="drop-symbol" aria-hidden="true"><svg data-lucide="upload" width="27" height="27" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/static/lucide.svg#upload"></use></svg><svg class="drop-add-icon" data-lucide="plus" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/static/lucide.svg#plus"></use></svg></span>
               <strong><span class="drop-add-copy" data-home-en="Add files">添加文件</span><span class="drop-pointer-copy" data-home-en="Drag files here">拖放文件到这里</span><span class="drop-touch-copy" data-home-en="Choose files">选择文件</span></strong>
@@ -128,8 +135,8 @@
             <p class="shared-availability muted small" id="shared-availability" hidden></p>
             <div class="sent-files" id="sent-files" hidden></div>
           </section>
-          <section class="panel">
-            <div class="section-heading"><h2 data-home-en="Receive files">接收文件</h2><span class="muted small" id="request-count">0 个</span></div>
+          <section class="panel receive-panel" id="receive-panel" aria-labelledby="receive-panel-title">
+            <div class="section-heading"><h2 id="receive-panel-title" data-home-en="Receive files">接收文件</h2><span class="muted small" id="request-count">0 个</span></div>
             <p id="receive-wake-status" class="muted small" role="status" hidden></p>
             <div id="incoming-requests" class="request-list"><p class="empty">暂无文件</p></div>
           </section>
