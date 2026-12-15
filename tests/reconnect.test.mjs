@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { isHostCandidateLine, inspectSelectedPath as inspectRealPath } from '../public/route-policy.js';
 import { sha256Hex as realSha256Hex, isSha256Hex as realIsSha256Hex, verifySha256 as realVerifySha256, WEBCRYPTO_BLOB_LIMIT, createIncrementalSha256 } from '../public/checksum.js';
 
-import { createRoomShareLink, parseRoomShareHash } from '../public/room-code.js';
+import { createRoomShareLink, parseRoomShareHash, normalizeRoomCode } from '../public/room-code.js';
 import * as streamProtocol from '../public/stream-protocol.js';
 import { createStreamReceiver } from '../public/stream-receive.js';
 
@@ -15,7 +15,7 @@ const appSource = readFileSync(new URL('../public/app.js', import.meta.url), 'ut
   .split('\n').filter(line => !line.startsWith('import ')).join('\n');
 
 // Exercise the real room controller against DOM/WebSocket stubs, without network access.
-function harness({debug = false, realRoutePolicy = false, realChecksum = false, qa = false, compactDom = false, hash = '', rememberedCode = null} = {}) {
+function harness({debug = false, realRoutePolicy = false, realChecksum = false, qa = false, compactDom = false, hash = '', rememberedCode = null, storedSession, storedMirrorCode, storageFailures = []} = {}) {
   const debugMessages = [];
   const savedBlobs = [];
   const revokedUrls = [];
@@ -45,10 +45,16 @@ function harness({debug = false, realRoutePolicy = false, realChecksum = false, 
   let nextTimer = 0;
   const storage = new Map();
   if (rememberedCode) storage.set('lan-room-session', JSON.stringify({code:rememberedCode,id:'old-id',token:'old-token'}));
+  if (storedSession !== undefined) storage.set('lan-room-session', storedSession);
+  if (storedMirrorCode !== undefined) storage.set('lan-room-mirror-code', storedMirrorCode);
+  const checkStorage = (operation, key) => {
+    if (key === 'lan-room-session' && storageFailures.includes(operation))
+      throw Error('session storage denied');
+  };
   const sessionStorage = {
-    getItem: key => storage.get(key) ?? null,
-    setItem: (key, value) => storage.set(key, value),
-    removeItem: key => storage.delete(key),
+    getItem: key => { checkStorage('get', key); return storage.get(key) ?? null; },
+    setItem: (key, value) => { checkStorage('set', key); storage.set(key, value); },
+    removeItem: key => { checkStorage('remove', key); storage.delete(key); },
   };
   class FakeWebSocket {
     static CONNECTING = 0;
@@ -144,7 +150,7 @@ function harness({debug = false, realRoutePolicy = false, realChecksum = false, 
     getOrCreateDeviceName: () => 'Amber Fox',
     generateDeviceName: () => 'Amber Fox',
     deviceAvatar: () => 'radial-gradient(circle, #fff, #aaa)',
-    normalizeRoomCode: code => code, createRoomShareLink, parseRoomShareHash,
+    normalizeRoomCode, createRoomShareLink, parseRoomShareHash,
     generateRandomRoomCode: () => '5832',
   });
   vm.runInContext(appSource, context, {filename:'app.js'});
@@ -4325,6 +4331,82 @@ test('unsettled writer blocks a new stream until actual abort result after recov
   assert.equal(job.recovering,false);
 });
 
+
+test('invalid stored session or mirror values cannot interfere with fresh room entry', async () => {
+  const invalid = ['{broken', '42', '[]', JSON.stringify({code:'PREVIOUS'}),
+    JSON.stringify({code:'PREVIOUS',id:'old-id',token:{}}),
+    JSON.stringify({code:'PREVIOUS',id:'old-id',token:'不合法'}),
+    JSON.stringify({code:'bad!',id:'old-id',token:'old-token'}),
+    JSON.stringify({code:'ROOM42',id:'old-id',token:'x'.repeat(129)})];
+  for (const storedSession of invalid) {
+    const t=harness({storedSession,storedMirrorCode:'old!'});
+    assert.equal(t.elements.get('room-code-input').value,'5832');
+    assert.equal(t.run('remembered()'),null);
+    assert.equal(t.run("sessionStorage.getItem('lan-room-session')"),null);
+    assert.equal(t.run("sessionStorage.getItem('lan-room-mirror-code')"),null);
+    await t.elements.get('enter-room').onclick();
+    const ws=t.FakeWebSocket.sockets[0];
+    ws.open();
+    assert.equal(ws.sent[0].code,'5832');
+    assert.equal(ws.sent[0].id,undefined);
+    assert.equal(ws.sent[0].token,undefined);
+  }
+});
+
+test('valid stored session still prefills and resumes only on explicit entry', async () => {
+  const t=harness({rememberedCode:'PREVIOUS'});
+  assert.equal(t.elements.get('room-code-input').value,'PREVIOUS');
+  assert.equal(t.FakeWebSocket.sockets.length,0);
+  await t.elements.get('enter-room').onclick();
+  const socket=t.FakeWebSocket.sockets[0];
+  socket.open();
+  assert.equal(socket.sent[0].id,'old-id');
+  assert.equal(socket.sent[0].token,'old-token');
+  assert.equal(socket.sent[0].code,'PREVIOUS');
+});
+
+test('blocked session writes and removals cannot interrupt welcome, peer setup or Leave', async () => {
+  const t=harness({rememberedCode:'5832',storageFailures:['set','remove']});
+  t.run("window.localStorage.setItem('orbit-pair-language','en');window.localStorage.setItem('orbit-pair-theme','dark');window.localStorage.setItem('device-key','Custom Device')");
+  await t.elements.get('enter-room').onclick();
+  const socket=t.FakeWebSocket.sockets[0];
+  socket.open();
+  await t.run('handleServer({type:"welcome",code:"5832",id:"new-id",token:"new-token",generation:"gen-1",name:"Amber Fox",peers:[{id:"other",name:"Phone",generation:"gen-2"}]})');
+  assert.equal(t.state.code,'5832');
+  assert.equal(t.state.peers.size,1);
+  assert.equal(t.elements.get('room-screen').hidden,false);
+  assert.equal(t.elements.get('enter-room').disabled,false);
+  assert.equal(t.run('remembered().id'),'new-id');
+  assert.equal(t.run('remembered().token'),'new-token');
+  assert.ok(t.run('signalKeepaliveTimer!==null'));
+  t.run('leaveRoomLocally()');
+  assert.equal(t.state.code,'');
+  assert.equal(t.state.peers.size,0);
+  assert.equal(t.elements.get('room-screen').hidden,true);
+  assert.equal(t.run('remembered()'),null);
+  assert.equal(t.run('signalKeepaliveTimer'),null);
+  assert.equal(t.run("window.localStorage.getItem('orbit-pair-language')"),'en');
+  assert.equal(t.run("window.localStorage.getItem('orbit-pair-theme')"),'dark');
+  assert.equal(t.run("window.localStorage.getItem('device-key')"),'Custom Device');
+  await t.elements.get('enter-room').onclick();
+  const next=t.FakeWebSocket.sockets.at(-1);
+  next.open();
+  assert.equal(next.sent[0].id,undefined,'failed removal must not revive an old token in this tab');
+  assert.equal(next.sent[0].token,undefined);
+});
+
+test('blocked session reads fall back to a fresh code, then live session works in memory', async () => {
+  const t=harness({rememberedCode:'PREVIOUS',storageFailures:['get','set','remove']});
+  assert.equal(t.elements.get('room-code-input').value,'5832');
+  await t.elements.get('enter-room').onclick();
+  const ws=t.FakeWebSocket.sockets[0];
+  await join(t,ws);
+  assert.equal(ws.sent[0].id,undefined);
+  assert.equal(t.run('remembered().id'),'local-id');
+  assert.equal(t.elements.get('room-screen').hidden,false);
+  t.run('leaveRoomLocally()');
+  assert.equal(t.run('remembered()'),null);
+});
 
 test('room invitation overrides prior input but does not enter until explicit click', async () => {
   const t=harness({hash:'#room=next2026',rememberedCode:'PREVIOUS'});

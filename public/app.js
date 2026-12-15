@@ -1166,14 +1166,36 @@ function finishDeviceNameEdit(labelId, cancel = false) {
   }
   updateDeviceAvatar();
 }
+// Storage is optional. Keep this tab's latest session (or deliberate
+// forget) authoritative even when the browser refuses writes/removals.
+let roomSessionOverride;
 function rememberRoom() {
-  sessionStorage.setItem('lan-room-session', JSON.stringify({
-    code: state.code, id: state.id, token: state.token,
-  }));
+  roomSessionOverride = { code: state.code, id: state.id, token: state.token };
+  try { sessionStorage.setItem('lan-room-session', JSON.stringify(roomSessionOverride)); }
+  catch { /* The active room can continue without persistent session data. */ }
+}
+function forgetRoom() {
+  roomSessionOverride = null;
+  try { sessionStorage.removeItem('lan-room-session'); }
+  catch { /* Never block explicit Leave on browser storage. */ }
 }
 function remembered() {
-  try { return JSON.parse(sessionStorage.getItem('lan-room-session') || 'null'); }
-  catch { return null; }
+  if (roomSessionOverride !== undefined) return roomSessionOverride;
+  try {
+    const value = JSON.parse(sessionStorage.getItem('lan-room-session') || 'null');
+    if (value === null) return null;
+    // Only the current server session shape may be sent for restoration.
+    // Older or malformed records must not turn a fresh entry into an error.
+    const credential = text => typeof text === 'string' && text.length > 0 &&
+      text.length <= 128 && !/[^A-Za-z0-9_-]/.test(text);
+    if (typeof value?.code === 'string' &&
+        value.code === normalizeRoomCode(value.code) &&
+        credential(value.id) && credential(value.token)) {
+      return { code: value.code, id: value.id, token: value.token };
+    }
+  } catch { /* Malformed JSON or blocked storage. */ }
+  forgetRoom();
+  return null;
 }
 // WebSocket preserves message arrival order; await each SDP/ICE operation in that order.
 // Async event listeners without a queue race setRemoteDescription and ICE candidates.
@@ -4086,8 +4108,16 @@ async function suggestCode() {
 }
 const priorSession = remembered();
 let priorMirrorCode = null;
-try { priorMirrorCode = sessionStorage.getItem('lan-room-mirror-code'); }
-catch { /* Storage may be blocked. */ }
+try {
+  const stored = sessionStorage.getItem('lan-room-mirror-code');
+  if (stored !== null) {
+    if (typeof stored === 'string' && stored === normalizeRoomCode(stored)) priorMirrorCode = stored;
+    else sessionStorage.removeItem('lan-room-mirror-code');
+  }
+} catch {
+  try { sessionStorage.removeItem('lan-room-mirror-code'); }
+  catch { /* Storage may be blocked. */ }
+}
 const sharedCode = parseRoomShareHash(location.hash);
 if (sharedCode) {
   codeInput.value = sharedCode;
@@ -4176,7 +4206,7 @@ function leaveRoomLocally() {
   signalRecover = null;
   qaCancelPlan();
   reconnectAttempts = 0;
-  sessionStorage.removeItem('lan-room-session');
+  forgetRoom();
   for (const job of state.jobs) {
     if (job.streamSession) stopStreamReceive(job,'失败：已断开配对',true);
     if (job.timer) clearTimeout(job.timer);
