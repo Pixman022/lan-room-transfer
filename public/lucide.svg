@@ -99,4 +99,18 @@
   <symbol id="loader-circle" viewBox="0 0 24 24">
     <path d="M21 12a9 9 0 1 1-6.219-8.56" />
   </symbol>
+  <!-- copy: upstream blob f62ce99c1f34989a5f70cd15192f8adf9140f4ed -->
+  <symbol id="copy" viewBox="0 0 24 24">
+    <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+    <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+  </symbol>
+  <!-- plus: upstream blob 41f92bb93eb6626368d71c9884127bbcf7d3ccdf -->
+  <symbol id="plus" viewBox="0 0 24 24">
+    <path d="M5 12h14" />
+    <path d="M12 5v14" />
+  </symbol>
+  <!-- chevron-down: upstream blob e70d30b88399a721cd5d20d0d26756608cf8c42b -->
+  <symbol id="chevron-down" viewBox="0 0 24 24">
+    <path d="m6 9 6 6 6-6" />
+  </symbol>
 </svg>
