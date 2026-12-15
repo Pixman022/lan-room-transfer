@@ -904,6 +904,9 @@ with sync_playwright() as playwright:
         assert page.evaluate('window.__demo.state.jobs.length') == 2
         page.get_by_role('button', name='清除记录', exact=True).click()
         page.locator('#action-confirm-accept').click()
+        # Native dialog close is dispatched asynchronously. Wait for the
+        # requested state transition, not merely the button's click event.
+        page.wait_for_function('window.__demo.state.jobs.length === 1')
         assert page.evaluate('window.__demo.state.jobs.length') == 1
         assert page.locator('#request-count').inner_text() == '2 个文件'
         assert page.locator('#incoming-requests a.download-link[download="Design.pdf"]').count() == 1
