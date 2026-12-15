@@ -780,6 +780,61 @@ test('unsafe path discovered after missing selection aborts without sending extr
   assert.equal(t.sender.run('diagnosticsSnapshot().peers[0].transfer.pathRechecksRetried'),1);
 });
 
+// Physical retest evidence: the browser reported its selected nominated
+// host/host pair as in-progress, not absent. Never send while it settles.
+for (const outcome of ['quick','late','persistent','unsafe','cancelled','not-nominated']) {
+  test(`selected nominated host pair settling: ${outcome}`,async()=>{
+    const t=await linkedFilePeers({realRoutePolicy:true});
+    t.a.localReadySent=true;
+    let checks=0;
+    const settleSamples=outcome==='quick'?1:outcome==='late'?5:Infinity;
+    t.a.pc.getStats=async()=>{
+      checks++;
+      if(checks<=2 || checks>2+settleSamples) return goodPathStats();
+      if(outcome==='unsafe' && checks===4) return goodPathStats('relay');
+      const stats=goodPathStats();
+      stats.get('local').address='local-device.local';
+      stats.get('remote').address='remote-device.local';
+      stats.get('pair').state='in-progress';
+      if(outcome==='not-nominated') stats.get('pair').nominated=false;
+      return stats;
+    };
+    const original=offerLargeFile(t);
+    const delays=outcome==='not-nominated'?[250,250]:[25,75,150,250,250,250,500,500]
+      .slice(0, outcome==='quick'||outcome==='unsafe'||outcome==='cancelled'?1:outcome==='late'?5:8);
+    for(const delay of delays){
+      await flushUntil(()=>[...t.sender.transportTimers.values()].some(timer=>timer.ms===delay));
+      assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,16,
+        'new bytes must stay paused while the selected pair is not approved');
+      if(outcome==='cancelled'){
+        t.receiver.run('cancelJob(state.jobs[0])');
+        await flushUntil(()=>t.a.sending.get('big')?.cancelled===true);
+      }
+      routeTimer(t,delay);
+    }
+    const recovered=outcome==='quick'||outcome==='late';
+    const expectedStatus=recovered?'校验通过，点击保存':outcome==='cancelled'?'已取消':'传输途中路径检查失败';
+    await flushUntil(()=>t.receiver.state.jobs[0].status.includes(expectedStatus));
+    const diag=t.sender.run('diagnosticsSnapshot().peers[0].transfer');
+    assert.equal(diag.pathRechecksRetried,delays.length);
+    assert.equal(diag.pathRecheckScheduledMs,delays.reduce((n,d)=>n+d,0));
+    assert.equal(diag.pathRechecksRecovered,recovered?1:0);
+    assert.equal(diag.pathRechecksFailed,recovered||outcome==='cancelled'?0:1);
+    if(recovered){
+      assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(original));
+    }else{
+      assert.equal(t.receiver.savedBlobs.length,0);
+      assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,16);
+      if(outcome==='persistent'){
+        assert.equal(diag.lastFailedPath.evidence.kind,'selected-pair-not-succeeded');
+        assert.equal(diag.lastFailedPath.evidence.pairState,'in-progress');
+        assert.equal(diag.lastFailedPath.evidence.nominated,'yes');
+      }
+      if(outcome==='unsafe') assert.equal(diag.lastFailedPath.code,'non-host');
+    }
+  });
+}
+
 test('an unsafe selected candidate immediately stops transfer without retrying or sending more bytes', async () => {
   const t=await linkedFilePeers({realRoutePolicy:true});
   let checks=0;
