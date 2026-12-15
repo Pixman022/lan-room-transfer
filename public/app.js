@@ -9,6 +9,10 @@ import { generateRandomRoomCode, normalizeRoomCode, createRoomShareLink, parseRo
 // Advisory only: the receiver still buffers complete files in browser memory.
 const LARGE_FILE_WARNING_BYTES = 32 * 1024 * 1024;
 const CHUNK_SIZE = 16 * 1024;
+const PATH_CHECK_CHUNKS = 16;
+// Read at most one path-check interval at a time, but keep the wire
+// frames at 16 KiB. QA stream credit still governs its own per-frame reads.
+const ORDINARY_READ_BATCH_BYTES = CHUNK_SIZE * PATH_CHECK_CHUNKS;
 const ORDINARY_SEND_BUFFER_MAX = 512 * 1024;
 const ORDINARY_SEND_BUFFER_LOW = 384 * 1024;
 const MAX_FILES = 20;
@@ -2435,14 +2439,33 @@ async function startSendingFile(peer, request) {
       return;
     }
     if (!sendControl('file-start', { offerId: request.offerId, fileId: request.fileId, size: file.size })) throw new Error('设备连接断开');
+    let readBatch = null;
     for (let offset = 0, block = 0; offset < file.size; offset += CHUNK_SIZE, block += 1) {
       if (token.cancelled) break;
       const length = Math.min(CHUNK_SIZE, file.size - offset);
+      const batchStart = block % PATH_CHECK_CHUNKS === 0;
       const waited = stream && await waitForStreamCapacity(length);
       if (token.cancelled) break;
-      if ((block % 16 === 0 || waited) && !await requireTransferPath(peer, token, '传输途中')) break;
-      if (stream && !isCurrentSend()) throw Error('设备直连状态已改变，已停止发送');
-      const chunk = await file.slice(offset, offset + CHUNK_SIZE).arrayBuffer();
+      if ((batchStart || waited) && !await requireTransferPath(peer, token, '传输途中')) break;
+      if (!isCurrentSend()) throw Error('设备直连状态已改变，已停止发送');
+      let chunk;
+      if (stream) {
+        chunk = await file.slice(offset, offset + CHUNK_SIZE).arrayBuffer();
+      } else {
+        // Do not prefetch the next batch before its fresh path approval.
+        // Keep only one bounded read buffer, including a partial final batch.
+        if (batchStart) {
+          readBatch = null;
+          const end = Math.min(file.size, offset + ORDINARY_READ_BATCH_BYTES);
+          readBatch = await file.slice(offset, end).arrayBuffer();
+          if (token.cancelled) break;
+          if (!isCurrentSend()) throw Error('设备直连状态已改变，已停止发送');
+          if (readBatch.byteLength !== end - offset) throw Error('文件数据块大小不匹配');
+        }
+        const start = offset % ORDINARY_READ_BATCH_BYTES;
+        chunk = start === 0 && length === readBatch.byteLength
+          ? readBatch : readBatch.slice(start, start + length);
+      }
       if (stream) {
         // Other control packets may have used buffer space while reading.
         if (await waitForStreamCapacity(length) && !await requireTransferPath(peer, token, '传输途中')) break;
