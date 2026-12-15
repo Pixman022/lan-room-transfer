@@ -421,7 +421,10 @@ with sync_playwright() as playwright:
             assert incoming['y'] >= upload['y'] + upload['height']
             assert page.locator('.room-right').evaluate("node => getComputedStyle(node).flexDirection") == 'column'
             assert page.locator('#drop-zone').evaluate("node => getComputedStyle(node).flexDirection") == 'column'
-            assert page.locator('#sent-files').evaluate("node => node.previousElementSibling.id") == 'drop-zone'
+            # The compact availability hint sits between the add-files control and list.
+            assert page.locator('#sent-files').evaluate("node => node.previousElementSibling.id") == 'shared-availability'
+            assert page.locator('#shared-availability').evaluate("node => node.previousElementSibling.id") == 'drop-zone'
+            assert page.locator('#shared-availability').is_hidden()
             assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
         assert_workspace_geometry(width)
         if width > 860:
