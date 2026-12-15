@@ -1033,8 +1033,11 @@ with sync_playwright() as playwright:
             # Many shared/remote files must not push the neighboring pane or
             # drag target below the viewport. Only the lists scroll.
             page.evaluate("""() => {
-                state.ownOffers.push({offerId:'layout-many',files:Array.from({length:40},(_,i)=>({id:'layout-own-'+i,name:'Shared-'+i+'.zip',size:1024}))});
-                state.offers.set('peer-2:layout-many',{peerId:'peer-2',offerId:'layout-many',files:Array.from({length:40},(_,i)=>({id:'layout-remote-'+i,name:'Remote-'+i+'.zip',size:1024,status:'pending'}))});
+                for(let batch=0;batch<2;batch++) {
+                    const offerId='layout-many-'+batch;
+                    state.ownOffers.push({offerId,files:Array.from({length:20},(_,i)=>({id:'layout-own-'+batch+'-'+i,name:'Shared-'+(batch*20+i)+'.zip',size:1024}))});
+                    state.offers.set('peer-2:'+offerId,{peerId:'peer-2',offerId,files:Array.from({length:20},(_,i)=>({id:'layout-remote-'+batch+'-'+i,name:'Remote-'+(batch*20+i)+'.zip',size:1024,status:'pending'}))});
+                }
                 renderSentFiles(); renderRoomFiles();
                 window.scrollTo(0,0);
             }""")
@@ -1058,6 +1061,7 @@ with sync_playwright() as playwright:
                 dt.items.add(new File(['dragged'], 'layout-drag.txt', {type:'text/plain'}));
                 document.getElementById('drop-zone').dispatchEvent(new DragEvent('drop',{bubbles:true,cancelable:true,dataTransfer:dt}));
             }""")
+            page.locator('#sent-files').get_by_text('layout-drag.txt',exact=True).wait_for(state='attached')
             assert page.locator('#sent-files').get_by_text('layout-drag.txt',exact=True).count() == 1
         assert not errors, errors
         print(f'PASS: {label} room broadcast, late join sync, withdrawal, receive queue, rename, no overflow')
