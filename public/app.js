@@ -1458,14 +1458,16 @@ function schedulePeerTimeout(peer, delay = PEER_CONNECT_TIMEOUT_MS) {
         // An open RTC channel is not proof of a verified file path. The
         // initial poll (or recovery check) may still be running. Once it
         // finishes, retry only a transient denial, not an unsafe verdict.
-        if (peer.initialPathPolling || peer.recoveryCheckInFlight) {
-          schedulePeerTimeout(peer, READY_REANNOUNCE_DELAY_MS);
-        } else if (peer.readyPathRetryable && peer.readyPathRechecks < READY_PATH_RECHECK_MAX) {
+        if (peer.initialPathPolling || peer.recoveryCheckInFlight) return;
+        if (peer.readyPathRetryable && peer.readyPathRechecks < READY_PATH_RECHECK_MAX) {
           peer.readyPathRechecks += 1;
           peer.reason = '正在检查 P2P 连接';
           const check = peer.verified
             ? restorePeerAfterTransientDisconnect(peer) : verifyPeerPath(peer);
-          void check.finally(() => {
+          void check.catch(err => {
+            tracePeer(peer, 'webrtc.route.recheck.failed', { error: String(err) });
+            peer.readyPathRetryable = false;
+          }).finally(() => {
             if (state.peers.get(peer.id) !== peer || peer.ready ||
                 peer.channel?.readyState !== 'open' || peer.pc.connectionState !== 'connected') return;
             if (peer.verified && peer.readyAt === null && !peer.remoteReady) {
