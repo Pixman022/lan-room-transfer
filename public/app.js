@@ -2126,7 +2126,8 @@ async function receiveChannel(peer, data) {
         job.offerId === offer.offerId && job.fileId === file.id && job.name === file.name && job.size === file.size);
       if (old?.streamMode) file.status = old.streamSaved ? 'complete' : old.streamSession ? 'queued' : 'failed';
       else if (old?.url) file.status = 'complete';
-      else if (old && !old.recovering && (old.cancelled || old.status.startsWith('失败') || old.status === '已取消'))
+      else if (old && !old.recovering && (old.cancelled || old.status.startsWith('失败') ||
+          ['已取消','已撤回','发送设备已离线'].includes(old.status)))
         file.status = 'failed';
     }
     state.offers.set(key, offer);
