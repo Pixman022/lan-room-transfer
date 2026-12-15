@@ -217,6 +217,28 @@ async function flushUntil(predicate, maxMs=2000) {
   assert.fail('file-transfer condition was not reached within the test deadline');
 }
 
+test('malformed P2P controls and ambiguous catalogs are ignored without breaking a valid receive', async () => {
+  const t=await linkedFilePeers();
+  const source=new Blob(['hello']);
+  const file={id:'f1',name:'valid.txt',size:source.size};
+  const catalog=files=>({kind:'file-list',offerId:'offer-validated',files});
+  for(const value of [null,42,'ready',[],{},catalog([null]),catalog([file,null]),
+    catalog([{...file,size:-1}]),catalog([file,{...file,name:'other.txt'}])]){
+    await t.receiver.run('receiveChannel(state.peers.get("sender"),'+JSON.stringify(JSON.stringify(value))+')');
+    assert.equal(t.receiver.state.offers.size,0,'malformed catalog must be rejected atomically');
+    assert.equal(t.receiver.state.jobs.length,0);
+    assert.equal(t.b.ready,true,'invalid control must not revoke a valid channel');
+  }
+  t.sender.state.outbound.set('offer-validated',new Map([['f1',source]]));
+  t.sender.state.ownOffers.push({offerId:'offer-validated',files:[file]});
+  t.sender.run('syncSharedOffers(state.peers.get("receiver"))');
+  await flushUntil(()=>t.receiver.state.offers.has('sender:offer-validated'));
+  t.receiver.run('acceptFile(state.offers.get("sender:offer-validated"),state.offers.get("sender:offer-validated").files[0])');
+  await flushUntil(()=>t.receiver.state.jobs[0]?.status==='校验通过，点击保存');
+  assert.equal(t.receiver.state.jobs[0].received,source.size);
+  assert.equal(await t.receiver.state.jobs[0].blob.text(),'hello');
+});
+
 test('shared catalog missed before reciprocal P2P ready is replayed after receiver verification', async () => {
   const t=await linkedFilePeers();
   const source=new Blob(['catalog should arrive after security verification']);
