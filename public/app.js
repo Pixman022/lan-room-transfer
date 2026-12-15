@@ -473,6 +473,7 @@ function roomViewSnapshot() {
       status: job.status, url: job.url || null, cancelled: job.cancelled,
       active: state.active === job, queued: state.queue.includes(job),
       recovering: job.recovering === true,
+      peerRecoveryCount: job.peerRecoveryCount || 0,
       ...(showsReceiveRate(job) ? {transferRate:receiveRateSnapshot(job)} : {}),
       ...(job.streamMode ? {streamMode:true, streamSaved:job.streamSaved === true} : {}),
     })),
@@ -2105,7 +2106,7 @@ async function receiveChannel(peer, data) {
     finishSendDrain(peer);
   } else if (msg.kind === 'file-drain-ack') {
     const drain = peer.receiveDrain;
-    if (!drain || drain.failed || msg.nonce !== drain.nonce) return;
+    if (!drain || drain.failed || !drain.nonce || msg.nonce !== drain.nonce) return;
     clearTimeout(drain.timer);
     peer.receiveDrain = null;
     requestSharedOffers(peer, true);
@@ -2884,10 +2885,12 @@ function beginReceiveDrain(peer) {
   const drain = peer.receiveDrain;
   if (!drain || drain.failed || !peer.ready) return;
   clearTimeout(drain.timer);
-  drain.nonce = crypto.randomUUID();
+  const nonce = crypto.randomUUID();
+  drain.nonce = nonce;
   drain.tries = 0;
   const attempt = () => {
-    if (state.peers.get(peer.id) !== peer || peer.receiveDrain !== drain || !peer.ready) return;
+    if (state.peers.get(peer.id) !== peer || peer.receiveDrain !== drain ||
+        drain.nonce !== nonce || !peer.ready) return;
     if (drain.tries >= RECEIVE_DRAIN_MAX) {
       drain.failed = true;
       drain.timer = null;
@@ -2902,7 +2905,7 @@ function beginReceiveDrain(peer) {
       return;
     }
     drain.tries += 1;
-    sendPeer(peer, { kind: 'file-drain-request', nonce: drain.nonce });
+    sendPeer(peer, { kind: 'file-drain-request', nonce });
     drain.timer = setTimeout(attempt, RECEIVE_DRAIN_RETRY_MS);
   };
   attempt();
@@ -2925,7 +2928,10 @@ function suspendReceivesForSignalRecovery(onlyPeer = null, closing = false) {
   let affected = false;
   // Retain receive intent for this peer only; unrelated devices continue.
   // Stop accepting raw frames until a new channel or an ordered drain ACK.
-  if (onlyPeer?.receiveDrain) clearTimeout(onlyPeer.receiveDrain.timer);
+  if (onlyPeer?.receiveDrain) {
+    clearTimeout(onlyPeer.receiveDrain.timer);
+    onlyPeer.receiveDrain.nonce = null;
+  }
   if (onlyPeer && !closing && active && matches(active) && !active.streamMode &&
       !active.url) onlyPeer.receiveDrain ??= { nonce: null, timer: null, tries: 0, failed: false };
   for (const job of state.jobs) {
@@ -3519,7 +3525,8 @@ function withdrawPeerFile(peerId, offerId, fileId) {
     offer.files = offer.files.filter(file => file.id !== fileId);
     if (!offer.files.length) state.offers.delete(key);
   }
-  if (state.active?.peerId === peerId && state.active?.fileId === fileId) finishJob('已撤回');
+  if (state.active?.peerId === peerId && state.active?.offerId === offerId &&
+      state.active?.fileId === fileId) finishJob('已撤回');
   for (const job of state.jobs) {
     if (job.peerId === peerId && job.offerId === offerId && job.fileId === fileId && !job.url && !job.streamMode) {
       if (job.handoffRetryTimer) clearTimeout(job.handoffRetryTimer);
@@ -3616,6 +3623,9 @@ function receiveFailureCode(job) {
     '失败：设备连接断开', '失败：设备暂不可用',
     '失败：连接中断，请重新选择保存位置'].includes(status)) return 'transport-interrupted';
   if (status === '失败：原配对已结束，请重新选择接收') return 'pairing-ended';
+  if (status === '失败：连接恢复超时，请手动重试') return 'recovery-timeout';
+  if (status === '失败：连接多次中断，请手动重试') return 'recovery-exhausted';
+  if (status === '失败：旧传输未确认结束，请重新配对') return 'recovery-drain-timeout';
   if (status === '失败：发送端已响应，但未开始发送') return 'file-start-timeout';
   if (status === '失败：文件请求发送失败') return 'request-failed';
   if (status === '失败：文件校验初始化失败') return 'checksum-error';
@@ -3757,6 +3767,10 @@ function diagnosticsSnapshot() {
         catalogsIgnoredBeforeReady: peer.transferEvents?.['catalog-ignored-unready'] || 0,
         catalogRefreshRequestsSent: peer.transferEvents?.['catalog-refresh-request:sent'] || 0,
         catalogRefreshRequestsReceived: peer.transferEvents?.['catalog-refresh-request:received'] || 0,
+        drainRequestsSent: peer.transferEvents?.['file-drain-request:sent'] || 0,
+        drainAcksReceived: peer.transferEvents?.['file-drain-ack:received'] || 0,
+        drainPending: Boolean(peer.receiveDrain && !peer.receiveDrain.failed),
+        drainFailed: Boolean(peer.receiveDrain?.failed),
         catalogRequestsSent: peer.transferEvents?.['file-list-request:sent'] || 0,
         catalogRequestsReceived: peer.transferEvents?.['file-list-request:received'] || 0,
         ignoredStarts: peer.transferEvents?.['start-ignored-mismatch'] || 0,
