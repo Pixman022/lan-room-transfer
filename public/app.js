@@ -95,6 +95,7 @@ let qaArmed = null;
 let qaTimer = null;
 let qaTriggerAt = null;
 let qaLastOutcome = '未开始';
+let qaStatusMessage = '请选择文件，准备同步接收';
 const debugStartedAt = Date.now();
 const debugEvents = [];
 const $ = id => document.getElementById(id);
@@ -160,6 +161,20 @@ const englishMessages = {
   "等待配对连接": "Waiting for pairing",
   "等待设备直连": "Waiting for direct connections",
   "移除": "Remove",
+  "撤回": "Withdraw",
+  "可保存": "Ready to save",
+  "接收记录": "Receive history",
+  "请选择文件，准备同步接收": "Choose a file to prepare synchronized receiving.",
+  "当前没有可准备的文件或设备直连未就绪": "No file available, or the device is not ready.",
+  "本机已准备接收。请继续准备另外两台设备，最后只在 A 点击“同步开始”。": "This device is ready. Prepare the other two, then start only on A.",
+  "已取消准备，不会自动接收文件": "Preparation cancelled. No automatic receive will start.",
+  "目标文件或安全连接已改变，没有自动开始传输": "The file or verified connection changed. Transfer was not started.",
+  "已同时发起接收；进度在下方共享文件列表，结束后复制普通诊断。": "Receive started together. Check progress below and copy standard diagnostics when complete.",
+  "已收到同步开始通知，6 秒后自动发起接收。请保持页面前台。": "Start notice received. Receiving begins in 6 seconds. Keep this page in the foreground.",
+  "需要三台设备均完成配对且直连就绪": "All three devices must be paired and ready for direct transfer.",
+  "部分同步通知未发出，本轮结果无效；请检查三台设备连接": "Some start notices failed. This run is invalid; check all three connections.",
+  "配对码已复制": "Pairing code copied",
+  "无法自动复制，请手动复制配对码": "Could not copy automatically. Copy the pairing code manually.",
   "接收": "Receive",
   "保存": "Save",
   "清理缓存": "Clear cache",
@@ -1009,9 +1024,15 @@ function pairingSignalMessage(text) {
 }
 // Reserve page feedback for ongoing reconnection and the manually copyable
 // invitation URL. One-shot events use the single replaceable toast.
+function paintFeedback() {
+  // The overall connection indicator already reports simple reconnecting.
+  // Preserve actionable invite fallbacks, countdowns and error details.
+  const duplicate = !$('room-screen').hidden && lastFeedbackText === '正在恢复连接…';
+  $('feedback').textContent = duplicate ? '' : uiText(lastFeedbackText);
+}
 function feedback(text, error = false) {
   lastFeedbackText = canonicalUiText(text);
-  $('feedback').textContent = uiText(lastFeedbackText);
+  paintFeedback();
   $('feedback').className = error ? 'feedback error' : 'feedback';
   scheduleRoomView();
 }
@@ -1046,12 +1067,14 @@ function setEntryLoading(loading) {
   $('enter-room').disabled = loading;
   $('enter-room').setAttribute('aria-busy', String(loading));
   $('entry-loading-icon').hidden = !loading;
-  $('entry-button-label').textContent = homeEnglish ? (loading ? 'Pairing…' : 'Enter') : (loading ? '正在配对…' : '进入');
+  $('entry-button-label').textContent = homeEnglish ? (loading ? 'Pairing…' : 'Start pairing') : (loading ? '正在配对…' : '开始配对');
 }
 function showRoom(visible) {
   if (!visible) stopReceiveRateTicker();
   $('room-screen').hidden = !visible;
   $('home-screen').hidden = visible;
+  if (!visible && $('action-confirmation').open) $('action-confirmation').close('cancel');
+  paintFeedback();
   if (visible) setEntryLoading(false);
   else sizeHomeCode();
   if (document.documentElement) document.documentElement.lang = homeEnglish ? 'en' : 'zh-CN';
@@ -3443,8 +3466,13 @@ function qaArmedTarget() {
   const choice = qaFileChoices().find(item => item.key === qaArmed.key);
   return choice?.peer.generation === qaArmed.generation ? choice : null;
 }
+function setQaStatus(message) {
+  qaStatusMessage = message;
+  $('qa-status').textContent = uiText(message);
+}
 function qaRender() {
   if (!QA_MODE) return;
+  $('qa-status').textContent = uiText(qaStatusMessage);
   const select = $('qa-file');
   const previous = select.value;
   const choices = qaFileChoices();
@@ -3467,13 +3495,13 @@ function qaArmSelected() {
   if (!QA_MODE || qaTimer !== null || qaArmed) return false;
   const item = qaFileChoices().find(choice => choice.key === $('qa-file').value);
   if (!item || state.active || state.queue.length || !state.generation) {
-    $('qa-status').textContent = '当前没有可准备的文件或设备直连未就绪';
+    setQaStatus('当前没有可准备的文件或设备直连未就绪');
     return false;
   }
   qaArmed = { key: item.key, peerId: item.offer.peerId,
     generation: item.peer.generation, code: state.code };
   qaLastOutcome = '已准备';
-  $('qa-status').textContent = '本机已准备接收。请继续准备另外两台设备，最后只在 A 点击“同步开始”。';
+  setQaStatus('本机已准备接收。请继续准备另外两台设备，最后只在 A 点击“同步开始”。');
   qaRender();
   return true;
 }
@@ -3483,7 +3511,7 @@ function qaCancelPlan() {
   qaTimer = null;
   qaArmed = null;
   qaLastOutcome = '已取消';
-  $('qa-status').textContent = '已取消准备，不会自动接收文件';
+  setQaStatus('已取消准备，不会自动接收文件');
   qaRender();
 }
 function qaScheduleStart() {
@@ -3496,7 +3524,7 @@ function qaScheduleStart() {
     qaArmed = null;
     if (!item) {
       qaLastOutcome = '已跳过：文件或连接不再可用';
-      $('qa-status').textContent = '目标文件或安全连接已改变，没有自动开始传输';
+      setQaStatus('目标文件或安全连接已改变，没有自动开始传输');
       qaRender();
       return;
     }
@@ -3507,10 +3535,10 @@ function qaScheduleStart() {
       job.qaTriggerAt = qaTriggerAt;
     }
     qaLastOutcome = '已发起接收';
-    $('qa-status').textContent = '已同时发起接收；进度在下方共享文件列表，结束后复制普通诊断。';
+    setQaStatus('已同时发起接收；进度在下方共享文件列表，结束后复制普通诊断。');
     qaRender();
   }, QA_START_DELAY_MS);
-  $('qa-status').textContent = '已收到同步开始通知，6 秒后自动发起接收。请保持页面前台。';
+  setQaStatus('已收到同步开始通知，6 秒后自动发起接收。请保持页面前台。');
   qaRender();
   return true;
 }
@@ -3519,7 +3547,7 @@ function qaStartAll() {
   const peers = [...state.peers.values()];
   if (peers.length < 2 || peers.some(peer => !peer.ready ||
       peer.channel?.readyState !== 'open')) {
-    $('qa-status').textContent = '需要三台设备均完成配对且直连就绪';
+    setQaStatus('需要三台设备均完成配对且直连就绪');
     qaRender();
     return false;
   }
@@ -3529,7 +3557,7 @@ function qaStartAll() {
     kind: 'qa-start', delayMs: QA_START_DELAY_MS,
   }));
   if (!sent) {
-    $('qa-status').textContent = '部分同步通知未发出，本轮结果无效；请检查三台设备连接';
+    setQaStatus('部分同步通知未发出，本轮结果无效；请检查三台设备连接');
     return false;
   }
   return qaScheduleStart();
@@ -3738,22 +3766,19 @@ function peerReadinessText(peer) {
 }
 function renderPeers() {
   scheduleRoomView();
-  const connectedList = $('connected-peer-list');
-  const waitingList = $('waiting-peer-list');
-  connectedList.replaceChildren();
-  waitingList.replaceChildren();
+  const list = $('peer-list');
+  list.replaceChildren();
   const peers = [...state.peers.values()];
   const present = roomPresenceConfirmed();
-  // Only live, route-verified direct connections are classified as connected.
-  // A signaling member or a stale ready flag is not a connected device.
-  const readyCount = present ? peers.filter(p => p.ready).length : 0;
-  $('waiting-peer-group').hidden = peers.length === readyCount;
+  // The header reports overall connectivity; rows report each device.
+  // Keep insertion order so a readiness change never moves a device.
   $('device-count').textContent = present
-    ? tr(`${peers.length} 台在线 · ${readyCount} 台可直传`, `${peers.length} online · ${readyCount} ready`)
-    : $('room-screen').hidden ? tr('0 台', '0 devices') : uiText('在线状态待确认');
-  if (!readyCount) {
-    const empty = present && !peers.length ? '请在其他设备输入相同配对码' : '暂无已连接设备';
-    connectedList.append(elem('p', 'empty', uiText(empty)));
+    ? tr(`${peers.length} 台`, `${peers.length} device${peers.length === 1 ? '' : 's'}`)
+    : '—';
+  if (!peers.length) {
+    list.append(elem('p', 'empty', present
+      ? uiText('请在其他设备输入相同配对码')
+      : tr('连接恢复后将显示设备', 'Devices will appear when connected')));
   }
   for (const peer of peers) {
     const row = elem('div', 'device-row');
@@ -3764,13 +3789,21 @@ function renderPeers() {
     const info = elem('div', 'item-info');
     const nameLabel = elem('strong', '', peerDisplayName(peer));
     nameLabel.title = nameLabel.textContent;
+    info.append(nameLabel);
+    row.append(info);
     const connected = present && peer.ready;
     const status = !present ? '在线状态待确认' : peerReadinessText(peer);
     const tone = connected ? 'ready' : !present ? 'unknown'
       : ['直连检查未通过', '直连暂不可用'].includes(status) ? 'failed' : 'waiting';
-    info.append(nameLabel, elem('span', 'device-status ' + tone, uiText(status)));
-    row.append(info);
-    (connected ? connectedList : waitingList).append(row);
+    const displayStatus = ({
+      '正在建立直连':tr('连接中','Connecting'),
+      '等待直连':tr('等待连接','Waiting'),
+      '正在恢复直连':tr('重新连接中','Reconnecting'),
+      '直连暂不可用':tr('暂不可直传','Transfer unavailable'),
+      '在线状态待确认':tr('状态待确认','Unconfirmed'),
+    })[status] || uiText(status);
+    row.append(elem('span', 'device-status ' + tone, displayStatus));
+    list.append(row);
   }
   updateConnectionSummary();
   renderDiagnostics();
@@ -4132,25 +4165,29 @@ function renderDiagnostics() {
     : '如遇连接或接收问题，可复制脱敏诊断。')));
   if (!QA_MODE && !FULL_DEBUG) return;
   root.append(elem('p', 'diagnostic-line',
-    `信令：${data.signal} · 配对状态：${data.roomEntry || '未进入'} · 心跳响应 ${data.signalKeepalive.acksReceived}/${data.signalKeepalive.sent} · 超时 ${data.signalKeepalive.timeouts} · 断开 ${data.signalKeepalive.disconnects} · 自动重连 ${data.signalKeepalive.reconnectsScheduled}`));
+    tr(`信令：${data.signal} · 配对状态：${roomEntry} · 心跳响应 ${data.signalKeepalive.acksReceived}/${data.signalKeepalive.sent} · 超时 ${data.signalKeepalive.timeouts} · 断开 ${data.signalKeepalive.disconnects} · 自动重连 ${data.signalKeepalive.reconnectsScheduled}`,
+      `Signaling: ${data.signal} · Pairing: ${roomEntry} · Heartbeat ${data.signalKeepalive.acksReceived}/${data.signalKeepalive.sent} · Timeouts ${data.signalKeepalive.timeouts} · Disconnects ${data.signalKeepalive.disconnects} · Reconnects ${data.signalKeepalive.reconnectsScheduled}`)));
   if (data.signalErrors) {
     root.append(elem('p', 'diagnostic-line',
-      `信令错误：${data.signalErrors} · ${data.lastSignalError}`));
+      tr(`信令错误：${data.signalErrors} · ${data.lastSignalError}`, `Signaling errors: ${data.signalErrors}`)));
   }
   for (const peer of data.peers) {
     const line = elem('p', 'diagnostic-line');
-    line.append(elem('strong', '', `设备 ${peer.device}  `));
-    line.append(document.createTextNode(`${peer.connection} / ${peer.ice} / ${peer.channel} · ${peer.stage} · ${peer.reason || '等待连接'}`));
+    line.append(elem('strong', '', tr(`设备 ${peer.device}  `,`Device ${peer.device}  `)));
+    line.append(document.createTextNode(`${peer.connection} / ${peer.ice} / ${peer.channel} · ${peer.stage} · ${uiText(peer.reason || '等待直连')}`));
     root.append(line);
     if (peer.route) {
-      root.append(elem('p', 'diagnostic-line', `路径：${peer.route.code}（本地 ${peer.route.localAddressKind} / 远端 ${peer.route.remoteAddressKind}）`));
+      root.append(elem('p', 'diagnostic-line', tr(`路径：${peer.route.code}（本地 ${peer.route.localAddressKind} / 远端 ${peer.route.remoteAddressKind}）`,
+        `Path: ${peer.route.code} (local ${peer.route.localAddressKind} / remote ${peer.route.remoteAddressKind})`)));
     }
     root.append(elem('p', 'diagnostic-line',
-      `第 ${peer.attempt} 次协商 · 累计 ${peer.setupElapsedSeconds} 秒 · ${peer.timeToReadySeconds === null ? '尚未就绪' : `首次就绪耗时 ${peer.timeToReadySeconds} 秒`}`));
+      tr(`第 ${peer.attempt} 次协商 · 累计 ${peer.setupElapsedSeconds} 秒 · ${peer.timeToReadySeconds === null ? '尚未就绪' : `首次就绪耗时 ${peer.timeToReadySeconds} 秒`}`,
+        `Attempt ${peer.attempt} · ${peer.setupElapsedSeconds} s elapsed · ${peer.timeToReadySeconds === null ? 'Not ready' : `Ready after ${peer.timeToReadySeconds} s`}`)));
     root.append(elem('p', 'diagnostic-line',
-      `协商记录：${peer.iceAttempts.map(a => `#${a.attempt} ${a.role} ${a.ice}/${a.outcome}`).join(' → ')}`));
+      tr('协商记录：','Attempts: ') + peer.iceAttempts.map(a => `#${a.attempt} ${a.role} ${a.ice}/${a.outcome}`).join(' → ')));
     root.append(elem('p', 'diagnostic-line',
-      `文件请求 发/收 ${peer.transfer.requestsSent}/${peer.transfer.requestsReceived} · 确认 发/收 ${peer.transfer.acksSent}/${peer.transfer.acksReceived} · 启动 发/收 ${peer.transfer.startsSent}/${peer.transfer.startsReceived} · 最近 ${peer.transfer.lastEvent}`));
+      tr(`文件请求 发/收 ${peer.transfer.requestsSent}/${peer.transfer.requestsReceived} · 确认 发/收 ${peer.transfer.acksSent}/${peer.transfer.acksReceived} · 启动 发/收 ${peer.transfer.startsSent}/${peer.transfer.startsReceived} · 最近 ${peer.transfer.lastEvent}`,
+        `Requests sent/received ${peer.transfer.requestsSent}/${peer.transfer.requestsReceived} · ACK ${peer.transfer.acksSent}/${peer.transfer.acksReceived} · Starts ${peer.transfer.startsSent}/${peer.transfer.startsReceived} · Last ${peer.transfer.lastEvent}`)));
   }
 }
 $('toggle-diagnostics').addEventListener('click', () => {
@@ -4162,7 +4199,9 @@ $('toggle-diagnostics').addEventListener('click', () => {
 $('copy-diagnostics').addEventListener('click', async () => {
   const reportData = await buildDiagnosticsReport();
   const full = reportData.fullDebug === true;
-  if (full && !confirm(uiText('完整调试报告含配对凭据、网络地址及文件名。请勿公开分享。确定复制或下载？'))) return;
+  if (full && !await confirmAction(tr('完整诊断','Full diagnostics'),
+      '完整调试报告含配对凭据、网络地址及文件名。请勿公开分享。确定复制或下载？',
+      tr('继续','Continue'))) return;
   const report = JSON.stringify(reportData, null, 2);
   try { await navigator.clipboard.writeText(report); showToast('诊断已复制'); }
   catch {
@@ -4206,15 +4245,20 @@ function renderSentFiles() {
   const shared = state.ownOffers.flatMap(offer => offer.files.map(file => ({ ...file, offerId: offer.offerId })));
   $('shared-count').textContent = fileCountText(shared.length);
   container.hidden = shared.length === 0;
+  $('drop-zone').dataset.compact = String(shared.length > 0);
   const present = roomPresenceConfirmed();
+  const readyCount = [...state.peers.values()].filter(peer => peer.ready).length;
+  const availability = $('shared-availability');
+  availability.hidden = !shared.length || (present && readyCount > 0);
+  availability.textContent = !present ? tr('连接恢复后可接收','Available after reconnecting')
+    : tr('等待设备连接后可接收','Available when devices connect');
   for (const file of shared.slice().reverse()) {
     const line = elem('div', 'file-row');
     line.append(fileDirectionIcon('up'));
     const info = elem('div', 'item-info');
-    const count = [...state.peers.values()].filter(peer => peer.ready).length;
-    info.append(elem('strong', '', file.name), elem('span', '', `${humanSize(file.size)} · ${uiText('已分享')} · ${!present ? uiText('等待配对连接') : count ? tr(`可供 ${count} 台设备接收`, `Available to ${count} device(s)`) : uiText('等待设备直连')}`));
+    info.append(elem('strong', '', file.name), elem('span', '', humanSize(file.size)));
     line.append(info);
-    const button = addButton(line, '移除',
+    const button = addButton(line, '撤回',
       () => withdrawSharedFile(file.offerId, file.id), 'quiet-button small-button');
     button.disabled = mirrorActionsUnavailable();
     container.append(line);
@@ -4292,6 +4336,34 @@ function syncReceiveWakeLock() {
 }
 document.addEventListener?.('visibilitychange', syncReceiveWakeLock);
 
+// Use a native accessible dialog with the same visual treatment as Help.
+// Older environments without showModal retain their native confirmation.
+async function confirmAction(title, message, actionLabel) {
+  const dialog = $('action-confirmation');
+  if (typeof dialog.showModal !== 'function') return confirm(uiText(message));
+  if (dialog.open) return false;
+  $('action-confirm-title').textContent = title;
+  $('action-confirm-message').textContent = uiText(message);
+  $('action-confirm-accept').textContent = actionLabel;
+  $('action-confirm-cancel').textContent = tr('取消','Cancel');
+  dialog.returnValue = '';
+  return new Promise(resolve => {
+    dialog.addEventListener('close', () => resolve(dialog.returnValue === 'confirm'), {once:true});
+    dialog.showModal();
+  });
+}
+async function confirmReceiveAction(job, title, message, actionLabel, action) {
+  const code = state.code, revision = currentRoomExitRevision, mirror = mirroredRoom;
+  const key = roomJobKey(job), status = job.status, url = job.url;
+  if (!await confirmAction(title, message, actionLabel)) return;
+  if (state.code !== code || currentRoomExitRevision !== revision || mirroredRoom !== mirror) return;
+  // Mirrors replace view objects on each snapshot. Re-resolve the exact
+  // unchanged terminal record; never act on a different/new receive.
+  const current = mirror ? state.jobs.find(item => roomJobKey(item) === key &&
+    item.name === job.name && item.size === job.size) : job;
+  if (!current || !state.jobs.includes(current) || current.status !== status || current.url !== url) return;
+  action(current);
+}
 function renderRoomFiles() {
   syncReceiveWakeLock();
   if (receiveProgressRenderTimer !== null) clearTimeout(receiveProgressRenderTimer);
@@ -4314,18 +4386,25 @@ function renderRoomFiles() {
     info.append(elem('strong', '', file.name));
     if (job) {
       const tone = job.status.startsWith('失败') ? ' failed' : job.streamSaved ? ' saved' : '';
-      info.append(elem('span', 'transfer-status' + tone, `${uiText(job.status)} · ${humanSize(job.received)} / ${humanSize(job.size)}`));
-      const progress = elem('div', 'progress');
-      const percent = job.size ? Math.min(100, job.received / job.size * 100) : (job.url || job.streamSaved ? 100 : 0);
-      progress.setAttribute('role', 'progressbar');
-      progress.setAttribute('aria-label', tr('接收进度', 'Receive progress'));
-      progress.setAttribute('aria-valuemin', '0');
-      progress.setAttribute('aria-valuemax', '100');
-      progress.setAttribute('aria-valuenow', String(Math.round(percent)));
-      const bar = elem('div');
-      bar.style.width = `${percent}%`;
-      progress.append(bar);
-      info.append(progress);
+      const showProgress = !job.cancelled && !job.url && !job.streamSaved &&
+        (job.status === '传输中' || (job.recovering && job.received > 0) ||
+          ['正在验证已接收的数据','正在从断点继续接收'].includes(job.status));
+      const status = job.url ? '可保存' : job.streamSaved ? '已保存' : job.status;
+      const size = showProgress ? `${humanSize(job.received)} / ${humanSize(job.size)}` : humanSize(job.size);
+      info.append(elem('span', 'transfer-status' + tone, `${uiText(status)} · ${size}`));
+      if (showProgress) {
+        const progress = elem('div', 'progress');
+        const percent = job.size ? Math.min(100, job.received / job.size * 100) : 0;
+        progress.setAttribute('role', 'progressbar');
+        progress.setAttribute('aria-label', tr('接收进度', 'Receive progress'));
+        progress.setAttribute('aria-valuemin', '0');
+        progress.setAttribute('aria-valuemax', '100');
+        progress.setAttribute('aria-valuenow', String(Math.round(percent)));
+        const bar = elem('div');
+        bar.style.width = `${percent}%`;
+        progress.append(bar);
+        info.append(progress);
+      }
       if (showsReceiveRate(job)) {
         const rate = elem('span','transfer-rate',receiveRateText(job));
         info.append(rate);
@@ -4350,16 +4429,16 @@ function renderRoomFiles() {
         } else addButton(actions,'检测流式支持',()=>detectStreamCapability(offer),'secondary small-button');
       }
     } else if (job?.streamSaved) {
-      actions.append(elem('span','chip ready',uiText('已保存')));
+      // Confirmed save is already described in the row; only record cleanup remains.
     } else if (job?.url) {
       const link = elem('a', 'download-link', uiText('保存'));
       link.href = job.url;
       link.download = job.name;
       actions.append(link);
       const release = addButton(actions, '清理缓存', () => {
-        if (confirm(uiText('清理此文件的接收缓存？不会删除已保存到设备的文件；未保存的文件需要重新接收。'))) {
-          releaseDownloadCache(job);
-        }
+        void confirmReceiveAction(job, tr('清理缓存','Clear cache'),
+          '清理此文件的接收缓存？不会删除已保存到设备的文件；未保存的文件需要重新接收。',
+          tr('清理缓存','Clear cache'), releaseDownloadCache);
       }, 'quiet-button small-button');
       release.disabled = mirrorActionsUnavailable();
     } else if (job && (job.recovering || state.active === job || state.queue.includes(job))) {
@@ -4389,7 +4468,8 @@ function renderRoomFiles() {
         const warning = job.status.includes('未确认写入清理')
           ? '写入清理结果未确认，请先检查目标文件。清除记录不会删除设备上的文件。确定清除？'
           : '清除此接收记录？不会删除设备上的文件；仍在共享的文件可重新接收。';
-        if (confirm(uiText(warning))) clearReceiveRecord(job);
+        void confirmReceiveAction(job, tr('清除记录','Clear record'), warning,
+          tr('清除记录','Clear record'), clearReceiveRecord);
       },'quiet-button small-button');
       clear.disabled = mirrorActionsUnavailable();
     }
@@ -4420,7 +4500,7 @@ function renderRoomFiles() {
       sharedCount += 1;
     }
     const pending = entries.filter(({ file }) => file.status === 'pending');
-    if (pending.length) {
+    if (pending.length > 1) {
       const foot = elem('div', 'request-footer');
       const button = addButton(foot, tr(`接收全部 (${pending.length})`, `Receive all (${pending.length})`),
         () => pending.forEach(({ offer, file }) => acceptFile(offer, file)),
@@ -4437,7 +4517,7 @@ function renderRoomFiles() {
   if (olderJobs.length) {
     const group = elem('div', 'request');
     const top = elem('div', 'request-head');
-    top.append(elem('strong', '', uiText('已撤回或离线的文件')),
+    top.append(elem('strong', '', uiText('接收记录')),
       elem('small', '', fileCountText(olderJobs.length)));
     group.append(top);
     for (const job of [...olderJobs].reverse()) appendFileRow(group, job, null, job);
@@ -4501,6 +4581,10 @@ function setRoomCodeDisplay(code) {
   label.dataset.extendedCode = String(value.length > 9);
 }
 const codeInput = $('room-code-input');
+function setCodeError(invalid) {
+  $('pairing-code-error').hidden = !invalid;
+  codeInput.setAttribute('aria-invalid', String(invalid));
+}
 let codeInputRevision = 0;
 async function suggestCode() {
   const current = codeInput.value, revision = codeInputRevision;
@@ -4546,12 +4630,14 @@ function clearRoomShareHash() {
 window.addEventListener('hashchange', () => {
   const code = parseRoomShareHash(location.hash);
   if (code && !state.code && !ownerRoomChannel && !mirroredRoom && !$('enter-room').disabled) {
+    setCodeError(false);
     codeInputRevision++;
     codeInput.value = code;
     sizeHomeCode();
   }
 });
 $('regenerate-code').onclick = () => {
+  setCodeError(false);
   codeInputRevision++;
   clearRoomShareHash();
   codeInput.value = generateRandomRoomCode();
@@ -4559,15 +4645,28 @@ $('regenerate-code').onclick = () => {
   suggestCode();
 };
 codeInput.oninput = event => {
+  setCodeError(false);
   codeInputRevision++;
   clearRoomShareHash();
   event.target.value = event.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 16);
   sizeHomeCode();
 };
+codeInput.addEventListener('keydown', event => {
+  if (event.key !== 'Enter' || event.isComposing) return;
+  event.preventDefault();
+  if (!$('enter-room').disabled) void $('enter-room').onclick();
+});
 $('enter-room').onclick = async () => {
   if ($('enter-room').disabled) return;
+  let code;
+  try { code = normalizeRoomCode(codeInput.value); }
+  catch {
+    setCodeError(true);
+    codeInput.focus();
+    return;
+  }
+  setCodeError(false);
   try {
-    const code = normalizeRoomCode(codeInput.value);
     codeInputRevision++;
     clearRoomShareHash();
     currentRoomExitRevision = readRoomExitRevision(code);
@@ -4643,10 +4742,13 @@ function leaveRoomLocally() {
   setEntryLoading(false);
   showRoom(false); syncReceiveWakeLock(); renderPeers(); renderSentFiles(); feedback(''); notify('已断开配对');
 }
-function leaveRoomEverywhere() {
+async function leaveRoomEverywhere() {
   const code = mirroredRoom?.code || state.code;
   if (!code) return;
-  if (state.active && !confirm(uiText('当前有文件正在传输，退出将中断此任务。确定退出？'))) return;
+  const revision = currentRoomExitRevision;
+  if (state.active && !await confirmAction(tr('退出配对','Exit pairing'),
+      '当前有文件正在传输，退出将中断此任务。确定退出？', tr('退出','Exit'))) return;
+  if ((mirroredRoom?.code || state.code) !== code || currentRoomExitRevision !== revision) return;
   // Persistent room-scoped revision closes tabs delayed by background
   // throttling and prevents their queued Web Lock from reviving this room.
   try { window.localStorage.setItem(roomExitKey(code), crypto.randomUUID()); }
@@ -4664,6 +4766,23 @@ window.addEventListener('storage', event => {
     leaveRoomLocally();
   }
 });
+$('copy-code').onclick = async () => {
+  if (!state.code) return;
+  try {
+    await navigator.clipboard.writeText(state.code);
+    showToast('配对码已复制');
+  } catch {
+    // Select the visible raw code if clipboard permission is denied.
+    if (typeof document.createRange === 'function' && typeof window.getSelection === 'function') {
+      const range = document.createRange();
+      range.selectNodeContents($('room-name'));
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+    }
+    showToast('无法自动复制，请手动复制配对码', 'warning');
+  }
+};
 $('copy-room-link').onclick = async () => {
   if (!state.code) return;
   let link;
@@ -4765,7 +4884,7 @@ if (document.documentElement && typeof document.querySelectorAll === 'function')
     setEntryLoading(Boolean($('enter-room').disabled));
   };
   const refreshLocalizedWorkspace = () => {
-    $('feedback').textContent = uiText(lastFeedbackText);
+    paintFeedback();
     $('toast-message').textContent = uiText(lastToastText);
     updateConnectionSummary();
     if (!$('room-screen').hidden) {

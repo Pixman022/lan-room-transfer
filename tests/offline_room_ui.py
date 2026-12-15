@@ -143,7 +143,7 @@ with sync_playwright() as playwright:
         assert page.locator('.entry-room-code label').inner_text() == 'Pairing code'
         assert page.locator('.home-intro h1').inner_text() == 'Connect. Share. Effortlessly.'
         assert page.locator('.home-intro p').inner_text() == 'For local network file sharing only. Use the same pairing code to share files. No app installation needed.'
-        assert page.locator('#entry-button-label').inner_text() == 'Enter'
+        assert page.locator('#entry-button-label').inner_text() == 'Start pairing'
         assert footer.inner_text() == 'For privacy, share codes only with trusted devices.'
         assert footer.evaluate("node => { const r = document.createRange(); r.selectNodeContents(node); return r.getClientRects().length === 1; }")
         page.locator('#home-help').click()
@@ -209,7 +209,7 @@ with sync_playwright() as playwright:
         page.evaluate('setEntryLoading(false)')
         assert page.locator('#enter-room').is_enabled()
         assert page.locator('#entry-loading-icon').is_hidden()
-        assert page.locator('#entry-button-label').inner_text() == '进入'
+        assert page.locator('#entry-button-label').inner_text() == '开始配对'
         # Validation is a localized, temporary toast, not a page-level error.
         page.locator('#edit-home-device-name').click()
         page.locator('#home-device-label').fill('')
@@ -225,8 +225,12 @@ with sync_playwright() as playwright:
         page.locator('#toast').wait_for(state='hidden', timeout=5000)
         assert page.locator('#toast-message').inner_text() == ''
         page.locator('#room-code-input').fill('12')
-        page.locator('#enter-room').click()
-        assert page.locator('#toast-message').inner_text() == '配对码需要 4–16 位字母或数字'
+        page.locator('#room-code-input').press('Enter')
+        assert page.locator('#pairing-code-error').is_visible()
+        assert page.locator('#room-code-input').get_attribute('aria-invalid') == 'true'
+        assert page.locator('#pairing-code-error').inner_text() == '请输入 4–16 位字母或数字'
+        page.locator('#room-code-input').fill('5832')
+        assert page.locator('#pairing-code-error').is_hidden()
         assert page.locator('#feedback').is_hidden()
         # Pairing progress remains in the Enter button.
         page.evaluate("feedback('正在配对…')")
@@ -285,13 +289,16 @@ with sync_playwright() as playwright:
         }''')
         # Only an ongoing state (or an actionable invite fallback) may stay.
         page.evaluate("feedback('正在恢复连接…')")
+        assert page.locator('#feedback').is_hidden()
+        page.evaluate("feedback('连接中断，将在 2 秒后自动恢复…', true)")
         assert page.locator('#feedback').is_visible()
-        assert page.locator('#feedback').inner_text() == '正在恢复连接…'
+        assert '2 秒' in page.locator('#feedback').inner_text()
         page.evaluate("feedback('')")
         assert page.locator('#feedback').is_hidden()
-        # A single icon copies the invite URL, not the raw pairing code.
-        assert page.locator('#copy-code').count() == 0
-        assert page.locator('.room-title-line button').count() == 1
+        # Raw code copy and invite-link copy are explicitly distinct.
+        assert page.locator('#copy-code').count() == 1
+        assert page.locator('#copy-code').get_attribute('aria-label') == '复制配对码'
+        assert page.locator('.room-title-line button').count() == 2
         assert page.locator('.room-title-line #copy-room-link').count() == 1
         assert page.locator('#copy-room-link').get_attribute('aria-label') == '复制邀请链接'
         assert page.locator('#copy-room-link').is_visible()
@@ -315,21 +322,21 @@ with sync_playwright() as playwright:
         assert page.locator('.site-header .brand').inner_text() == 'Samewave'
         assert page.locator('.room-heading #my-device-avatar').is_visible()
         assert page.locator('.peer-panel #my-device-avatar').count() == 0
-        assert page.locator('.peer-panel h2').inner_text() == '配对设备'
-        assert page.locator('#connected-peer-title').inner_text() == '已连接设备'
+        assert page.locator('.peer-panel h2').inner_text() == '设备'
+        assert page.locator('.peer-panel h3').count() == 0
         assert page.locator('.upload-panel h2').inner_text() == '我的分享'
-        assert page.locator('.room-right > .panel').nth(1).locator('h2').inner_text() == '其他设备分享'
-        assert page.locator('#connected-peer-list .empty').inner_text() == '暂无已连接设备'
+        assert page.locator('.room-right > .panel').nth(1).locator('h2').inner_text() == '接收文件'
+        assert page.locator('#peer-list .empty').inner_text() == '连接恢复后将显示设备'
         page.evaluate("""() => {
             const d = window.__demo;
             d.state.ws = {readyState: WebSocket.OPEN, send(){}};
             d.state.generation = 'empty-room-test';
             d.renderPeers();
         }""")
-        assert page.locator('#connected-peer-list .empty').inner_text() == '请在其他设备输入相同配对码'
+        assert page.locator('#peer-list .empty').inner_text() == '请在其他设备输入相同配对码'
         assert page.locator('#connection-status').inner_text() == '等待其他设备'
         page.evaluate("window.__demo.state.ws = null; window.__demo.state.generation = ''; window.__demo.renderPeers()")
-        assert page.locator('#waiting-peer-group').is_hidden()
+        assert page.locator('#peer-list .device-group').count() == 0
         assert footer.is_visible()
         assert footer.inner_text() == '为保护隐私，请仅向可信设备分享配对码。'
         assert footer.evaluate("node => node.getBoundingClientRect().top >= document.querySelector('.room-grid').getBoundingClientRect().bottom - 1")
@@ -355,7 +362,7 @@ with sync_playwright() as playwright:
                 const range = document.createRange();
                 range.selectNodeContents(node);
                 const text = range.getBoundingClientRect();
-                const pill = node.parentElement.getBoundingClientRect();
+                const pill = node.closest('.room-title-line').getBoundingClientRect();
                 const copy = document.querySelector('#copy-room-link').getBoundingClientRect();
                 return range.getClientRects().length === 1 && text.left >= pill.left - 1 &&
                     text.right <= copy.left + 1 && copy.right <= pill.right + 1;
@@ -414,7 +421,10 @@ with sync_playwright() as playwright:
             assert incoming['y'] >= upload['y'] + upload['height']
             assert page.locator('.room-right').evaluate("node => getComputedStyle(node).flexDirection") == 'column'
             assert page.locator('#drop-zone').evaluate("node => getComputedStyle(node).flexDirection") == 'column'
-            assert page.locator('#sent-files').evaluate("node => node.previousElementSibling.id") == 'drop-zone'
+            # The compact availability hint sits between the add-files control and list.
+            assert page.locator('#sent-files').evaluate("node => node.previousElementSibling.id") == 'shared-availability'
+            assert page.locator('#shared-availability').evaluate("node => node.previousElementSibling.id") == 'drop-zone'
+            assert page.locator('#shared-availability').is_hidden()
             assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
         assert_workspace_geometry(width)
         if width > 860:
@@ -431,15 +441,15 @@ with sync_playwright() as playwright:
         page.locator('#room-language').click()
         assert page.locator('html').get_attribute('lang') == 'en'
         assert page.locator('.room-heading-copy > .tiny-label').inner_text() == 'Pairing code'
-        assert page.locator('.peer-panel h2').inner_text() == 'Pairing devices'
-        assert page.locator('#connected-peer-title').inner_text() == 'Connected devices'
+        assert page.locator('.peer-panel h2').inner_text() == 'Devices'
+        assert page.locator('.peer-panel h3').count() == 0
         assert footer.inner_text() == 'For privacy, share codes only with trusted devices.'
         assert footer.evaluate("node => { const r = document.createRange(); r.selectNodeContents(node); return r.getClientRects().length === 1; }")
         assert page.locator('.upload-panel h2').inner_text() == 'My shared files'
-        assert page.locator('.room-right > .panel').nth(1).locator('h2').inner_text() == 'Files from other devices'
+        assert page.locator('.room-right > .panel').nth(1).locator('h2').inner_text() == 'Receive files'
         assert page.locator('#drop-zone strong').inner_text() == 'Drag files here'
         assert page.locator('#leave-room').inner_text() == 'Exit'
-        assert page.locator('#peer-list .empty').inner_text() == 'No connected devices'
+        assert page.locator('#peer-list .empty').inner_text() == 'Devices will appear when connected'
         assert page.locator('#incoming-requests .empty').inner_text() == 'No files yet'
         assert page.locator('#connection-status').inner_text() == 'Reconnecting'
         assert_room_heading(width, 'WWWWWWWWWWWWWWWW')
@@ -559,8 +569,12 @@ with sync_playwright() as playwright:
         assert page.evaluate('window.__demo.state.ownOffers.length') == 1
         assert page.evaluate('window.__messages.length') == 0
         assert page.locator('#sent-files .file-row').count() == 1
-        assert page.locator('#sent-files .file-row button').inner_text() == '移除'
-        assert '等待配对连接' in page.locator('#sent-files .file-row').inner_text()
+        assert page.locator('#sent-files .file-row button').inner_text() == '撤回'
+        assert page.locator('#shared-availability').inner_text() == '连接恢复后可接收'
+        assert page.locator('#drop-zone').get_attribute('data-compact') == 'true'
+        assert page.locator('#drop-zone strong').inner_text() == '添加文件'
+        assert page.locator('#drop-zone').bounding_box()['height'] < 100
+        assert '已分享' not in page.locator('#sent-files .file-row').inner_text()
         assert page.locator('#shared-count').inner_text() == '1 个文件'
 
         # Verify all ready devices get the existing catalog, but unready ones do not.
@@ -597,11 +611,12 @@ with sync_playwright() as playwright:
         # a room cannot claim full connectivity with signalling disconnected.
         assert page.locator('#connection-status').inner_text() == '正在恢复连接'
         assert page.locator('#connection-status').get_attribute('data-state') == 'waiting'
-        assert '等待配对连接' in page.locator('#sent-files .file-row').first.inner_text()
-        assert page.locator('#device-count').inner_text() == '在线状态待确认'
-        assert page.locator('#connected-peer-list .device-row').count() == 0
-        assert page.locator('#waiting-peer-list .device-row').count() == 3
-        # Simulate live signaling: ready peers move to the connected group.
+        assert page.locator('#shared-availability').inner_text() == '连接恢复后可接收'
+        assert page.locator('#device-count').inner_text() == '—'
+        assert page.locator('#peer-list .device-status.ready').count() == 0
+        assert page.locator('#peer-list .device-status.unknown').count() == 3
+        device_order = page.locator('#peer-list .device-row strong').all_inner_texts()
+        # Simulate live signaling: statuses update without reordering devices.
         # No change to the actual connection controller or the existing test transport.
         page.evaluate("""() => {
             const d = window.__demo;
@@ -609,11 +624,12 @@ with sync_playwright() as playwright:
             d.state.generation = 'grouping-test';
             d.renderPeers();
         }""")
-        assert page.locator('#connected-peer-list .device-row').count() == 2
-        assert page.locator('#waiting-peer-list .device-row').count() == 1
-        assert page.locator('#waiting-peer-list strong').inner_text() == 'Sky Owl'
-        assert page.locator('#waiting-peer-title').inner_text() == '尚未直连'
-        assert '可直传' not in page.locator('#waiting-peer-list').inner_text()
+        assert page.locator('#peer-list .device-status.ready').count() == 2
+        assert page.locator('#peer-list .device-status.waiting').count() == 1
+        assert page.locator('#peer-list .device-row').filter(has_text='Sky Owl').locator('.device-status.waiting').count() == 1
+        assert page.locator('#peer-list .device-row strong').all_inner_texts() == device_order
+        assert page.locator('#device-count').inner_text() == '3 台'
+        assert page.locator('#shared-availability').is_hidden()
         # Failure remains separate from active connection attempts. The
         # presentation must not alter the peer's canonical ready flag.
         page.evaluate("""() => {
@@ -622,11 +638,11 @@ with sync_playwright() as playwright:
             peer.exhaustedAt = Date.now();
             window.__demo.renderPeers();
         }""")
-        assert page.locator('#waiting-peer-list .device-status.failed').inner_text() == '直连暂不可用'
+        assert page.locator('#peer-list .device-status.failed').inner_text() == '暂不可直传'
         assert page.evaluate("window.__demo.state.peers.get('peer-3').ready") is False
         page.locator('#room-language').click()
-        assert page.locator('#waiting-peer-title').inner_text() == 'Not directly connected'
-        assert page.locator('#waiting-peer-list .device-status.failed').inner_text() == 'Direct connection unavailable'
+        assert page.locator('.peer-panel h2').inner_text() == 'Devices'
+        assert page.locator('#peer-list .device-status.failed').inner_text() == 'Transfer unavailable'
         page.locator('#room-language').click()
         page.evaluate("""() => {
             const peer = window.__demo.state.peers.get('peer-3');
@@ -635,18 +651,19 @@ with sync_playwright() as playwright:
             peer.connectTimer = 123456;
             window.__demo.renderPeers();
         }""")
-        assert page.locator('#waiting-peer-list .device-status.waiting').inner_text() == '正在建立直连'
+        assert page.locator('#peer-list .device-status.waiting').inner_text() == '连接中'
         page.evaluate("window.__demo.state.peers.get('peer-3').connectTimer = null; window.__demo.state.peers.get('peer-3').ready = true; window.__demo.renderPeers()")
-        assert page.locator('#connected-peer-list .device-row').count() == 3
-        assert page.locator('#waiting-peer-group').is_hidden()
+        assert page.locator('#peer-list .device-status.ready').count() == 3
+        assert page.locator('#peer-list .device-row strong').all_inner_texts() == device_order
+        assert page.locator('#peer-list .device-group').count() == 0
         page.evaluate("""() => {
             const d = window.__demo;
             d.state.peers.get('peer-3').ready = false;
             d.state.ws = null; d.state.generation = '';
             d.renderPeers();
         }""")
-        assert page.locator('#connected-peer-list .device-row').count() == 0
-        assert page.locator('#waiting-peer-list .device-row').count() == 3
+        assert page.locator('#peer-list .device-status.ready').count() == 0
+        assert page.locator('#peer-list .device-status.unknown').count() == 3
         page.locator('#toggle-diagnostics').click()
         assert page.locator('#diagnostics-panel').is_visible()
         # Ordinary diagnostics show a compact localized summary, not ICE
@@ -788,7 +805,8 @@ with sync_playwright() as playwright:
         assert page.locator('#incoming-requests .file-row').count() == 2
         assert page.locator('#incoming-requests .job-row').count() == 1
         assert page.locator('#incoming-requests .job-row button').inner_text() == '取消'
-        page.locator('.request-footer button').click()
+        assert page.locator('.request-footer button').count() == 0
+        page.locator('#incoming-requests').get_by_role('button', name='接收', exact=True).click()
         assert page.evaluate('window.__demo.state.jobs.length') == 2
         assert page.evaluate('window.__demo.state.queue.length') == 1
         assert page.locator('#incoming-requests .file-row').count() == 2
@@ -831,7 +849,7 @@ with sync_playwright() as playwright:
         assert page.locator('#incoming-requests .job-row [role="progressbar"]').first.get_attribute('aria-label') == 'Receive progress'
         assert '/s · About ' in page.locator('#incoming-requests .job-row .transfer-rate').first.inner_text()
         assert page.locator('#incoming-requests .job-row button').first.inner_text() == 'Cancel'
-        assert page.locator('#sent-files .file-row button').first.inner_text() == 'Remove'
+        assert page.locator('#sent-files .file-row button').first.inner_text() == 'Withdraw'
         assert page.locator('#shared-count').inner_text() == '2 files'
         assert page.locator('#request-count').inner_text() == '2 files'
         assert page.locator('#incoming-requests .job-row .item-info strong').first.inner_text() == 'Design.pdf'
@@ -853,6 +871,8 @@ with sync_playwright() as playwright:
         assert page.locator('#incoming-requests .file-row').count() == 2
         assert page.locator('#incoming-requests a.download-link[download="Design.pdf"]').count() == 1
         assert page.locator('#incoming-requests .transfer-rate').count() == 0
+        assert page.locator('#incoming-requests .job-row [role="progressbar"]').count() == 0
+        assert '可保存' in page.locator('#incoming-requests .job-row').first.inner_text()
         save_link = page.locator('#incoming-requests a.download-link[download="Design.pdf"]')
         assert save_link.evaluate("node => getComputedStyle(node).backgroundColor") == page.locator('.primary').first.evaluate("node => getComputedStyle(node).backgroundColor")
         assert page.get_by_role('button', name='清理缓存', exact=True).evaluate("node => node.classList.contains('quiet-button')")
@@ -877,11 +897,16 @@ with sync_playwright() as playwright:
         assert retry.count() == 1
         assert page.locator('#incoming-requests .transfer-status.failed').count() == 1
         # A failed record can be removed independently of a verified Blob.
-        page.once('dialog', lambda dialog: dialog.dismiss())
         page.get_by_role('button', name='清除记录', exact=True).click()
+        assert page.locator('#action-confirmation').is_visible()
+        assert page.locator('#action-confirm-title').inner_text() == '清除记录'
+        page.locator('#action-confirm-cancel').click()
         assert page.evaluate('window.__demo.state.jobs.length') == 2
-        page.once('dialog', lambda dialog: dialog.accept())
         page.get_by_role('button', name='清除记录', exact=True).click()
+        page.locator('#action-confirm-accept').click()
+        # Native dialog close is dispatched asynchronously. Wait for the
+        # requested state transition, not merely the button's click event.
+        page.wait_for_function('window.__demo.state.jobs.length === 1')
         assert page.evaluate('window.__demo.state.jobs.length') == 1
         assert page.locator('#request-count').inner_text() == '2 个文件'
         assert page.locator('#incoming-requests a.download-link[download="Design.pdf"]').count() == 1
@@ -899,7 +924,7 @@ with sync_playwright() as playwright:
             await d.handleServer({type:'peer-offline', id:'peer-1'});
         }''')
         assert page.locator('#incoming-requests .request').count() == 1
-        assert '已撤回或离线的文件' in page.locator('#incoming-requests').inner_text()
+        assert '接收记录' in page.locator('#incoming-requests').inner_text()
         assert page.locator('#incoming-requests .file-row').count() == 2
         assert page.locator('#incoming-requests a.download-link[download="Design.pdf"]').count() == 1
         page.screenshot(path=str(ROOT / 'docs' / f'room-{label}-queue-static.png'), full_page=True)

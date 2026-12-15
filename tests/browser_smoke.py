@@ -151,7 +151,7 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
     rename(a, '#edit-home-device-name', '#home-device-label', 'Windows Laptop')
     assert a.locator('#toast-message').inner_text() == '设备名称已修改'
     a.locator('#room-code-input').fill('home2026')
-    a.locator('#enter-room').click()
+    a.locator('#room-code-input').press('Enter')
     a.locator('#room-screen').wait_for(state='visible')
     assert a.locator('#room-name').inner_text() == 'HOME2026'
 
@@ -160,8 +160,10 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
     a.evaluate("""() => Object.defineProperty(navigator,'clipboard',{
       configurable:true,value:{writeText:async text=>{window.__roomLink=text;}}
     })""")
+    a.locator('#copy-code').click()
+    a.wait_for_function("window.__roomLink === 'HOME2026'")
     a.locator('#copy-room-link').click()
-    a.wait_for_function("typeof window.__roomLink === 'string'")
+    a.wait_for_function("window.__roomLink !== 'HOME2026'")
     link = a.evaluate("window.__roomLink")
     assert link == ROOT.rstrip('/') + '/#room=HOME2026', link
     b.goto(link)
@@ -249,7 +251,7 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
     mirror_chooser.value.set_files({'name': 'mirror-shared.txt', 'mimeType': 'text/plain', 'buffer': b'mirror'})
     a.locator('#sent-files').get_by_text('mirror-shared.txt').wait_for()
     duplicate.locator('#sent-files').get_by_text('mirror-shared.txt').wait_for()
-    duplicate.locator('#sent-files .file-row').filter(has_text='mirror-shared.txt').get_by_text('移除').click()
+    duplicate.locator('#sent-files .file-row').filter(has_text='mirror-shared.txt').get_by_text('撤回').click()
     a.locator('#sent-files').get_by_text('mirror-shared.txt').wait_for(state='detached')
 
     rename(duplicate, '#edit-device-name', '#my-device-label', 'Mirror Rename')
@@ -647,11 +649,12 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
         assert hashlib.sha256(saved_bytes).hexdigest() == staged['sha256']
         blob_url = link.get_attribute('href')
         row = link.locator('xpath=../..')
-        save_page.once('dialog', lambda dialog: dialog.dismiss())
         row.get_by_role('button', name='清理缓存').click()
+        save_page.locator('#action-confirm-cancel').click()
         assert link.count() == 1, 'dismiss must preserve the download'
-        save_page.once('dialog', lambda dialog: dialog.accept())
         row.get_by_role('button', name='清理缓存').click()
+        save_page.locator('#action-confirm-accept').click()
+        link.wait_for(state='detached')
         assert link.count() == 0, 'released cache must no longer expose a download link'
         assert save_page.evaluate('(name) => !window.__smokeReceiveJobs().some(job => job.name === name)', name)
         assert save_page.evaluate('async url => { try { await fetch(url); return false; } catch { return true; } }', blob_url), 'released object URL must not resolve'
@@ -667,8 +670,9 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
     assert info.value.suggested_filename == large_name
     assert hashlib.sha256(Path(info.value.path()).read_bytes()).hexdigest() == large_hash
     large_row = large_link.locator('xpath=../..')
-    save_page.once('dialog', lambda dialog: dialog.accept())
     large_row.get_by_role('button', name='清理缓存').click()
+    save_page.locator('#action-confirm-accept').click()
+    large_link.wait_for(state='detached')
     assert large_link.count() == 0
     wrong = save_page.evaluate('([name, digest]) => window.__smokeReceiveLarge(name, digest)',
                                ['corrupt-large.bin', '0' * 64])

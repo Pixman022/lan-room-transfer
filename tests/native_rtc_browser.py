@@ -208,7 +208,7 @@ def app_attempt(browser):
         stream_row = b.locator("#incoming-requests .file-row").filter(has_text="native-stream.bin")
         stream_row.get_by_role("button", name="检测流式支持", exact=True).click()
         stream_row.get_by_role("button", name="接收并保存（测试）", exact=True).click()
-        stream_row.get_by_text("校验通过，已保存到设备", exact=False).wait_for(timeout=90000)
+        stream_row.locator(".transfer-status.saved").filter(has_text="已保存").wait_for(timeout=90000)
         result = b.evaluate("window.__rtcSaved()")
         assert result["saved"] and result["bytes"] == len(payload) and result["digest"] == expected, result
         assert result["url"] is None and result["metrics"]["peakPendingBytes"] <= 512 * 1024, result

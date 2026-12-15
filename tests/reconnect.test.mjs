@@ -3002,7 +3002,7 @@ test('entry button shows connecting progress, blocks repeat clicks and resets af
   await join(t, t.FakeWebSocket.sockets[0]);
   assert.equal(button.disabled, false, 'button reset when room welcomes device');
   assert.equal(icon.hidden, true);
-  assert.equal(label.textContent, '进入');
+  assert.equal(label.textContent, '开始配对');
 
   const failed = harness();
   await failed.run("document.getElementById('enter-room').onclick()");
@@ -3012,7 +3012,30 @@ test('entry button shows connecting progress, blocks repeat clicks and resets af
   socket.emit('close');
   assert.equal(failed.elements.get('enter-room').disabled, false, 'rejected entry restores retry');
   assert.equal(failed.elements.get('entry-loading-icon').hidden, true);
-  assert.equal(failed.elements.get('entry-button-label').textContent, '进入');
+  assert.equal(failed.elements.get('entry-button-label').textContent, '开始配对');
+});
+
+test('pairing code Enter validates inline, ignores composition and blocks duplicate entry', async () => {
+  const t=harness();
+  const input=t.elements.get('room-code-input');
+  const button=t.elements.get('enter-room');
+  const key={key:'Enter',preventDefault(){}};
+  input.value='12';
+  input.emit('keydown',key);
+  assert.equal(t.elements.get('pairing-code-error').hidden,false);
+  assert.equal(t.FakeWebSocket.sockets.length,0);
+  input.value='5832';
+  input.oninput({target:input});
+  assert.equal(t.elements.get('pairing-code-error').hidden,true);
+  input.emit('keydown',{...key,isComposing:true});
+  assert.equal(t.FakeWebSocket.sockets.length,0);
+  input.emit('keydown',key);
+  assert.equal(button.disabled,true);
+  input.emit('keydown',key);
+  await flushUntil(()=>t.FakeWebSocket.sockets.length===1);
+  await join(t,t.FakeWebSocket.sockets[0]);
+  assert.equal(button.disabled,false);
+  assert.equal(t.elements.get('entry-button-label').textContent,'开始配对');
 });
 
 test('top status dot distinguishes offline, room-only, partial, waiting and full P2P', () => {
@@ -3136,7 +3159,8 @@ test('room file rows merge receive, transfer progress and saved download without
   job.size = 0; job.received = 0;
   t.run('renderRoomFiles()');
   assert.equal(view().zeroByteNotice, true, 'verified empty download warns about platform save limitations');
-  assert.equal(view().progress, '100%');
+  assert.equal(view().progress, undefined, 'verified files no longer show a redundant completed progress bar');
+  assert.match(view().state, /可保存/);
   assert.equal(view().action, '保存', 'empty file remains available for browsers that support it');
   t.state.offers.clear();
   t.run('renderRoomFiles()');
@@ -3145,18 +3169,18 @@ test('room file rows merge receive, transfer progress and saved download without
 });
 
 
-test('room title has a single invite-link copy icon and no redundant number-copy action', async () => {
+test('room title distinguishes raw pairing code copy from invite-link copy', async () => {
   const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
   const title = html.match(/<div class="room-title-line">([\s\S]*?)<\/div>/)?.[1] ?? '';
   const actions = html.match(/<div class="room-actions">([\s\S]*?)<\/div>/)?.[1] ?? '';
   assert.match(title, /id="room-name"/);
   assert.match(title, /id="copy-room-link"/);
   assert.match(title, /aria-label="复制邀请链接"/);
-  assert.equal((title.match(/<button\b/g) ?? []).length, 1);
+  assert.equal((title.match(/<button\b/g) ?? []).length, 2);
   assert.doesNotMatch(title, /class="chip ready"|>在线</);
   assert.doesNotMatch(actions, /id="copy-room-link"/);
   assert.match(actions, /id="leave-room"/);
-  assert.doesNotMatch(html, /id="copy-code"/);
+  assert.match(title, /id="copy-code"[^>]*aria-label="复制配对码"/);
   assert.equal((html.match(/id="copy-room-link"/g) ?? []).length, 1);
 
   // Clipboard access is unavailable in this fake browser: existing fallback
@@ -3165,6 +3189,12 @@ test('room title has a single invite-link copy icon and no redundant number-copy
   t.state.code = 'ROOM42';
   await t.elements.get('copy-room-link').onclick();
   assert.equal(t.elements.get('feedback').textContent, '邀请链接：https://test.example/#room=ROOM42');
+  t.run("navigator.clipboard={writeText:async value=>{window.copied=value}}");
+  await t.elements.get('copy-code').onclick();
+  assert.equal(t.run('window.copied'),'ROOM42');
+  assert.equal(t.elements.get('toast-message').textContent,'配对码已复制');
+  await t.elements.get('copy-room-link').onclick();
+  assert.equal(t.run('window.copied'),'https://test.example/#room=ROOM42');
 });
 
 
@@ -3250,14 +3280,14 @@ test('pairing hides duplicate loading text; transient errors use toasts', () => 
   const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
   assert.match(css, /#home-screen:not\(\[hidden\]\)\s*~\s*#feedback:not\(\.error\)\s*\{\s*display:\s*none;/);
   assert.match(html, /id="enter-room"[^>]*aria-busy/);
-  assert.match(html, /id="entry-button-label">进入/);
+  assert.match(html, /id="entry-button-label">开始配对/);
   assert.match(html, /id="feedback"[^>]*role="status"/);
   assert.doesNotMatch(html, /class="prototype-note"|class="prototype-chip"|技术原型|实验性大文件传输/);
   assert.match(html, /连接同一局域网<\/strong>/);
   assert.match(html, /文件通过设备间的加密连接直接传输，不经服务器中转/);
   assert.match(html, /id="safety-footer"[^>]*>为保护隐私，请仅向可信设备分享配对码。/);
-  assert.match(html, /id="connected-peer-list"/);
-  assert.match(html, /id="waiting-peer-list"/);
+  assert.match(html, /id="peer-list"/);
+  assert.doesNotMatch(html, /id="(?:connected|waiting)-peer-(?:list|title|group)"/);
   // The technical limitation remains documented without duplicating the short warning.
   const limitations = readFileSync(new URL('../docs/limitations.md', import.meta.url), 'utf8');
   assert.match(limitations, /physical LAN routing \*\*cannot be guaranteed by the browser\*\*/);
@@ -5198,14 +5228,12 @@ test('mirror terminal clear delegates and removes history before immediate takeo
 test('presence counts distinguish signalling recovery from ready peer flags',()=>{
   const t=harness();
   t.run("showRoom(true);state.ws={readyState:1};state.generation='gen';state.peers.set('p',{id:'p',name:'P',ready:true,attemptHistory:[],pc:new RTCPeerConnection(),startedAt:Date.now()});state.peers.set('q',{id:'q',name:'Q',ready:false,reason:'正在建立连接',attemptHistory:[],pc:new RTCPeerConnection(),startedAt:Date.now()});renderPeers()");
-  assert.equal(t.elements.get('device-count').textContent,'2 台在线 · 1 台可直传');
+  assert.equal(t.elements.get('device-count').textContent,'2 台');
   assert.equal(t.elements.get('connection-status').textContent,'部分设备可直传');
-  assert.equal(t.elements.get('waiting-peer-group').hidden,false);
   t.run("state.peers.get('q').ready=true;renderPeers()");
-  assert.equal(t.elements.get('waiting-peer-group').hidden,true);
+  assert.equal(t.elements.get('device-count').textContent,'2 台');
   t.run('state.ws.readyState=3;renderPeers()');
-  assert.equal(t.elements.get('waiting-peer-group').hidden,false);
-  assert.equal(t.elements.get('device-count').textContent,'在线状态待确认');
+  assert.equal(t.elements.get('device-count').textContent,'—');
   assert.equal(t.elements.get('connection-status').textContent,'正在恢复连接');
 });
 
