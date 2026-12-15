@@ -28,6 +28,8 @@ const PEER_RECEIVE_RECOVERY_MAX = 3;
 const PEER_RECEIVE_RECOVERY_MS = 90000;
 const RECEIVE_DRAIN_RETRY_MS = 5000;
 const RECEIVE_DRAIN_MAX = 3;
+const RESUME_VERSION = 1;
+const RESUME_PREFIX_TIMEOUT_MS = 90000;
 const RECONNECT_MAX_DELAY_MS = 15000;
 const SIGNAL_KEEPALIVE_MS = 20000;
 let reconnectTimer = null;
@@ -186,6 +188,12 @@ const englishMessages = {
   "已撤回": "Withdrawn",
   "发送设备已离线": "Sender is offline",
   "等待连接恢复后重新接收": "Waiting to reconnect and receive again",
+  "等待连接恢复后继续接收": "Waiting to reconnect and resume",
+  "正在验证已接收的数据": "Verifying received data",
+  "正在从断点继续接收": "Resuming from the last received byte",
+  "对端不支持断点续传，正在从头接收": "Peer does not support resume; receiving from the beginning.",
+  "失败：已接收数据与原文件不一致，请手动重试": "Failed: received data does not match the source. Retry manually.",
+  "失败：续传确认无效，请重新配对": "Failed: invalid resume confirmation. Pair again.",
   "失败：连接恢复超时，请手动重试": "Failed: recovery timed out. Retry manually.",
   "失败：连接多次中断，请手动重试": "Failed: repeated interruptions. Retry manually.",
   "失败：旧传输未确认结束，请重新配对": "Failed: previous transfer not confirmed stopped. Pair again.",
@@ -1422,6 +1430,8 @@ async function handleServer(msg) {
           clearTimeout(job.handoffRetryTimer);
           job.handoffRetryTimer = null;
           job.recovering = false;
+          discardReceivePrefix(job);
+          job.received = 0;
           job.status = '失败：原配对已结束，请重新选择接收';
         }
       }
@@ -2118,6 +2128,7 @@ async function receiveChannel(peer, data) {
     const key = `${peer.id}:${msg.offerId}`;
     if (state.offers.has(key)) return;
     const offer = { peerId: peer.id, offerId: msg.offerId,
+      resumeVersion: msg.resumeVersion === RESUME_VERSION && peer.channel?.ordered !== false ? RESUME_VERSION : 0,
       files: msg.files.map(f => ({ id: f.id, name: f.name, size: f.size, status: 'pending' })) };
     // An interrupted disk transfer needs a new explicit destination; don't
     // turn a reannounced offer into an automatic or Receive All Blob request.
@@ -2133,10 +2144,9 @@ async function receiveChannel(peer, data) {
     state.offers.set(key, offer);
     renderRoomFiles();
     notify(`${peerDisplayName(peer)} 分享了 ${msg.files.length} 个文件`);
-    // Closing the previous transport tab loses its active DataChannel. Once
-    // the new controller has re-established a verified P2P channel and the
-    // original source reannounces its offer, restart pending transfers from
-    // byte zero. Never pretend to resume a partial browser buffer.
+    // Only the original matching catalog on a verified, drained/new
+    // channel may restore receive intent. A live page may retain a prefix;
+    // a replacement tab never claims bytes it did not retain.
     restartHandoffReceives(offer);
   } else if (msg.kind === 'file-withdraw') {
     if (typeof msg.offerId === 'string' && typeof msg.fileId === 'string') {
@@ -2181,20 +2191,26 @@ async function receiveChannel(peer, data) {
       ['file-request-ack','file-start','file-end','file-error','file-canceled'].includes(msg.kind)) {
     // Ordinary controls must not complete/cancel a negotiated stream.
     return;
+  } else if (['file-request-ack','file-start','file-end','file-error','file-canceled'].includes(msg.kind) &&
+      !matchesReceiveAttempt(state.active, peer, msg)) {
+    return;
   } else if (msg.kind === 'file-request-ack') {
     const job = state.active;
     if (job && job.peerId === peer.id && job.offerId === msg.offerId &&
         job.fileId === msg.fileId && job.status === '等待发送端') {
       job.status = '发送端已响应，等待文件启动';
-      armJobTimer(job, 20000, '发送端已响应，但未开始发送');
+      armJobTimer(job, job.resumeAttempt ? RESUME_PREFIX_TIMEOUT_MS : 20000, '发送端已响应，但未开始发送');
       renderRoomFiles();
     }
   } else if (msg.kind === 'cancel-file') {
     const sending = peer.sending.get(msg.fileId);
     // A delayed legacy cancel must not stop a different streamed attempt.
-    if (sending?.stream) return;
+    if (sending?.stream || (sending && (sending.resumeAttempt || msg.resumeAttempt) &&
+        (sending.resumeAttempt !== msg.resumeAttempt || msg.resumeVersion !== RESUME_VERSION))) return;
     if (sending) sending.cancel();
-    else sendPeer(peer, { kind: 'file-canceled', fileId: msg.fileId });
+    else sendPeer(peer, { kind: 'file-canceled', fileId: msg.fileId,
+      ...(msg.resumeVersion === RESUME_VERSION ? {resumeVersion: RESUME_VERSION,
+        resumeAttempt: msg.resumeAttempt, offerId: msg.offerId} : {}) });
   } else if (msg.kind === 'file-start') {
     const job = state.active;
     if (!job || job.peerId !== peer.id || job.fileId !== msg.fileId || job.offerId !== msg.offerId || msg.size !== job.size) {
@@ -2202,16 +2218,33 @@ async function receiveChannel(peer, data) {
       return;
     }
     // A file-start already in transit must not undo a user's cancellation.
-    if (job.cancelled) return;
+    if (job.cancelled || !['等待发送端','发送端已响应，等待文件启动'].includes(job.status)) return;
     job.verification = null;
-    // DataChannel messages are ordered. Initialize synchronously before
-    // accepting any file bytes so a following binary frame cannot race setup.
+    const resume = job.resumeAttempt;
+    if (resume && (!resume.requested || msg.offset !== resume.offset ||
+        job.received !== resume.offset || msg.prefixSha256 !== resume.digest || !canRetainReceivePrefix(job))) {
+      // Fail closed on a bad offset/proof. Do not admit further raw sends
+      // on this channel until re-pairing establishes a fresh boundary.
+      peer.receiveDrain = {failed:true};
+      failActive('续传确认无效，请重新配对');
+      return;
+    }
+    // Preserve the exact incremental state for the retained large prefix.
+    // New receives initialize synchronously before any following raw frame.
     try {
-      job.receiveHash = job.size > WEBCRYPTO_BLOB_LIMIT ? createIncrementalSha256() : null;
+      if (!resume) {
+        job.received = 0; job.chunks = [];
+        job.receiveHash = job.size > WEBCRYPTO_BLOB_LIMIT ? createIncrementalSha256() : null;
+      }
     } catch (err) {
       failActive('文件校验初始化失败'); return;
     }
-    job.status = '传输中'; job.received = 0; job.chunks = [];
+    if (resume) {
+      job.resumedBytes = resume.offset;
+      job.resumeCount = (job.resumeCount || 0) + 1;
+      notify('正在从断点继续接收');
+    }
+    job.status = '传输中';
     resetReceiveRate(job);
     armJobTimer(job, TRANSFER_IDLE_MS, '传输停滞超时'); renderRoomFiles();
   } else if (msg.kind === 'file-end') {
@@ -2413,17 +2446,29 @@ async function startSendingFile(peer, request) {
   const file = offer?.get(request.fileId);
   const stream = request.kind === 'stream-request';
   const channel = peer.channel;
+  const resume = !stream && request.resumeVersion === RESUME_VERSION;
+  const resumeAttempt = resume ? request.resumeAttempt : null;
+  const offsetStart = resume ? request.offset : 0;
   const scope = { offerId: request.offerId, fileId: request.fileId, attempt: request.attempt };
   const sendControl = (kind, fields) => {
     if (stream && (state.peers.get(peer.id) !== peer || peer.channel !== channel)) return false;
     return sendPeer(peer, stream ? { kind: kind.replace('file-', 'stream-'),
-      version: STREAM_VERSION, ...scope, ...fields } : { kind, ...fields });
+      version: STREAM_VERSION, ...scope, ...fields } : { kind, ...fields,
+      ...(resume ? {resumeVersion: RESUME_VERSION, resumeAttempt, offerId: request.offerId} : {}) });
   };
   tracePeer(peer, 'file.send.request', { request, fileName: file?.name,
     fileSize: file?.size });
   if (!file || !peer.ready) {
     countTransfer(peer, !file ? 'source-unavailable' : 'sender-not-ready');
     sendControl('file-error', { fileId: request.fileId, message: '原文件已不可用，请重新选择发送' });
+    return;
+  }
+  if (!stream && (request.resumeVersion !== undefined || request.resumeAttempt !== undefined ||
+      request.offset !== undefined || request.prefixSha256 !== undefined) &&
+      (!resume || channel?.ordered === false || typeof resumeAttempt !== 'string' ||
+       !/^[A-Za-z0-9_-]{1,128}$/.test(resumeAttempt) ||
+       !validResumeOffset(offsetStart, file.size) || !isSha256Hex(request.prefixSha256))) {
+    sendControl('file-error', {fileId: request.fileId, message:'续传确认无效，请重新配对'});
     return;
   }
   // One outgoing file per ordered DataChannel. Ordinary frames have no
@@ -2436,7 +2481,7 @@ async function startSendingFile(peer, request) {
       message: '上一笔传输尚未结束，请稍后重试' });
     return;
   }
-  const token = { cancelled: false, cancel() { this.cancelled = true; }, channel,
+  const token = { cancelled: false, cancel() { this.cancelled = true; }, channel, resumeAttempt,
     stream: stream ? { ...scope, window: createStreamSendWindow(file.size) } : null };
   peer.sending.set(request.fileId, token);
   const isCurrentSend = () => !token.cancelled && state.peers.get(peer.id) === peer &&
@@ -2473,9 +2518,32 @@ async function startSendingFile(peer, request) {
       sendControl('file-canceled', { fileId: request.fileId });
       return;
     }
-    if (!sendControl('file-start', { offerId: request.offerId, fileId: request.fileId, size: file.size })) throw new Error('设备连接断开');
+    if (resume) {
+      // Verify the actual retained prefix against the original source,
+      // using bounded local reads. For a large file also seed the full
+      // incremental hash, so file-end still covers every byte.
+      const prefix = createIncrementalSha256();
+      for (let pos = 0; pos < offsetStart; pos += ORDINARY_READ_BATCH_BYTES) {
+        if (!isCurrentSend()) throw Error('设备直连状态已改变，已停止发送');
+        const end = Math.min(offsetStart, pos + ORDINARY_READ_BATCH_BYTES);
+        const bytes = await file.slice(pos, end).arrayBuffer();
+        if (!isCurrentSend() || state.outbound.get(request.offerId)?.get(request.fileId) !== file)
+          throw Error('设备直连状态已改变，已停止发送');
+        if (bytes.byteLength !== end - pos) throw Error('文件数据块大小不匹配');
+        const view = new Uint8Array(bytes);
+        prefix.update(view);
+        if (incremental) incremental.update(view);
+      }
+      if (prefix.hex() !== request.prefixSha256) throw Error('已接收数据与原文件不一致，请手动重试');
+      if (!await requireTransferPath(peer, token, '文件启动前')) {
+        sendControl('file-canceled', {fileId:request.fileId});
+        return;
+      }
+    }
+    if (!sendControl('file-start', { offerId: request.offerId, fileId: request.fileId, size: file.size,
+        ...(resume ? {offset:offsetStart,prefixSha256:request.prefixSha256} : {}) })) throw new Error('设备连接断开');
     let readBatch = null;
-    for (let offset = 0, block = 0; offset < file.size; offset += CHUNK_SIZE, block += 1) {
+    for (let offset = offsetStart, block = 0; offset < file.size; offset += CHUNK_SIZE, block += 1) {
       if (token.cancelled) break;
       const length = Math.min(CHUNK_SIZE, file.size - offset);
       const batchStart = block % PATH_CHECK_CHUNKS === 0;
@@ -2497,7 +2565,7 @@ async function startSendingFile(peer, request) {
           if (!isCurrentSend()) throw Error('设备直连状态已改变，已停止发送');
           if (readBatch.byteLength !== end - offset) throw Error('文件数据块大小不匹配');
         }
-        const start = offset % ORDINARY_READ_BATCH_BYTES;
+        const start = (offset - offsetStart) % ORDINARY_READ_BATCH_BYTES;
         chunk = start === 0 && length === readBatch.byteLength
           ? readBatch : readBatch.slice(start, start + length);
       }
@@ -2900,6 +2968,8 @@ function beginReceiveDrain(peer) {
         clearTimeout(job.handoffRetryTimer);
         job.handoffRetryTimer = null;
         job.recovering = false;
+        discardReceivePrefix(job);
+        job.received = 0;
         job.status = '失败：旧传输未确认结束，请重新配对';
       }
       renderRoomFiles();
@@ -2918,9 +2988,39 @@ function armPeerRecoveryWait(job) {
     job.handoffRetryTimer = null;
     if (!job.recovering || job.cancelled || job.url || !state.jobs.includes(job)) return;
     job.recovering = false;
+    discardReceivePrefix(job);
+    job.received = 0;
     job.status = '失败：连接恢复超时，请手动重试';
     renderRoomFiles();
   }, Math.max(0, job.peerRecoveryUntil - Date.now()));
+}
+// Ordinary resume controls are scoped to one request. Raw frames remain
+// untagged: only a fresh channel or the existing ordered drain barrier
+// permits a new attempt. Legacy requests keep their original wire format.
+function validResumeOffset(offset, size) {
+  return Number.isSafeInteger(offset) && offset > 0 && offset <= size &&
+    (offset === size || offset % CHUNK_SIZE === 0);
+}
+function canRetainReceivePrefix(job) {
+  return Boolean(job.resumeEligible && !job.cancelled && !job.url &&
+    validResumeOffset(job.received, job.size) && Array.isArray(job.chunks) &&
+    job.chunks.every(chunk => chunk instanceof ArrayBuffer) &&
+    job.chunks.reduce((n, chunk) => n + chunk.byteLength, 0) === job.received &&
+    (job.size <= WEBCRYPTO_BLOB_LIMIT || job.receiveHash));
+}
+function discardReceivePrefix(job) {
+  job.chunks = [];
+  job.receiveHash = null;
+  job.resumeEligible = false;
+  job.resumeAttempt = null;
+}
+function matchesReceiveAttempt(job, peer, msg) {
+  // Keep legacy handling (including ignored-message counters) unchanged.
+  const attempt = job?.resumeAttempt;
+  if (!attempt) return msg.resumeAttempt === undefined && msg.resumeVersion === undefined;
+  return job.peerId === peer.id && job.fileId === msg.fileId && attempt.requested &&
+    msg.resumeVersion === RESUME_VERSION &&
+    msg.resumeAttempt === attempt.id && msg.offerId === job.offerId;
 }
 function suspendReceivesForSignalRecovery(onlyPeer = null, closing = false) {
   const matches = job => !onlyPeer || job?.peerId === onlyPeer.id;
@@ -2950,8 +3050,9 @@ function suspendReceivesForSignalRecovery(onlyPeer = null, closing = false) {
     if (job.handoffRetryTimer) clearTimeout(job.handoffRetryTimer);
     job.handoffRetryTimer = null;
     job.verification = null;
-    job.receiveHash = null;
-    job.chunks = [];
+    const retain = canRetainReceivePrefix(job);
+    job.resumeAttempt = null;
+    if (!retain) discardReceivePrefix(job);
     if (job.cancelled) {
       job.recovering = false;
       job.status = '已取消';
@@ -2961,12 +3062,15 @@ function suspendReceivesForSignalRecovery(onlyPeer = null, closing = false) {
     const matchable = typeof job.offerId === 'string' &&
       typeof job.fileId === 'string' && typeof job.name === 'string' &&
       Number.isSafeInteger(job.size) && job.size >= 0;
-    if (onlyPeer && !job.recovering) job.peerRecoveryCount = (job.peerRecoveryCount || 0) + 1;
+    if ((onlyPeer || retain) && !job.recovering) job.peerRecoveryCount = (job.peerRecoveryCount || 0) + 1;
     const exhausted = (job.peerRecoveryCount || 0) > PEER_RECEIVE_RECOVERY_MAX;
     job.recovering = matchable && !exhausted;
-    job.received = 0;
+    if (!retain || !job.recovering) {
+      discardReceivePrefix(job);
+      job.received = 0;
+    }
     job.status = exhausted ? '失败：连接多次中断，请手动重试'
-      : matchable ? '等待连接恢复后重新接收' : '失败：连接已中断';
+      : matchable ? retain ? '等待连接恢复后继续接收' : '等待连接恢复后重新接收' : '失败：连接已中断';
     if (job.recovering && job.peerRecoveryCount) armPeerRecoveryWait(job);
   }
   if (matches(active)) state.active = null;
@@ -2992,8 +3096,12 @@ function restartHandoffReceives(offer) {
       item.name === job.name && item.size === job.size);
     if (!file || file.status !== 'pending') continue;
     job.peerId = offer.peerId;
-    job.received = 0;
-    job.chunks = [];
+    const retain = canRetainReceivePrefix(job);
+    if (!retain || offer.resumeVersion !== RESUME_VERSION) {
+      discardReceivePrefix(job);
+      job.received = 0;
+      if (retain) notify('对端不支持断点续传，正在从头接收');
+    }
     job.cancelled = false;
     job.recovering = false;
     clearTimeout(job.handoffRetryTimer);
@@ -3036,10 +3144,19 @@ function startNext() {
   const job = state.queue.shift();
   const peer = state.peers.get(job.peerId);
   if (!peer?.ready || peer.receiveDrain) {
+    discardReceivePrefix(job);
     job.status = peer?.receiveDrain ? '失败：旧传输未确认结束，请重新配对' : '失败：设备暂不可用';
     renderRoomFiles(); startNext(); return;
   }
   state.active = job;
+  const offer = state.offers.get(`${job.peerId}:${job.offerId}`);
+  if (canRetainReceivePrefix(job) && offer?.resumeVersion === RESUME_VERSION) {
+    void requestResumedFile(job, peer);
+    return;
+  }
+  discardReceivePrefix(job);
+  job.received = 0;
+  job.resumeEligible = offer?.resumeVersion === RESUME_VERSION;
   job.status = '等待发送端';
   armJobTimer(job, 20000, '等待发送端超时');
   if (!sendPeer(peer, { kind: 'request-file', offerId: job.offerId, fileId: job.fileId })) {
@@ -3047,6 +3164,30 @@ function startNext() {
     return;
   }
   renderRoomFiles();
+}
+async function requestResumedFile(job, peer) {
+  const attempt = {id:crypto.randomUUID(),offset:job.received,requested:false,digest:null};
+  job.resumeAttempt = attempt;
+  const current = () => state.active === job && job.resumeAttempt === attempt &&
+    !job.cancelled && state.peers.get(peer.id) === peer && peer.ready && !peer.receiveDrain;
+  job.status = '正在验证已接收的数据';
+  armJobTimer(job, RESUME_PREFIX_TIMEOUT_MS, '文件校验超时');
+  renderRoomFiles();
+  try {
+    attempt.digest = await sha256Hex(new Blob(job.chunks), current);
+    if (!current()) return;
+    job.status = '等待发送端';
+    attempt.requested = true;
+    armJobTimer(job, 20000, '等待发送端超时');
+    if (!sendPeer(peer, {kind:'request-file',offerId:job.offerId,fileId:job.fileId,
+        resumeVersion:RESUME_VERSION,resumeAttempt:attempt.id,offset:attempt.offset,prefixSha256:attempt.digest})) {
+      failActive('文件请求发送失败');
+      return;
+    }
+    renderRoomFiles();
+  } catch {
+    if (current()) failActive('文件校验失败');
+  }
 }
 function armJobTimer(job, delay, reason) {
   if (job.timer) clearTimeout(job.timer);
@@ -3057,7 +3198,12 @@ function armJobTimer(job, delay, reason) {
         ['failed','closed','disconnected'].includes(peer.pc?.connectionState) ||
         peer.pc?.iceConnectionState === 'failed')) {
       suspendReceivesForSignalRecovery(peer);
-    } else failActive(reason);
+    } else {
+      // A timed-out resumed raw send may still be unwinding. Require
+      // re-pairing rather than risk accepting its tail as the next file.
+      if (job.resumeAttempt?.requested && peer) peer.receiveDrain = {failed:true};
+      failActive(reason);
+    }
   }, delay);
 }
 // A just-promoted receiver may ask for a file while its old sender task is
@@ -3133,7 +3279,7 @@ function finishJob(status) {
   }
   job.status = status;
   if (file) file.status = status === '校验通过，点击保存' ? 'complete' : 'failed';
-  job.chunks = [];
+  discardReceivePrefix(job);
   state.active = null;
   renderRoomFiles();
   queueMicrotask(startNext);
@@ -3150,6 +3296,7 @@ function cancelJob(job) {
     job.handoffRetryTimer = null;
     job.recovering = false;
     job.cancelled = true;
+    discardReceivePrefix(job);
     job.status = '已取消';
     renderRoomFiles();
     return;
@@ -3159,16 +3306,22 @@ function cancelJob(job) {
     job.cancelled = true;
     job.receiveHash = null;
     job.chunks = [];
+    if (job.resumeAttempt && !job.resumeAttempt.requested) {
+      finishJob('已取消');
+      return;
+    }
     if (job.status === '校验中') {
       // file-end has already arrived; no sender acknowledgement is needed.
       finishJob('已取消');
       return;
     }
-    state.peers.get(job.peerId) && sendPeer(state.peers.get(job.peerId), { kind: 'cancel-file', fileId: job.fileId });
+    state.peers.get(job.peerId) && sendPeer(state.peers.get(job.peerId), { kind: 'cancel-file', fileId: job.fileId,
+      ...(job.resumeAttempt ? {resumeVersion:RESUME_VERSION,resumeAttempt:job.resumeAttempt.id,offerId:job.offerId} : {}) });
     job.status = '正在取消';
     renderRoomFiles();
   } else if (state.queue.includes(job)) {
     state.queue.splice(state.queue.indexOf(job), 1);
+    discardReceivePrefix(job);
     job.status = '已取消';
     const offer = state.offers.get(`${job.peerId}:${job.offerId}`);
     const file = offer?.files.find(f => f.id === job.fileId);
@@ -3240,7 +3393,9 @@ function retryJob(job) {
     renderRoomFiles();
     return;
   }
-  job.received = 0; job.chunks = []; job.cancelled = false; job.status = '排队中';
+  discardReceivePrefix(job);
+  job.received = 0; job.cancelled = false; job.status = '排队中';
+  job.resumedBytes = 0; job.resumeCount = 0;
   job.fromHandoff = false; // A manual retry is an independent user action.
   job.peerRecoveryCount = 0;
   job.peerRecoveryUntil = null;
@@ -3386,7 +3541,8 @@ function syncSharedOffers(peer) {
   if (!peer?.ready) return;
   for (const offer of state.ownOffers) {
     if (peer.syncedOffers.has(offer.offerId)) continue;
-    if (sendPeer(peer, { kind: 'file-list', offerId: offer.offerId, files: offer.files })) {
+    if (sendPeer(peer, { kind: 'file-list', offerId: offer.offerId, files: offer.files,
+        resumeVersion: RESUME_VERSION })) {
       peer.syncedOffers.add(offer.offerId);
     }
   }
@@ -3533,6 +3689,7 @@ function withdrawPeerFile(peerId, offerId, fileId) {
       if (job.handoffRetryTimer) clearTimeout(job.handoffRetryTimer);
       job.handoffRetryTimer = null;
       job.recovering = false;
+      discardReceivePrefix(job);
       job.status = '已撤回';
     }
   }
@@ -3625,6 +3782,8 @@ function receiveFailureCode(job) {
     '失败：连接中断，请重新选择保存位置'].includes(status)) return 'transport-interrupted';
   if (status === '失败：原配对已结束，请重新选择接收') return 'pairing-ended';
   if (status === '失败：连接恢复超时，请手动重试') return 'recovery-timeout';
+  if (status === '失败：已接收数据与原文件不一致，请手动重试') return 'resume-prefix-mismatch';
+  if (status === '失败：续传确认无效，请重新配对') return 'resume-invalid-confirmation';
   if (status === '失败：连接多次中断，请手动重试') return 'recovery-exhausted';
   if (status === '失败：旧传输未确认结束，请重新配对') return 'recovery-drain-timeout';
   if (status === '失败：发送端已响应，但未开始发送') return 'file-start-timeout';
@@ -3648,6 +3807,8 @@ function receiveJobOutcome(job) {
     saveReady: Boolean(job.url),
     autoRetries: job.handoffRetryCount || 0,
     connectionRestarts: job.peerRecoveryCount || 0,
+    resumedBytes: job.resumedBytes || 0,
+    resumeCount: job.resumeCount || 0,
     ...(job.streamMode ? {stream:{
       writtenBytes:job.streamMetrics?.writtenBytes ?? job.streamSession?.receiver.stats.written ?? job.received,
       peakPendingBytes:job.streamMetrics?.peakPendingBytes ?? job.streamSession?.receiver.stats.peakPending ?? null,
