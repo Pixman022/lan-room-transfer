@@ -175,6 +175,7 @@ window.__streamMirrorSetup=async()=>{
     assert qa.locator("#incoming-requests a.download-link").count() == 0
     qa.get_by_role("button", name="清除记录", exact=True).click()
     qa.locator("#action-confirm-accept").click()
+    qa.locator("#incoming-requests .job-row").wait_for(state="detached")
     assert qa.locator("#incoming-requests .job-row").count() == 0
     assert qa.locator("#incoming-requests").get_by_role("button", name="接收", exact=True).count() == 1
     retained = qa.evaluate("""async () => {
