@@ -397,9 +397,10 @@ for (const sizeMiB of [33, 64, 100]) {
     assert.equal(t.sender.state.ownOffers.length,1,'32 MiB must not be a hard sharing limit');
     const offer=t.sender.state.ownOffers[0];
     assert.equal(offer.files[0].size,source.size);
-    let sourceReads=0, sourceReadBytes=0;
+    let sourceReads=0, sourceReadBytes=0, maxSourceRead=0;
     const singlePassSource={size:source.size,
-      slice(start,end){sourceReads++; const part=source.slice(start,end);sourceReadBytes+=part.size;return part;},
+      slice(start,end){sourceReads++; const part=source.slice(start,end);sourceReadBytes+=part.size;
+        maxSourceRead=Math.max(maxSourceRead,part.size);return part;},
       arrayBuffer(){throw Error('large source must not be reread');}};
     t.sender.state.outbound.get(offer.offerId).set(offer.files[0].id,singlePassSource);
     await flushUntil(()=>t.receiver.state.offers.has('sender:'+offer.offerId));
@@ -432,7 +433,8 @@ for (const sizeMiB of [33, 64, 100]) {
       assert.equal(wireBytes,source.size,'exact number of file bytes');
       assert.equal(maxFrame,16*1024,'production chunk limit');
       assert.equal(frames,Math.ceil(source.size/(16*1024)));
-      assert.equal(sourceReads,frames,'one source read per transmitted chunk');
+      assert.equal(sourceReads,Math.ceil(source.size/(256*1024)),'one bounded source read per path-check interval');
+      assert.equal(maxSourceRead,256*1024,'do not read beyond one path-check interval');
       assert.equal(sourceReadBytes,source.size,'source bytes are read exactly once');
       assert.equal(t.receiver.savedBlobs.length,1);
       assert.equal(t.receiver.savedBlobs[0].size,source.size);
@@ -450,7 +452,7 @@ for (const sizeMiB of [33, 64, 100]) {
         sizeMiB,bytes:wireBytes,frames,maxFrameBytes:maxFrame,
         requestToVerifiedMs:Math.round(elapsed),
         firstToLastFrameMs:Math.round(lastByteAt-firstByteAt),
-        senderHashMode:'incremental-during-send',sourceReads,sourceReadBytes,
+        senderHashMode:'incremental-during-send',sourceReads,sourceReadBytes,maxSourceReadBytes:maxSourceRead,
         senderDigestMs:Math.round(t.sender.run('window.digestMs')),
         lastFrameToVerifiedMs:Math.round(started+elapsed-lastByteAt),
         receiverHashMode:'incremental-during-receive',receiverHashedBytes:t.receiver.run('window.hashedBytes'),
@@ -721,6 +723,70 @@ function offerLargeFile(t) {
   });
   t.receiver.run('acceptFile(state.offers.get("sender:offer-route"),state.offers.get("sender:offer-route").files[0])');
   return original;
+}
+
+function offerBatchedSource(t, source) {
+  t.sender.state.outbound.set('offer-batched',new Map([['f',source]]));
+  t.receiver.state.offers.set('sender:offer-batched',{
+    peerId:'sender',offerId:'offer-batched',
+    files:[{id:'f',name:'batch.bin',size:source.size,status:'pending'}],
+  });
+  t.receiver.run('acceptFile(state.offers.get("sender:offer-batched"),state.offers.get("sender:offer-batched").files[0])');
+}
+test('ordinary batched reads retain exact frame sizes, partial tail, path checks and bytes', async()=>{
+  const t=await linkedFilePeers({realRoutePolicy:true});
+  let checks=0;
+  t.a.pc.getStats=async()=>{checks++;return goodPathStats();};
+  const bytes=new Uint8Array(2*256*1024+123);
+  for(let i=0;i<bytes.length;i++) bytes[i]=(i*29+Math.floor(i/253))%256;
+  const original=new Blob([bytes]), reads=[];
+  offerBatchedSource(t,{size:original.size,slice(start,end){
+    reads.push([start,end,checks]);return original.slice(start,end);
+  },arrayBuffer:()=>original.arrayBuffer()});
+  await flushUntil(()=>t.receiver.state.jobs[0].status==='校验通过，点击保存');
+  assert.deepEqual(reads,[[0,262144,2],[262144,524288,3],[524288,524411,4]]);
+  const frames=t.senderMessages.filter(x=>x instanceof ArrayBuffer);
+  assert.equal(frames.length,33);
+  assert.ok(frames.slice(0,-1).every(x=>x.byteLength===16384));
+  assert.equal(frames.at(-1).byteLength,123);
+  assert.equal(checks,4,'pre-start plus every 256 KiB checkpoint');
+  assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(original));
+});
+test('ordinary batch is never read ahead of an unsafe next checkpoint',async()=>{
+  const t=await linkedFilePeers({realRoutePolicy:true});
+  let checks=0,reads=0;
+  t.a.pc.getStats=async()=>++checks===3?goodPathStats('relay'):goodPathStats();
+  const original=new Blob([new Uint8Array(512*1024)]);
+  offerBatchedSource(t,{size:original.size,slice(start,end){reads++;return original.slice(start,end);},
+    arrayBuffer:()=>original.arrayBuffer()});
+  await flushUntil(()=>t.receiver.state.jobs[0].status.includes('传输途中路径检查失败'));
+  assert.equal(reads,1);
+  assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,16);
+  assert.equal(t.receiver.savedBlobs.length,0);
+});
+for (const outcome of ['cancel','disconnected','short-read']) {
+  test('ordinary pending batch cannot send stale or invalid data: '+outcome,async()=>{
+    const t=await linkedFilePeers({realRoutePolicy:true});
+    t.a.pc.getStats=async()=>goodPathStats();
+    let release,reads=0;
+    offerBatchedSource(t,{size:512*1024,slice(start,end){
+      reads++;assert.equal(start,0);assert.equal(end,256*1024);
+      return {arrayBuffer:()=>new Promise(resolve=>{release=resolve;})};
+    },arrayBuffer(){throw Error('must not hash an incomplete file');}});
+    await flushUntil(()=>Boolean(release)&&t.receiver.state.jobs[0].status==='传输中');
+    if(outcome==='cancel'){
+      t.receiver.run('cancelJob(state.active)');
+      await flushUntil(()=>t.a.sending.get('f')?.cancelled===true);
+    }else if(outcome==='disconnected'){
+      t.a.pc.connectionState='disconnected';
+    }
+    release(new ArrayBuffer(outcome==='short-read'?16384:256*1024));
+    await flushUntil(()=>t.receiver.state.jobs[0].status.includes(outcome==='cancel'?'已取消':'失败'));
+    assert.equal(reads,1);
+    assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,0);
+    assert.equal(t.receiver.savedBlobs.length,0);
+    assert.equal(t.senderMessages.filter(x=>typeof x==='string').map(JSON.parse).filter(x=>x.kind==='file-end').length,0);
+  });
 }
 
 test('a missing selected-pair getStats sample pauses file bytes, then recovers safely', async () => {
