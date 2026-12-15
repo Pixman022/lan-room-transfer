@@ -160,6 +160,11 @@ const englishMessages = {
   "等待配对连接": "Waiting for pairing",
   "等待设备直连": "Waiting for direct connections",
   "移除": "Remove",
+  "撤回": "Withdraw",
+  "可保存": "Ready to save",
+  "接收记录": "Receive history",
+  "配对码已复制": "Pairing code copied",
+  "无法自动复制，请手动复制配对码": "Could not copy automatically. Copy the pairing code manually.",
   "接收": "Receive",
   "保存": "Save",
   "清理缓存": "Clear cache",
@@ -1046,7 +1051,7 @@ function setEntryLoading(loading) {
   $('enter-room').disabled = loading;
   $('enter-room').setAttribute('aria-busy', String(loading));
   $('entry-loading-icon').hidden = !loading;
-  $('entry-button-label').textContent = homeEnglish ? (loading ? 'Pairing…' : 'Enter') : (loading ? '正在配对…' : '进入');
+  $('entry-button-label').textContent = homeEnglish ? (loading ? 'Pairing…' : 'Start pairing') : (loading ? '正在配对…' : '开始配对');
 }
 function showRoom(visible) {
   if (!visible) stopReceiveRateTicker();
@@ -3738,22 +3743,19 @@ function peerReadinessText(peer) {
 }
 function renderPeers() {
   scheduleRoomView();
-  const connectedList = $('connected-peer-list');
-  const waitingList = $('waiting-peer-list');
-  connectedList.replaceChildren();
-  waitingList.replaceChildren();
+  const list = $('peer-list');
+  list.replaceChildren();
   const peers = [...state.peers.values()];
   const present = roomPresenceConfirmed();
-  // Only live, route-verified direct connections are classified as connected.
-  // A signaling member or a stale ready flag is not a connected device.
-  const readyCount = present ? peers.filter(p => p.ready).length : 0;
-  $('waiting-peer-group').hidden = peers.length === readyCount;
+  // The header reports overall connectivity; rows report each device.
+  // Keep insertion order so a readiness change never moves a device.
   $('device-count').textContent = present
-    ? tr(`${peers.length} 台在线 · ${readyCount} 台可直传`, `${peers.length} online · ${readyCount} ready`)
-    : $('room-screen').hidden ? tr('0 台', '0 devices') : uiText('在线状态待确认');
-  if (!readyCount) {
-    const empty = present && !peers.length ? '请在其他设备输入相同配对码' : '暂无已连接设备';
-    connectedList.append(elem('p', 'empty', uiText(empty)));
+    ? tr(`${peers.length} 台`, `${peers.length} device${peers.length === 1 ? '' : 's'}`)
+    : '—';
+  if (!peers.length) {
+    list.append(elem('p', 'empty', present
+      ? uiText('请在其他设备输入相同配对码')
+      : tr('连接恢复后将显示设备', 'Devices will appear when connected')));
   }
   for (const peer of peers) {
     const row = elem('div', 'device-row');
@@ -3764,13 +3766,21 @@ function renderPeers() {
     const info = elem('div', 'item-info');
     const nameLabel = elem('strong', '', peerDisplayName(peer));
     nameLabel.title = nameLabel.textContent;
+    info.append(nameLabel);
+    row.append(info);
     const connected = present && peer.ready;
     const status = !present ? '在线状态待确认' : peerReadinessText(peer);
     const tone = connected ? 'ready' : !present ? 'unknown'
       : ['直连检查未通过', '直连暂不可用'].includes(status) ? 'failed' : 'waiting';
-    info.append(nameLabel, elem('span', 'device-status ' + tone, uiText(status)));
-    row.append(info);
-    (connected ? connectedList : waitingList).append(row);
+    const displayStatus = ({
+      '正在建立直连':tr('连接中','Connecting'),
+      '等待直连':tr('等待连接','Waiting'),
+      '正在恢复直连':tr('重新连接中','Reconnecting'),
+      '直连暂不可用':tr('暂不可直传','Transfer unavailable'),
+      '在线状态待确认':tr('状态待确认','Unconfirmed'),
+    })[status] || uiText(status);
+    row.append(elem('span', 'device-status ' + tone, displayStatus));
+    list.append(row);
   }
   updateConnectionSummary();
   renderDiagnostics();
@@ -4206,15 +4216,20 @@ function renderSentFiles() {
   const shared = state.ownOffers.flatMap(offer => offer.files.map(file => ({ ...file, offerId: offer.offerId })));
   $('shared-count').textContent = fileCountText(shared.length);
   container.hidden = shared.length === 0;
+  $('drop-zone').dataset.compact = String(shared.length > 0);
   const present = roomPresenceConfirmed();
+  const readyCount = [...state.peers.values()].filter(peer => peer.ready).length;
+  const availability = $('shared-availability');
+  availability.hidden = !shared.length || (present && readyCount > 0);
+  availability.textContent = !present ? tr('连接恢复后可接收','Available after reconnecting')
+    : tr('等待设备连接后可接收','Available when devices connect');
   for (const file of shared.slice().reverse()) {
     const line = elem('div', 'file-row');
     line.append(fileDirectionIcon('up'));
     const info = elem('div', 'item-info');
-    const count = [...state.peers.values()].filter(peer => peer.ready).length;
-    info.append(elem('strong', '', file.name), elem('span', '', `${humanSize(file.size)} · ${uiText('已分享')} · ${!present ? uiText('等待配对连接') : count ? tr(`可供 ${count} 台设备接收`, `Available to ${count} device(s)`) : uiText('等待设备直连')}`));
+    info.append(elem('strong', '', file.name), elem('span', '', humanSize(file.size)));
     line.append(info);
-    const button = addButton(line, '移除',
+    const button = addButton(line, '撤回',
       () => withdrawSharedFile(file.offerId, file.id), 'quiet-button small-button');
     button.disabled = mirrorActionsUnavailable();
     container.append(line);
@@ -4314,18 +4329,25 @@ function renderRoomFiles() {
     info.append(elem('strong', '', file.name));
     if (job) {
       const tone = job.status.startsWith('失败') ? ' failed' : job.streamSaved ? ' saved' : '';
-      info.append(elem('span', 'transfer-status' + tone, `${uiText(job.status)} · ${humanSize(job.received)} / ${humanSize(job.size)}`));
-      const progress = elem('div', 'progress');
-      const percent = job.size ? Math.min(100, job.received / job.size * 100) : (job.url || job.streamSaved ? 100 : 0);
-      progress.setAttribute('role', 'progressbar');
-      progress.setAttribute('aria-label', tr('接收进度', 'Receive progress'));
-      progress.setAttribute('aria-valuemin', '0');
-      progress.setAttribute('aria-valuemax', '100');
-      progress.setAttribute('aria-valuenow', String(Math.round(percent)));
-      const bar = elem('div');
-      bar.style.width = `${percent}%`;
-      progress.append(bar);
-      info.append(progress);
+      const showProgress = !job.cancelled && !job.url && !job.streamSaved &&
+        (job.status === '传输中' || (job.recovering && job.received > 0) ||
+          ['正在验证已接收的数据','正在从断点继续接收'].includes(job.status));
+      const status = job.url ? '可保存' : job.streamSaved ? '已保存' : job.status;
+      const size = showProgress ? `${humanSize(job.received)} / ${humanSize(job.size)}` : humanSize(job.size);
+      info.append(elem('span', 'transfer-status' + tone, `${uiText(status)} · ${size}`));
+      if (showProgress) {
+        const progress = elem('div', 'progress');
+        const percent = job.size ? Math.min(100, job.received / job.size * 100) : 0;
+        progress.setAttribute('role', 'progressbar');
+        progress.setAttribute('aria-label', tr('接收进度', 'Receive progress'));
+        progress.setAttribute('aria-valuemin', '0');
+        progress.setAttribute('aria-valuemax', '100');
+        progress.setAttribute('aria-valuenow', String(Math.round(percent)));
+        const bar = elem('div');
+        bar.style.width = `${percent}%`;
+        progress.append(bar);
+        info.append(progress);
+      }
       if (showsReceiveRate(job)) {
         const rate = elem('span','transfer-rate',receiveRateText(job));
         info.append(rate);
@@ -4350,7 +4372,7 @@ function renderRoomFiles() {
         } else addButton(actions,'检测流式支持',()=>detectStreamCapability(offer),'secondary small-button');
       }
     } else if (job?.streamSaved) {
-      actions.append(elem('span','chip ready',uiText('已保存')));
+      // Confirmed save is already described in the row; only record cleanup remains.
     } else if (job?.url) {
       const link = elem('a', 'download-link', uiText('保存'));
       link.href = job.url;
@@ -4420,7 +4442,7 @@ function renderRoomFiles() {
       sharedCount += 1;
     }
     const pending = entries.filter(({ file }) => file.status === 'pending');
-    if (pending.length) {
+    if (pending.length > 1) {
       const foot = elem('div', 'request-footer');
       const button = addButton(foot, tr(`接收全部 (${pending.length})`, `Receive all (${pending.length})`),
         () => pending.forEach(({ offer, file }) => acceptFile(offer, file)),
@@ -4437,7 +4459,7 @@ function renderRoomFiles() {
   if (olderJobs.length) {
     const group = elem('div', 'request');
     const top = elem('div', 'request-head');
-    top.append(elem('strong', '', uiText('已撤回或离线的文件')),
+    top.append(elem('strong', '', uiText('接收记录')),
       elem('small', '', fileCountText(olderJobs.length)));
     group.append(top);
     for (const job of [...olderJobs].reverse()) appendFileRow(group, job, null, job);
@@ -4501,6 +4523,10 @@ function setRoomCodeDisplay(code) {
   label.dataset.extendedCode = String(value.length > 9);
 }
 const codeInput = $('room-code-input');
+function setCodeError(invalid) {
+  $('pairing-code-error').hidden = !invalid;
+  codeInput.setAttribute('aria-invalid', String(invalid));
+}
 let codeInputRevision = 0;
 async function suggestCode() {
   const current = codeInput.value, revision = codeInputRevision;
@@ -4546,12 +4572,14 @@ function clearRoomShareHash() {
 window.addEventListener('hashchange', () => {
   const code = parseRoomShareHash(location.hash);
   if (code && !state.code && !ownerRoomChannel && !mirroredRoom && !$('enter-room').disabled) {
+    setCodeError(false);
     codeInputRevision++;
     codeInput.value = code;
     sizeHomeCode();
   }
 });
 $('regenerate-code').onclick = () => {
+  setCodeError(false);
   codeInputRevision++;
   clearRoomShareHash();
   codeInput.value = generateRandomRoomCode();
@@ -4559,15 +4587,28 @@ $('regenerate-code').onclick = () => {
   suggestCode();
 };
 codeInput.oninput = event => {
+  setCodeError(false);
   codeInputRevision++;
   clearRoomShareHash();
   event.target.value = event.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 16);
   sizeHomeCode();
 };
+codeInput.addEventListener('keydown', event => {
+  if (event.key !== 'Enter' || event.isComposing) return;
+  event.preventDefault();
+  if (!$('enter-room').disabled) void $('enter-room').onclick();
+});
 $('enter-room').onclick = async () => {
   if ($('enter-room').disabled) return;
+  let code;
+  try { code = normalizeRoomCode(codeInput.value); }
+  catch {
+    setCodeError(true);
+    codeInput.focus();
+    return;
+  }
+  setCodeError(false);
   try {
-    const code = normalizeRoomCode(codeInput.value);
     codeInputRevision++;
     clearRoomShareHash();
     currentRoomExitRevision = readRoomExitRevision(code);
@@ -4664,6 +4705,16 @@ window.addEventListener('storage', event => {
     leaveRoomLocally();
   }
 });
+$('copy-code').onclick = async () => {
+  if (!state.code) return;
+  try {
+    await navigator.clipboard.writeText(state.code);
+    showToast('配对码已复制');
+  } catch {
+    // The code stays visible and selectable even without clipboard permission.
+    showToast('无法自动复制，请手动复制配对码', 'warning');
+  }
+};
 $('copy-room-link').onclick = async () => {
   if (!state.code) return;
   let link;
