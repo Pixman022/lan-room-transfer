@@ -4228,7 +4228,9 @@ test('empty ordinary binary frames never retain chunks or extend the receive sta
   t.run('retryJob(state.jobs[0])');
   await start();
   empty();
-  t.run("handleBinary(state.peers.get('sender'),new Uint8Array([104,101,108,108,111]).buffer)");
+  // The harness exposes the host ArrayBuffer constructor; construct the
+  // payload with it rather than a VM-realm Uint8Array-owned buffer.
+  t.run("window.validFrame=new ArrayBuffer(5);new Uint8Array(window.validFrame).set([104,101,108,108,111]);handleBinary(state.peers.get('sender'),window.validFrame)");
   assert.equal(job.chunks.length,1);
   assert.equal(job.received,5);
   const afterProgress=job.timer;
