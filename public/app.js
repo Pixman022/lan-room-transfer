@@ -3396,7 +3396,10 @@ function retryJob(job) {
   }
   if (!job.status.startsWith('失败') && job.status !== '已取消') return;
   const offer = state.offers.get(`${job.peerId}:${job.offerId}`);
-  const file = offer?.files.find(f => f.id === job.fileId);
+  // Like automatic recovery, a manual retry must refer to the same
+  // announced file; a changed catalog requires a new explicit receive.
+  const file = offer?.files.find(f => f.id === job.fileId &&
+    f.name === job.name && f.size === job.size);
   if (!file) {
     job.status = '已撤回';
     notify('该文件已被撤回，无法重试', 'error');
