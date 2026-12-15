@@ -3773,11 +3773,15 @@ function syncPeerDisclosure() {
   const compact = window.matchMedia?.('(max-width: 860px)')?.matches && peers.length > 2;
   const expanded = peers.length === 0 || (peerListChoice ?? !compact);
   const summary = $('peer-summary'), button = $('toggle-peer-list');
-  $('peer-disclosure').hidden = peers.length === 0;
+  $('peer-disclosure').hidden = expanded;
+  button.hidden = peers.length === 0;
   $('peer-list').hidden = !expanded;
   summary.hidden = expanded;
   button.setAttribute('aria-expanded', String(expanded));
-  $('peer-toggle-label').textContent = expanded ? tr('收起','Collapse') : tr('展开','Expand');
+  const toggleLabel = expanded ? tr('收起','Collapse') : tr('展开','Expand');
+  $('peer-toggle-label').textContent = toggleLabel;
+  button.setAttribute('aria-label', expanded ? tr('收起设备列表','Collapse device list') : tr('展开设备列表','Expand device list'));
+  button.title = toggleLabel;
   summary.replaceChildren();
   if (expanded) return;
   const avatars = elem('div','peer-preview');
@@ -3789,15 +3793,16 @@ function syncPeerDisclosure() {
   }
   if (peers.length > 4) avatars.append(elem('span','peer-preview-extra',`+${peers.length-4}`));
   const ready = present ? peers.filter(peer => peer.ready).length : 0;
-  const failed = present ? peers.filter(peer => !peer.ready &&
-    ['直连检查未通过','直连暂不可用'].includes(peerReadinessText(peer))).length : 0;
-  const waiting = peers.length - ready - failed;
+  const blocked = present ? peers.filter(peer => peerReadinessText(peer) === '直连检查未通过').length : 0;
+  const failed = present ? peers.filter(peer => peerReadinessText(peer) === '直连暂不可用').length : 0;
+  const waiting = peers.length - ready - blocked - failed;
   const parts = present ? [
     ready ? tr(`${ready} 台可直传`,`${ready} ready`) : '',
     waiting ? tr(`${waiting} 台未就绪`,`${waiting} waiting`) : '',
-    failed ? tr(`${failed} 台直连异常`,`${failed} direct connection failed`) : '',
+    blocked ? tr(`${blocked} 台直连检查未通过`,`${blocked} failed direct connection check`) : '',
+    failed ? tr(`${failed} 台暂不可直传`,`${failed} transfer unavailable`) : '',
   ].filter(Boolean) : [tr('状态待确认','Status unconfirmed')];
-  summary.append(avatars, elem('span',failed ? 'peer-summary-status failed' : 'peer-summary-status',parts.join(' · ')));
+  summary.append(avatars, elem('span',blocked || failed ? 'peer-summary-status failed' : 'peer-summary-status',parts.join(' · ')));
 }
 $('toggle-peer-list').addEventListener('click', () => {
   peerListChoice = $('peer-list').hidden;
