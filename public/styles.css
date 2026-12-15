@@ -694,3 +694,15 @@ body:has(#room-screen:not([hidden])) .site-header:has(#toast:not([hidden])) {
   #room-screen .peer-panel .section-heading {column-gap:6px;}
   #room-screen .peer-panel .section-tools {gap:6px;}
 }
+
+/* Keep mobile share rows dense without reducing the 44px action targets. */
+@media(max-width:600px) {
+  #room-screen .sent-files .file-row {padding:5px 0;}
+  #room-screen .request {padding-block:5px;}
+}
+@media(max-width:370px) {
+  #room-screen .room-heading {padding:2px 0 8px;row-gap:3px;}
+  #room-screen .room-grid,#room-screen .stack {gap:10px;}
+  #room-screen .peer-panel .section-heading {margin-bottom:3px;}
+  #room-screen .shared-availability {margin-top:4px;}
+}
