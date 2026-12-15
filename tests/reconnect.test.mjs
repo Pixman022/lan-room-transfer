@@ -387,7 +387,7 @@ for (const sizeMiB of [33, 64, 100]) {
     const expectedHex=expected.digest('hex');
     const source=new Blob(Array(sizeMiB).fill(fixture),{type:'application/octet-stream'});
     sample();
-    t.sender.run(`shareFiles([{name:'large.bin',size:${source.size},type:'application/octet-stream'}])`);
+    await t.sender.run(`shareFiles([{name:'large.bin',size:${source.size},type:'application/octet-stream'}])`);
     assert.equal(t.sender.state.ownOffers.length,1,'32 MiB must not be a hard sharing limit');
     const offer=t.sender.state.ownOffers[0];
     assert.equal(offer.files[0].size,source.size);
@@ -2007,7 +2007,7 @@ test('full debug mode prints raw credentials, SDP, candidate addresses and file 
   await t.run('createPeer("other","Sky Deer",true,"gen-peer")');
   await t.run('handleSignal("other","gen-peer",{type:"answer",attempt:1,sdp:"v=0\\r\\nc=IN IP4 10.12.34.56\\r\\n"})');
   await t.run('handleSignal("other","gen-peer",{type:"candidate",attempt:1,candidate:{candidate:"candidate:1 1 udp 1 192.168.9.4 7777 typ host"}})');
-  t.run('shareFiles([{name:"private-debug-file.txt",size:5,type:"text/plain",lastModified:42}])');
+  await t.run('shareFiles([{name:"private-debug-file.txt",size:5,type:"text/plain",lastModified:42}])');
   const dump = JSON.stringify(t.debugMessages);
   assert.match(dump, /LAN Room debug/);
   assert.match(dump, /room.joined/);
@@ -3377,6 +3377,97 @@ test('surviving tab File handoff remains authoritative without a newer UI snapsh
   assert.equal(t.FakeWebSocket.sockets.length, 1);
 });
 
+
+function dedupHarness() {
+  const t = harness({realChecksum:true});
+  t.run(`state.code='5832';window.seq=0;
+    crypto.randomUUID=()=> 'unique-'+(++window.seq);
+    window.file=(name,contents,lastModified=1)=>Object.assign(new Blob([contents]),{name,lastModified});
+    window.shelf=()=>state.ownOffers.flatMap(o=>o.files.map(f=>({offerId:o.offerId,...f})));
+  `);
+  return t;
+}
+
+test('device shelf skips only identical same-name content, across batches and within a selection', async () => {
+  const t=dedupHarness();
+  await t.run("shareFiles([window.file('a.txt','one',1)])");
+  const original=t.run('window.shelf()[0]');
+  await t.run("shareFiles([window.file('a.txt','one',2),window.file('a.txt','two',1),window.file('copy.txt','one'),window.file('a.txt','two',9)])");
+  assert.deepEqual(Array.from(t.run('window.shelf()'),f=>f.name),['a.txt','a.txt','copy.txt']);
+  assert.equal(t.elements.get('toast-message').textContent,'已添加 2 个文件，跳过 2 个重复文件');
+  assert.equal(t.run('window.shelf()[0].id'),original.id);
+  assert.equal(t.run('state.outbound.get(window.shelf()[0].offerId).get(window.shelf()[0].id).lastModified'),1);
+  assert.ok(Array.from(t.run('window.shelf()')).every(f=>!Object.hasOwn(f,'hash')&&!Object.hasOwn(f,'sha256')));
+  t.run('homeEnglish=true');
+  await t.run("shareFiles([window.file('a.txt','one'),window.file('a.txt','two')])");
+  assert.equal(t.run('window.shelf().length'),3);
+  assert.equal(t.elements.get('toast-message').textContent,'These files are already shared.');
+  assert.equal(t.run("uiText('已添加 1 个文件，跳过 2 个重复文件')"),'Added 1 file, skipped 2 duplicates.');
+});
+
+test('device shelf retains zero-byte files and allows a withdrawn file to be shared again', async () => {
+  const t=dedupHarness();
+  await t.run("shareFiles([window.file('empty.txt',''),window.file('empty.txt',''),window.file('other.txt','')])");
+  assert.deepEqual(Array.from(t.run('window.shelf()'),f=>f.name),['empty.txt','other.txt']);
+  const previous=t.run('window.shelf()[0].id');
+  t.run('withdrawSharedFile(window.shelf()[0].offerId,window.shelf()[0].id)');
+  await t.run("shareFiles([window.file('empty.txt','')])");
+  assert.deepEqual(Array.from(t.run('window.shelf()'),f=>f.name),['other.txt','empty.txt']);
+  assert.notEqual(t.run('window.shelf()[1].id'),previous);
+});
+
+test('device shelf serializes concurrent owner and follower additions without leaking digests', async () => {
+  const t=dedupHarness();
+  t.run(`window.events=[];ownerRoomChannel={code:'5832',channel:{
+      postMessage(msg){window.events.push(msg)},close(){}
+    }};
+    shareFiles([window.file('a.txt','one')]);
+    handleMirroredAction({kind:'share',files:[window.file('a.txt','one'),window.file('b.txt','two')]},'tab-B');
+    handleMirroredAction({kind:'share',files:[window.file('b.txt','two'),window.file('a.txt','one')]},'tab-C');`);
+  await t.run('shareQueue');
+  assert.deepEqual(Array.from(t.run('window.shelf()'),f=>f.name),['a.txt','b.txt']);
+  assert.equal(t.state.ownOffers[1].ownerTabId,'tab-B');
+  assert.equal(t.elements.get('toast-message').textContent,'文件已分享，无需重复添加');
+  assert.equal(t.run("JSON.stringify(window.events).includes('sha256')"),false);
+  const digest=createHash('sha256').update('one').digest('hex');
+  assert.equal(t.run('JSON.stringify(window.events)').includes(digest),false);
+});
+
+test('device shelf preserves unverifiable files instead of treating metadata as proof', async () => {
+  const t=dedupHarness();
+  await t.run("shareFiles([window.file('a.txt','one')])");
+  await t.run(`shareFiles([{name:'a.txt',size:3,lastModified:1,arrayBuffer:async()=>{throw Error('read failed')}}])`);
+  assert.equal(t.run('window.shelf().length'),2);
+  assert.equal(t.elements.get('toast').dataset.tone,'warning');
+  assert.match(t.elements.get('toast-message').textContent,/无法确认是否重复/);
+  assert.match(t.run("homeEnglish=true;uiText(lastToastText)"),/could not be verified/);
+});
+
+test('a withdrawal during hashing cannot cause the replacement to be skipped', async () => {
+  const t=dedupHarness();
+  await t.run("shareFiles([window.file('a.txt','one')])");
+  t.run(`window.blocked=window.file('a.txt','one');window.blocked.arrayBuffer=()=>new Promise(resolve=>{window.releaseDigest=resolve});
+    window.pending=shareFiles([window.blocked]);`);
+  await flushUntil(()=>t.run('Boolean(window.releaseDigest)'));
+  t.run('withdrawSharedFile(window.shelf()[0].offerId,window.shelf()[0].id)');
+  t.run('window.releaseDigest(new Uint8Array([111,110,101]).buffer)');
+  await t.run('window.pending');
+  assert.equal(t.run('window.shelf().length'),1);
+  assert.equal(t.run('state.outbound.get(window.shelf()[0].offerId).get(window.shelf()[0].id)===window.blocked'),true);
+});
+
+test('leaving during hashing cancels old selection and does not block a later room', async () => {
+  const t=dedupHarness();
+  await t.run("shareFiles([window.file('a.txt','one')])");
+  t.run(`window.blocked=window.file('a.txt','one');window.blocked.arrayBuffer=()=>new Promise(resolve=>{window.releaseDigest=resolve});
+    window.pending=shareFiles([window.blocked,window.file('old.txt','old')]);`);
+  await flushUntil(()=>t.run('Boolean(window.releaseDigest)'));
+  t.run("leaveRoomLocally();state.code='5832';state.leaving=false");
+  await t.run("shareFiles([window.file('fresh.txt','new')])");
+  t.run('window.releaseDigest(new Uint8Array([111,110,101]).buffer)');
+  await t.run('window.pending');
+  assert.deepEqual(Array.from(t.run('window.shelf()'),f=>f.name),['fresh.txt']);
+});
 
 test('T04-new: closing one follower tab keeps all replicated device file offers', () => {
   const t=harness();
