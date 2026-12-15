@@ -4989,6 +4989,40 @@ test('ordinary sender has timer fallback if low buffer event is not delivered', 
   assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(original));
 });
 
+test('ordinary sender bounds a permanently full buffer, releases its wait and permits retry', async()=>{
+  const t=await linkedFilePeers();
+  const channel=t.a.channel;
+  const listeners=new Set();
+  channel.addEventListener=(type,fn)=>{if(type==='bufferedamountlow')listeners.add(fn);};
+  channel.removeEventListener=(type,fn)=>{if(type==='bufferedamountlow')listeners.delete(fn);};
+  t.sender.run("window.bufferClock=0;performance={now:()=>window.bufferClock};");
+  channel.bufferedAmount=512*1024;
+  const original=offerLargeFile(t);
+  await flushUntil(()=>listeners.size===1);
+  assert.equal(t.a.sending.size,1);
+  assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,0);
+  const wakeAt=clock=>{
+    t.sender.run('window.bufferClock='+clock);
+    const [id,timer]=[...t.sender.transportTimers.entries()].find(([,timer])=>timer.ms===45);
+    t.sender.timers.delete(id);timer.cb();
+  };
+  wakeAt(t.sender.run('TRANSFER_IDLE_MS')-1);
+  await flushUntil(()=>listeners.size===1);
+  assert.equal(t.a.sending.size,1,'do not time out before the existing stall limit');
+  wakeAt(t.sender.run('TRANSFER_IDLE_MS'));
+  await flushUntil(()=>t.receiver.state.jobs[0]?.status==='失败：传输停滞超时');
+  assert.equal(t.a.sending.size,0);
+  assert.equal(listeners.size,0);
+  assert.ok(![...t.sender.transportTimers.values()].some(timer=>timer.ms===45));
+  assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,0);
+  assert.equal(t.receiver.state.jobs[0].url,null);
+  channel.bufferedAmount=0;
+  t.receiver.run('retryJob(state.jobs[0])');
+  await flushUntil(()=>t.receiver.state.jobs[0]?.status==='校验通过，点击保存');
+  assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(original));
+  assert.equal(t.a.sending.size,0);
+});
+
 test('stream progress measures completed writes, never buffered frames',async()=>{
   const s=await actualStreamPeers({holdWrite:true});
   const h=s.t.receiver;
