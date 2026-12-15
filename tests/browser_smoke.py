@@ -151,7 +151,7 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
     rename(a, '#edit-home-device-name', '#home-device-label', 'Windows Laptop')
     assert a.locator('#toast-message').inner_text() == '设备名称已修改'
     a.locator('#room-code-input').fill('home2026')
-    a.locator('#enter-room').click()
+    a.locator('#room-code-input').press('Enter')
     a.locator('#room-screen').wait_for(state='visible')
     assert a.locator('#room-name').inner_text() == 'HOME2026'
 
@@ -160,8 +160,10 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
     a.evaluate("""() => Object.defineProperty(navigator,'clipboard',{
       configurable:true,value:{writeText:async text=>{window.__roomLink=text;}}
     })""")
+    a.locator('#copy-code').click()
+    a.wait_for_function("window.__roomLink === 'HOME2026'")
     a.locator('#copy-room-link').click()
-    a.wait_for_function("typeof window.__roomLink === 'string'")
+    a.wait_for_function("window.__roomLink !== 'HOME2026'")
     link = a.evaluate("window.__roomLink")
     assert link == ROOT.rstrip('/') + '/#room=HOME2026', link
     b.goto(link)
