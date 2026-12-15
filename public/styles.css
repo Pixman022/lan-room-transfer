@@ -582,3 +582,12 @@ html[data-home-theme="dark"] #room-screen .device-status.ready {color:#9fd5bb;}
 #room-screen .shared-availability {margin:8px 0 0;}
 #room-screen .job-actions .quiet-button {background:transparent;border-color:transparent;}
 #room-screen .job-actions .quiet-button:hover:not(:disabled) {background:var(--home-code-surface);}
+
+/* Confirmations share the Help dialog's theme and native focus handling. */
+.action-confirmation {width:min(420px,calc(100vw - 32px));}
+.action-confirmation h2 {font-size:18px;font-weight:650;margin:0 0 12px;}
+.action-confirmation p {font-size:14px;line-height:1.6;color:var(--home-muted);margin:0 0 20px;overflow-wrap:anywhere;}
+.confirmation-actions {display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;}
+.confirmation-actions button {min-height:44px;border-radius:999px;}
+.action-confirmation .quiet-button {background:transparent;color:var(--home-ink);border-color:var(--home-border);}
+.action-confirmation .primary {background:var(--home-ink);color:var(--home-panel);}
