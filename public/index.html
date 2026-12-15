@@ -15,6 +15,7 @@
       <div class="brand"><svg class="orbit-brand-mark" viewBox="0 0 44 44" aria-hidden="true"><circle cx="22" cy="22" r="22" fill="#202126"/><circle cx="18.2" cy="22" r="9" fill="#fffdfb"/><circle cx="26.1" cy="22" r="9" fill="#eeb696"/></svg><span>Samewave</span></div>
       <div class="top-status"><span class="connection-status" id="connection-status">未连接</span><button id="room-help" class="orbit-help" type="button" aria-label="使用方法" data-home-aria-en="How to use" aria-haspopup="dialog" aria-controls="home-guide"><svg data-lucide="circle-question-mark" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/static/lucide.svg#circle-question-mark"></use></svg><span data-home-en="How to use">使用方法</span></button><button id="room-language" class="orbit-icon" type="button" aria-label="Switch to English" title="Switch to English"><svg data-lucide="globe" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/static/lucide.svg#globe"></use></svg></button><button id="room-theme" class="orbit-icon" type="button" aria-label="切换深色模式" title="切换深色模式"><svg class="orbit-moon" data-lucide="moon" width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/static/lucide.svg#moon"></use></svg><svg class="orbit-sun" data-lucide="sun" width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/static/lucide.svg#sun"></use></svg></button></div>
     </div>
+    <div id="room-toast-slot"></div>
   </header>
   <main class="app-shell">
     <section id="home-screen" class="home-screen" aria-label="Samewave 首页" data-home-aria-en="Samewave home">
@@ -81,7 +82,7 @@
         </div>
         <div class="room-heading-copy">
           <div class="room-title-line">
-            <h1><button id="copy-code" class="copy-code-value" type="button" aria-label="复制配对码" data-home-aria-en="Copy pairing code" title="复制配对码"><span id="room-name">—</span><span class="copy-code-label" data-home-en="Copy">复制</span></button></h1>
+            <h1><button id="copy-code" class="copy-code-value" type="button" aria-label="复制配对码" data-home-aria-en="Copy pairing code" title="复制配对码"><span id="room-name">—</span><svg class="copy-code-icon" data-lucide="copy" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/static/lucide.svg#copy"></use></svg></button></h1>
             <button id="copy-room-link" class="copy-room-code invite-button" type="button" aria-label="复制邀请链接" data-home-aria-en="Copy invite link" title="复制邀请链接">
               <svg data-lucide="link" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/static/lucide.svg#link"></use></svg><span class="invite-label" data-home-en="Invite">邀请</span>
             </button>
@@ -107,7 +108,8 @@
 
       <div class="room-grid">
         <section class="panel peer-panel">
-          <div class="section-heading"><h2 data-home-en="Devices">设备</h2><div class="section-tools"><span class="muted small" id="device-count">0 台</span><button class="text-button" id="toggle-diagnostics" type="button" aria-expanded="false" aria-controls="diagnostics-panel" data-home-en="Diagnostics">诊断</button></div></div>
+          <div class="section-heading"><h2 data-home-en="Devices">设备</h2><div class="section-tools"><span class="muted small" id="device-count">0 台</span><button class="text-button" id="toggle-diagnostics" type="button" aria-expanded="false" aria-controls="diagnostics-panel" data-home-en="Diagnostics">诊断</button><button id="toggle-peer-list" class="text-button disclosure-button" type="button" aria-expanded="true" aria-controls="peer-list"><span id="peer-toggle-label"></span><svg data-lucide="chevron-down" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/static/lucide.svg#chevron-down"></use></svg></button></div></div>
+          <div class="peer-disclosure" id="peer-disclosure" hidden><div id="peer-summary" class="peer-summary" hidden></div></div>
           <div class="device-list" id="peer-list"></div>
           <div class="diagnostics-panel" id="diagnostics-panel" hidden>
             <div class="diagnostics-content" id="diagnostics-content"></div>
@@ -118,8 +120,8 @@
         <div class="stack room-right">
           <section class="panel upload-panel">
             <div class="section-heading"><h2 data-home-en="My shared files">我的分享</h2><span class="muted small" id="shared-count">0 个文件</span></div>
-            <button class="drop-zone" id="drop-zone" type="button">
-              <span class="drop-symbol" aria-hidden="true"><svg data-lucide="upload" width="27" height="27" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/static/lucide.svg#upload"></use></svg></span>
+            <button class="drop-zone" id="drop-zone" type="button" aria-label="添加文件" data-home-aria-en="Add files">
+              <span class="drop-symbol" aria-hidden="true"><svg data-lucide="upload" width="27" height="27" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/static/lucide.svg#upload"></use></svg><svg class="drop-add-icon" data-lucide="plus" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/static/lucide.svg#plus"></use></svg></span>
               <strong><span class="drop-add-copy" data-home-en="Add files">添加文件</span><span class="drop-pointer-copy" data-home-en="Drag files here">拖放文件到这里</span><span class="drop-touch-copy" data-home-en="Choose files">选择文件</span></strong>
               <span class="drop-detail"><span class="drop-pointer-copy" data-home-en="or click to choose">或点击选择</span><span class="drop-touch-copy" data-home-en="Select one or more files">可一次选择多个文件</span></span>
             </button>
@@ -164,9 +166,9 @@
       <button id="action-confirm-accept" class="primary" value="confirm">确认</button>
     </form>
   </dialog>
-  <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true" hidden>
+  <div id="home-toast-slot"><div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true" hidden>
     <span id="toast-icon" class="toast-icon" aria-hidden="true"><svg data-lucide="check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/static/lucide.svg#check"></use></svg></span>
     <span id="toast-message"></span>
-  </div>
+  </div></div>
 </body>
 </html>

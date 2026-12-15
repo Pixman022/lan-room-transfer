@@ -372,14 +372,15 @@ with sync_playwright() as playwright:
                 assert page.locator('#my-device-label').evaluate("""node => {
                     const avatar = document.getElementById('my-device-avatar').getBoundingClientRect();
                     const name = node.getBoundingClientRect();
-                    return getComputedStyle(node).whiteSpace === 'nowrap' &&
+                    const range = document.createRange(); range.selectNodeContents(node);
+                    return range.getClientRects().length === 1 &&
                         name.left >= avatar.right - 1 && name.top < avatar.bottom &&
                         node.scrollWidth <= node.clientWidth + 1;
                 }"""), f'{viewport_width}px: ordinary device name must remain readable'
         for code_value in ['5832', 'HOME2026', 'WWWWWWWWWWWWWWWW']:
             assert_room_heading(width, code_value)
         if width > 860:
-            for extra_width in [360, 600, 601, 860, 861, 1600]:
+            for extra_width in [360, 480, 600, 601, 768, 860, 861, 1024, 1600]:
                 page.set_viewport_size({'width': extra_width, 'height': height})
                 for code_value in ['5832', 'HOME2026', 'WWWWWWWWWWWWWWWW']:
                     assert_room_heading(extra_width, code_value)
@@ -499,6 +500,8 @@ with sync_playwright() as playwright:
         page.wait_for_function("document.getElementById('toast-message').textContent === '邀请链接已复制'")
         assert page.evaluate('window.__copiedRoom') == 'https://samewave.test/#room=HOME2026'
         assert page.locator('#toast').is_visible()
+        assert page.locator('#room-toast-slot > #toast').count() == 1
+        assert page.evaluate("document.querySelector('#toast').getBoundingClientRect().bottom <= document.querySelector('.room-heading').getBoundingClientRect().top + 1")
         footer.scroll_into_view_if_needed()
         assert_toast_clears_footer()
         page.evaluate('window.scrollTo(0, 0)')
@@ -574,6 +577,10 @@ with sync_playwright() as playwright:
         assert page.locator('#drop-zone').get_attribute('data-compact') == 'true'
         assert page.locator('#drop-zone strong').inner_text() == '添加文件'
         assert page.locator('#drop-zone').bounding_box()['height'] < 100
+        if width <= 860:
+            add_box = page.locator('#drop-zone').bounding_box()
+            heading_box = page.locator('.upload-panel .section-heading').bounding_box()
+            assert add_box['height'] >= 44 and abs(add_box['y'] + add_box['height']/2 - heading_box['y'] - heading_box['height']/2) <= 2
         assert '已分享' not in page.locator('#sent-files .file-row').inner_text()
         assert page.locator('#shared-count').inner_text() == '1 个文件'
 
@@ -616,6 +623,14 @@ with sync_playwright() as playwright:
         assert page.locator('#peer-list .device-status.ready').count() == 0
         assert page.locator('#peer-list .device-status.unknown').count() == 3
         device_order = page.locator('#peer-list .device-row strong').all_inner_texts()
+        if width <= 860:
+            assert page.locator('#peer-list').is_hidden()
+            assert page.locator('#peer-summary').is_visible()
+            assert '状态待确认' in page.locator('#peer-summary').inner_text()
+            assert page.locator('#toggle-peer-list').get_attribute('aria-expanded') == 'false'
+            page.locator('#toggle-peer-list').click()
+        assert page.locator('#peer-list').is_visible()
+        assert page.locator('#toggle-peer-list').get_attribute('aria-expanded') == 'true'
         # Simulate live signaling: statuses update without reordering devices.
         # No change to the actual connection controller or the existing test transport.
         page.evaluate("""() => {
@@ -640,6 +655,14 @@ with sync_playwright() as playwright:
         }""")
         assert page.locator('#peer-list .device-status.failed').inner_text() == '暂不可直传'
         assert page.evaluate("window.__demo.state.peers.get('peer-3').ready") is False
+        page.locator('#toggle-peer-list').click()
+        assert page.locator('#peer-list').is_hidden()
+        assert '1 台暂不可直传' in page.locator('#peer-summary').inner_text()
+        page.evaluate("state.peers.get('peer-3').reason='路径检查失败：fixture'; renderPeers()")
+        assert '1 台直连检查未通过' in page.locator('#peer-summary').inner_text()
+        page.evaluate("state.peers.get('peer-3').reason='直连多次尝试未成功：请检查设备网络或防火墙'; renderPeers()")
+        page.locator('#toggle-peer-list').click()
+        assert page.locator('#peer-list').is_visible()
         page.locator('#room-language').click()
         assert page.locator('.peer-panel h2').inner_text() == 'Devices'
         assert page.locator('#peer-list .device-status.failed').inner_text() == 'Transfer unavailable'
@@ -686,7 +709,7 @@ with sync_playwright() as playwright:
                 const avatar = row.querySelector('.device-icon').getBoundingClientRect();
                 const name = row.querySelector('strong').getBoundingClientRect();
                 return getComputedStyle(row).flexDirection === 'row' &&
-                    getComputedStyle(row.querySelector('strong')).whiteSpace === 'nowrap' &&
+                    row.querySelector('strong').scrollWidth <= row.querySelector('strong').clientWidth + 1 &&
                     name.left >= avatar.right - 1 && name.top < avatar.bottom;
             })""")
         page.evaluate("shareFiles(Array.from({length:21},()=>({size:1,name:'test.txt'})))")
@@ -745,6 +768,13 @@ with sync_playwright() as playwright:
         assert page.locator('#incoming-requests .file-row').count() == 2
         assert page.locator('.request .file-row button').count() == 2
         assert page.locator('.request-footer button').inner_text() == '接收全部 (2)'
+        if width <= 600:
+            assert page.locator('.request .file-row').evaluate_all("""rows => rows.every(row => {
+                const info = row.querySelector('.item-info').getBoundingClientRect();
+                const button = row.querySelector('button').getBoundingClientRect();
+                return button.width >= 44 && button.height >= 44 && button.left >= info.right - 1 &&
+                    Math.abs(button.top + button.height/2 - info.top - info.height/2) <= 2;
+            })"""), 'single receive actions must stay beside the file information'
 
         # Separate file-list batches from the same true peer are ONE device
         # group. A different peer with exactly the same name stays distinct.
@@ -799,6 +829,16 @@ with sync_playwright() as playwright:
             d.renderRoomFiles();
         }''')
         assert page.locator('#incoming-requests .file-row').count() == 2
+        if width <= 860:
+            # Default compact presentation for the busy workspace, without
+            # removing device details or any file actions from the controller.
+            if page.locator('#peer-list').is_visible():
+                page.locator('#toggle-peer-list').click()
+            page.evaluate("if (toastTimer !== null) { clearTimeout(toastTimer); toastTimer = null; document.getElementById('toast').hidden = true; } window.scrollTo(0,0)")
+            first = page.locator('#incoming-requests .file-row').first.bounding_box()
+            page.screenshot(path=str(ROOT / 'docs' / f'room-{label}-compact-static.png'), full_page=True)
+            assert first and first['y'] + first['height'] <= height, (label, 'first receive action must be reachable in the initial viewport', first, height)
+            page.locator('#toggle-peer-list').click()
         page.screenshot(path=str(ROOT / 'docs' / f'room-{label}-static.png'), full_page=True)
         page.locator('.request .file-row button').first.click()
         assert page.evaluate('window.__demo.state.jobs.length') == 1
@@ -928,6 +968,32 @@ with sync_playwright() as playwright:
         assert page.locator('#incoming-requests .file-row').count() == 2
         assert page.locator('#incoming-requests a.download-link[download="Design.pdf"]').count() == 1
         page.screenshot(path=str(ROOT / 'docs' / f'room-{label}-queue-static.png'), full_page=True)
+        # The disconnected receive is still recovering. Keep its Cancel action
+        # visible, then verify folding only after the user cancels that task.
+        history_toggle = page.locator('.history-group .disclosure-button')
+        assert page.evaluate('state.jobs.some(job => job.recovering)')
+        assert history_toggle.count() == 0
+        page.locator('.history-group').get_by_role('button', name='取消', exact=True).click()
+        assert not page.evaluate('state.jobs.some(job => job.recovering)')
+        assert history_toggle.is_visible()
+        history_toggle.click()
+        assert history_toggle.get_attribute('aria-expanded') == 'false'
+        assert page.locator('.history-group a.download-link').is_hidden()
+        assert '可保存' in page.locator('.history-group .request-head').inner_text()
+        page.evaluate('renderRoomFiles()')
+        assert history_toggle.get_attribute('aria-expanded') == 'false'
+        history_toggle.click()
+        assert page.locator('.history-group a.download-link').is_visible()
+        # Long device and file names must wrap, rather than create horizontal overflow.
+        page.evaluate("""() => {
+            state.peers.get('peer-2').name = 'W'.repeat(40);
+            document.getElementById('my-device-label').textContent = 'W'.repeat(40);
+            state.jobs.find(job => job.url).name = 'W'.repeat(180)+'.pdf';
+            renderPeers(); renderRoomFiles();
+        }""")
+        assert page.locator('#peer-list .item-info strong').evaluate_all("nodes => nodes.every(n => n.scrollWidth <= n.clientWidth + 1)")
+        assert page.locator('.history-group .item-info strong').evaluate_all("nodes => nodes.every(n => n.scrollWidth <= n.clientWidth + 1)")
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth'), f'{label} horizontal overflow'
         assert not errors, errors
         print(f'PASS: {label} room broadcast, late join sync, withdrawal, receive queue, rename, no overflow')
@@ -947,7 +1013,7 @@ with sync_playwright() as playwright:
                 assert bounds['x'] >= 0 and bounds['x'] + bounds['width'] <= touch_width + 1
         assert_touch_controls(['home-help','home-language','home-theme','edit-home-device-name','regenerate-code'])
         touch.evaluate("state.code = '5832'; showRoom(true); setRoomCodeDisplay('5832'); renderPeers()")
-        assert_touch_controls(['room-help','room-language','room-theme','edit-device-name','copy-room-link','leave-room','toggle-diagnostics'])
+        assert_touch_controls(['room-help','room-language','room-theme','edit-device-name','copy-code','copy-room-link','leave-room','toggle-diagnostics'])
         assert touch.locator('#drop-zone strong').inner_text() == '选择文件'
         assert touch.locator('#drop-zone .drop-detail').inner_text() == '可一次选择多个文件'
         touch.locator('#room-language').click()
@@ -955,9 +1021,26 @@ with sync_playwright() as playwright:
         assert touch.locator('#drop-zone .drop-detail').inner_text() == 'Select one or more files'
         touch.locator('#room-theme').click()
         assert touch.locator('#drop-zone strong').inner_text() == 'Choose files'
-        assert_touch_controls(['room-help','room-language','room-theme','edit-device-name','copy-room-link','leave-room','toggle-diagnostics'])
+        assert_touch_controls(['room-help','room-language','room-theme','edit-device-name','copy-code','copy-room-link','leave-room','toggle-diagnostics'])
         touch.evaluate("setRoomCodeDisplay('WWWWWWWWWWWWWWWW')")
         assert touch.evaluate('document.documentElement.scrollWidth <= innerWidth')
         touch.screenshot(path=str(ROOT / 'docs' / f'room-touch-{touch_width}-static.png'), full_page=True)
         touch.close()
+    # Simulate a short viewport (keyboard-like height) and landscape. This is
+    # not a native mobile keyboard test, but all entry controls must be scrollable.
+    for vw, vh in [(390, 360), (844, 390), (1024, 600)]:
+        short = browser.new_page(viewport={'width':vw,'height':vh}, has_touch=True)
+        short.route('https://samewave.test/', lambda route: route.fulfill(status=200, content_type='text/html', body=html))
+        short.route('https://samewave.test/api/**', lambda route: route.abort())
+        short.route('https://samewave.test/static/lucide.svg', serve_icons)
+        short.goto('https://samewave.test/')
+        for lang in ['zh','en']:
+            short.locator('#room-code-input').fill('WWWWWWWWWWWWWWWW')
+            short.locator('#room-code-input').focus()
+            short.locator('#enter-room').scroll_into_view_if_needed()
+            bounds = short.locator('#enter-room').bounding_box()
+            assert bounds and bounds['y'] >= -1 and bounds['y'] + bounds['height'] <= vh + 1
+            assert short.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            short.locator('#home-language').click()
+        short.close()
     browser.close()
