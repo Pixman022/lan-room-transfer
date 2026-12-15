@@ -3536,6 +3536,7 @@ function diagnosticsSnapshot() {
     // QA-enabled transport owner.
     if (!QA_MODE) delete summary.qa;
     if (mirrorActionsUnavailable()) summary.signal = 'unknown';
+    summary.receiveWakeLock = receiveWakeSnapshot();
     return summary;
   }
   return {
@@ -3555,6 +3556,7 @@ function diagnosticsSnapshot() {
     closedTransferHistory: closedTransferHistory.slice(),
     localSharedFiles: state.ownOffers.reduce((n, offer) => n + offer.files.length, 0),
     visibleRemoteFiles: [...state.offers.values()].reduce((n, offer) => n + offer.files.length, 0),
+    receiveWakeLock: receiveWakeSnapshot(),
     receive: {
       totalJobs: state.jobs.length,
       recent: state.jobs.slice(-3).map(receiveJobOutcome),
@@ -3911,7 +3913,80 @@ function renderSentFiles() {
     container.append(line);
   }
 }
+// Screen Wake Lock is a best-effort foreground convenience, not a
+// background execution guarantee. Scope it to the current receive task.
+// Never retry continuously after OS denial/release or keep the screen on
+// while merely paired, waiting for reconnection, or after explicit Leave.
+let receiveWakeSentinel = null, receiveWakePending = false;
+let receiveWakeWanted = false, receiveWakeAttempted = false, receiveWakeEpoch = 0;
+let receiveWakePageHidden = false;
+function receiveWakeSnapshot() {
+  return {
+    supported: typeof navigator.wakeLock?.request === 'function',
+    requested: receiveWakeWanted && receiveWakeAttempted,
+    active: Boolean(receiveWakeSentinel && !receiveWakeSentinel.released),
+  };
+}
+function paintReceiveWakeStatus() {
+  const label = $('receive-wake-status');
+  if (!label) return; // Older cached markup may not have the optional hint.
+  label.hidden = !receiveWakeWanted;
+  const text = receiveWakeWanted
+    ? receiveWakeSnapshot().active
+      ? tr('接收期间保持屏幕常亮', 'Keeping screen awake while receiving')
+      : tr('接收期间请保持屏幕开启', 'Keep the screen on while receiving')
+    : '';
+  if (label.textContent !== text) label.textContent = text;
+}
+function syncReceiveWakeLock() {
+  const wanted = !receiveWakePageHidden && document.visibilityState === 'visible' &&
+    Boolean(state.code && !state.leaving && state.active &&
+      !state.active.cancelled && !state.active.recovering && !state.active.url &&
+      !state.active.streamSession?.stopStatus &&
+      !mirrorActionsUnavailable());
+  if (wanted !== receiveWakeWanted) {
+    receiveWakeWanted = wanted;
+    receiveWakeEpoch += 1;
+    receiveWakeAttempted = false;
+  }
+  if (!wanted && receiveWakeSentinel) {
+    const old = receiveWakeSentinel;
+    receiveWakeSentinel = null;
+    void old.release().catch(() => {});
+  }
+  paintReceiveWakeStatus();
+  if (!wanted || receiveWakeSentinel || receiveWakePending ||
+      receiveWakeAttempted || !navigator.wakeLock?.request) return;
+  receiveWakeAttempted = true;
+  receiveWakePending = true;
+  const epoch = receiveWakeEpoch;
+  void (async () => {
+    try {
+      const lock = await navigator.wakeLock.request('screen');
+      // A delayed permission response must not keep a completed,
+      // cancelled, hidden or replaced receive awake.
+      if (!receiveWakeWanted || epoch !== receiveWakeEpoch || lock.released) {
+        if (!lock.released) await lock.release();
+        return;
+      }
+      receiveWakeSentinel = lock;
+      lock.addEventListener('release', () => {
+        if (receiveWakeSentinel !== lock) return;
+        receiveWakeSentinel = null;
+        paintReceiveWakeStatus();
+      });
+    } catch { /* Unsupported, denied or low battery: file receive still works. */ }
+    finally {
+      receiveWakePending = false;
+      paintReceiveWakeStatus();
+      if (epoch !== receiveWakeEpoch) syncReceiveWakeLock();
+    }
+  })();
+}
+document.addEventListener?.('visibilitychange', syncReceiveWakeLock);
+
 function renderRoomFiles() {
+  syncReceiveWakeLock();
   if (receiveProgressRenderTimer !== null) clearTimeout(receiveProgressRenderTimer);
   receiveProgressRenderTimer = null;
   lastReceiveRenderAt = performance.now();
@@ -4255,7 +4330,7 @@ function leaveRoomLocally() {
   closedTransferHistory.length = 0;
   currentRoomExitRevision = null;
   setEntryLoading(false);
-  showRoom(false); renderPeers(); renderSentFiles(); feedback(''); notify('已断开配对');
+  showRoom(false); syncReceiveWakeLock(); renderPeers(); renderSentFiles(); feedback(''); notify('已断开配对');
 }
 function leaveRoomEverywhere() {
   const code = mirroredRoom?.code || state.code;
@@ -4319,9 +4394,13 @@ window.addEventListener('beforeunload', event => {
   if (state.active) { event.preventDefault(); event.returnValue = ''; }
 });
 window.addEventListener('pageshow', event => {
+  receiveWakePageHidden = false;
+  syncReceiveWakeLock();
   if (event.persisted && state.active) renderRoomFiles();
 });
 window.addEventListener('pagehide', () => {
+  receiveWakePageHidden = true;
+  syncReceiveWakeLock();
   // Uncommitted comparisons do not transfer ownership to another tab.
   invalidatePendingShares();
   stopReceiveRateTicker();
