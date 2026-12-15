@@ -100,7 +100,7 @@ const debugStartedAt = Date.now();
 const debugEvents = [];
 const $ = id => document.getElementById(id);
 let homeEnglish = false;
-let peerListChoice = null, historyExpanded = true;
+let peerListChoice = null, historyExpanded = true, fileTab = 'share';
 let lastFeedbackText = '', lastToastText = '';
 // Presentation only. Keep protocol values and receive-job statuses canonical
 // so language changes never change retry, recovery or mirror behavior.
@@ -174,8 +174,6 @@ const englishMessages = {
   "已收到同步开始通知，6 秒后自动发起接收。请保持页面前台。": "Start notice received. Receiving begins in 6 seconds. Keep this page in the foreground.",
   "需要三台设备均完成配对且直连就绪": "All three devices must be paired and ready for direct transfer.",
   "部分同步通知未发出，本轮结果无效；请检查三台设备连接": "Some start notices failed. This run is invalid; check all three connections.",
-  "配对码已复制": "Pairing code copied",
-  "无法自动复制，请手动复制配对码": "Could not copy automatically. Copy the pairing code manually.",
   "接收": "Receive",
   "保存": "Save",
   "清理缓存": "Clear cache",
@@ -1075,7 +1073,8 @@ function showRoom(visible) {
   $('room-screen').hidden = !visible;
   $('home-screen').hidden = visible;
   $(visible ? 'room-toast-slot' : 'home-toast-slot').append($('toast'));
-  if (!visible) { peerListChoice = null; historyExpanded = true; }
+  if (!visible) { peerListChoice = null; historyExpanded = true; fileTab = 'share'; }
+  syncFileTabs();
   if (!visible && $('action-confirmation').open) $('action-confirmation').close('cancel');
   paintFeedback();
   if (visible) setEntryLoading(false);
@@ -3770,7 +3769,8 @@ function peerReadinessText(peer) {
 function syncPeerDisclosure() {
   const peers = [...state.peers.values()];
   const present = roomPresenceConfirmed();
-  const compact = window.matchMedia?.('(max-width: 860px)')?.matches && peers.length > 2;
+  const narrow = window.matchMedia?.('(max-width: 860px)')?.matches;
+  const compact = peers.length > (narrow ? 2 : 5);
   const expanded = peers.length === 0 || (peerListChoice ?? !compact);
   const summary = $('peer-summary'), button = $('toggle-peer-list');
   $('peer-disclosure').hidden = expanded;
@@ -4284,12 +4284,50 @@ function fileDirectionIcon(direction) {
   icon.append(lucideIcon(direction === 'up' ? 'file-up' : 'file-down', 20));
   return icon;
 }
+// Both file panels use the same controller and DOM at every width. Tabs
+// only change visibility; receiving, wake locks and mirrored views continue.
+function syncFileTabs() {
+  const narrow = Boolean(window.matchMedia?.('(max-width: 860px)')?.matches);
+  $('file-tabs').hidden = !narrow;
+  for (const name of ['share', 'receive']) {
+    const tab = $(name + '-tab'), panel = $(name + '-panel');
+    const selected = fileTab === name;
+    tab.setAttribute('aria-selected', String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    panel.hidden = narrow && !selected;
+    if (narrow) {
+      panel.setAttribute('role', 'tabpanel');
+      panel.setAttribute('aria-labelledby', name + '-tab');
+    } else {
+      panel.removeAttribute('role');
+      panel.setAttribute('aria-labelledby', name + '-panel-title');
+    }
+  }
+}
+function selectFileTab(name) {
+  fileTab = name;
+  syncFileTabs();
+}
+for (const name of ['share', 'receive']) {
+  const tab = $(name + '-tab');
+  tab.addEventListener('click', () => selectFileTab(name));
+  tab.addEventListener('keydown', event => {
+    if (!['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
+    event.preventDefault();
+    const next = event.key === 'Home' ? 'share' : event.key === 'End' ? 'receive'
+      : name === 'share' ? 'receive' : 'share';
+    selectFileTab(next);
+    $(next + '-tab').focus();
+  });
+}
+window.matchMedia?.('(max-width: 860px)')?.addEventListener?.('change', syncFileTabs);
 function renderSentFiles() {
   scheduleRoomView();
   const container = $('sent-files');
   container.replaceChildren();
   const shared = state.ownOffers.flatMap(offer => offer.files.map(file => ({ ...file, offerId: offer.offerId })));
   $('shared-count').textContent = fileCountText(shared.length);
+  $('share-tab-count').textContent = String(shared.length);
   container.hidden = shared.length === 0;
   $('drop-zone').dataset.compact = String(shared.length > 0);
   const present = roomPresenceConfirmed();
@@ -4423,7 +4461,7 @@ function renderRoomFiles() {
   const jobsByFile = new Map(state.jobs.map(job =>
     [`${job.peerId}:${job.offerId}:${job.fileId}`, job]));
   const shownJobs = new Set();
-  let sharedCount = 0;
+  let sharedCount = 0, pendingCount = 0;
 
   function appendFileRow(container, file, offer, job) {
     const row = elem('div', job ? 'file-row job-row' : 'file-row');
@@ -4546,6 +4584,7 @@ function renderRoomFiles() {
       sharedCount += 1;
     }
     const pending = entries.filter(({ file }) => file.status === 'pending');
+    pendingCount += pending.length;
     if (pending.length > 1) {
       const foot = elem('div', 'request-footer');
       const button = addButton(foot, tr(`接收全部 (${pending.length})`, `Receive all (${pending.length})`),
@@ -4591,6 +4630,18 @@ function renderRoomFiles() {
   // Count currently shared remote files separately from retained history.
   // A job still attached to a share is counted once, not twice.
   $('request-count').textContent = fileCountText(sharedCount) + (olderJobs.length ? tr(` · ${olderJobs.length} 条历史`, ` · ${olderJobs.length} history`) : '');
+  $('receive-tab-count').textContent = String(sharedCount + olderJobs.length);
+  const ongoing = state.jobs.filter(job => !settledReceiveRecord(job)).length;
+  const saving = state.jobs.filter(job => job.url).length;
+  const parts = [
+    pendingCount ? tr(`${pendingCount} 待接收`, `${pendingCount} to receive`) : '',
+    ongoing ? tr(`${ongoing} 进行中`, `${ongoing} in progress`) : '',
+    saving ? tr(`${saving} 可保存`, `${saving} ready to save`) : '',
+  ].filter(Boolean);
+  const summary = $('receive-tab-status');
+  const status = parts.join(' · ');
+  if (summary.textContent !== status) summary.textContent = status;
+  summary.hidden = !status;
   if (!sharedCount && !olderJobs.length) root.append(elem('p', 'empty', uiText('暂无文件')));
   syncReceiveRateTicker();
   qaRender();
@@ -4830,23 +4881,6 @@ window.addEventListener('storage', event => {
     leaveRoomLocally();
   }
 });
-$('copy-code').onclick = async () => {
-  if (!state.code) return;
-  try {
-    await navigator.clipboard.writeText(state.code);
-    showToast('配对码已复制');
-  } catch {
-    // Select the visible raw code if clipboard permission is denied.
-    if (typeof document.createRange === 'function' && typeof window.getSelection === 'function') {
-      const range = document.createRange();
-      range.selectNodeContents($('room-name'));
-      const selection = window.getSelection();
-      selection?.removeAllRanges();
-      selection?.addRange(range);
-    }
-    showToast('无法自动复制，请手动复制配对码', 'warning');
-  }
-};
 $('copy-room-link').onclick = async () => {
   if (!state.code) return;
   let link;
