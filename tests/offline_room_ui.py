@@ -295,10 +295,9 @@ with sync_playwright() as playwright:
         assert '2 秒' in page.locator('#feedback').inner_text()
         page.evaluate("feedback('')")
         assert page.locator('#feedback').is_hidden()
-        # Raw code copy and invite-link copy are explicitly distinct.
-        assert page.locator('#copy-code').count() == 1
-        assert page.locator('#copy-code').get_attribute('aria-label') == '复制配对码'
-        assert page.locator('.room-title-line button').count() == 2
+        # Keep only the invite-link action; the full code is selectable text.
+        assert page.locator('#copy-code').count() == 0
+        assert page.locator('.room-title-line button').count() == 1
         assert page.locator('.room-title-line #copy-room-link').count() == 1
         assert page.locator('#copy-room-link').get_attribute('aria-label') == '复制邀请链接'
         assert page.locator('#copy-room-link').is_visible()
@@ -396,42 +395,54 @@ with sync_playwright() as playwright:
         assert name_box['x'] >= avatar_box['x'] + avatar_box['width'] - 1
         assert name_box['y'] + name_box['height']/2 <= avatar_box['y'] + avatar_box['height'] + 1
         assert page.locator('#room-screen .identity-strip').evaluate("node => getComputedStyle(node, '::before').content === 'none'")
-        assert page.locator('#room-screen .room-grid').evaluate("node => getComputedStyle(node).gridTemplateColumns.split(' ').length") == (2 if width > 860 else 1)
-        # Keep the reviewed desktop layout: a narrower left device panel,
-        # a wide right column, and the upload / file sections stacked vertically.
+        assert page.locator('#room-screen .room-grid').evaluate("node => getComputedStyle(node).gridTemplateColumns.split(' ').length") == 1
+        # The peer rail spans the workspace. Desktop panes sit side by side;
+        # compact layouts share one tab bar and only one visible panel.
         def assert_workspace_geometry(viewport_width):
+            page.wait_for_function("() => document.getElementById('file-tabs').hidden === (innerWidth > 860)")
             shell = page.locator('main.app-shell').bounding_box()
             devices = page.locator('.peer-panel').bounding_box()
             files = page.locator('.room-right').bounding_box()
-            upload = page.locator('.upload-panel').bounding_box()
-            incoming = page.locator('.room-right > .panel').nth(1).bounding_box()
-            drop = page.locator('#drop-zone').bounding_box()
-            assert shell and devices and files and upload and incoming and drop
-            assert abs(shell['width'] - min(viewport_width, 1560)) <= 1
+            assert shell and devices and files
+            assert abs(shell['width'] - min(viewport_width, 1280)) <= 1
+            assert abs(devices['width'] - files['width']) <= 1
+            assert files['y'] >= devices['y'] + devices['height']
             if viewport_width > 860:
-                assert 280 <= devices['width'] <= 320
-                assert abs(devices['width'] - 320) <= 1
-                assert abs(devices['y'] - files['y']) <= 1
-                assert abs(files['x'] - devices['x'] - devices['width'] - 22) <= 1
-                assert abs(drop['height'] - 188) <= 1
+                upload = page.locator('#share-panel').bounding_box()
+                incoming = page.locator('#receive-panel').bounding_box()
+                drop = page.locator('#drop-zone').bounding_box()
+                assert upload and incoming and drop
+                assert abs(upload['y'] - incoming['y']) <= 1
+                assert abs(upload['height'] - incoming['height']) <= 1
+                assert abs(incoming['x'] - upload['x'] - upload['width'] - 16) <= 1
+                assert incoming['width'] > upload['width']
+                assert abs(drop['height'] - 156) <= 1
+                assert page.locator('#drop-zone').evaluate("node => getComputedStyle(node).borderStyle") == 'dashed'
             else:
-                assert abs(devices['width'] - files['width']) <= 1
-                assert files['y'] >= devices['y'] + devices['height']
-            assert abs(upload['x'] - incoming['x']) <= 1
-            assert abs(upload['width'] - incoming['width']) <= 1
-            assert incoming['y'] >= upload['y'] + upload['height']
-            assert page.locator('.room-right').evaluate("node => getComputedStyle(node).flexDirection") == 'column'
+                assert page.locator('#file-tabs').is_visible()
+                assert page.locator('#share-panel').is_visible()
+                assert page.locator('#receive-panel').is_hidden()
+                assert page.locator('#share-tab').get_attribute('aria-selected') == 'true'
+                page.locator('#share-tab').press('ArrowRight')
+                assert page.locator('#receive-panel').is_visible()
+                assert page.locator('#share-panel').is_hidden()
+                assert page.locator('#receive-tab').get_attribute('aria-selected') == 'true'
+                page.locator('#receive-tab').press('ArrowLeft')
+                assert page.locator('#share-panel').is_visible()
+                assert page.locator('#receive-panel').is_hidden()
             assert page.locator('#drop-zone').evaluate("node => getComputedStyle(node).flexDirection") == 'column'
-            # The compact availability hint sits between the add-files control and list.
             assert page.locator('#sent-files').evaluate("node => node.previousElementSibling.id") == 'shared-availability'
-            assert page.locator('#shared-availability').evaluate("node => node.previousElementSibling.id") == 'drop-zone'
             assert page.locator('#shared-availability').is_hidden()
             assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
         assert_workspace_geometry(width)
         if width > 860:
-            page.set_viewport_size({'width': 1600, 'height': 1000})
-            assert_workspace_geometry(1600)
+            for wide in [861, 1024, 1600]:
+                page.set_viewport_size({'width': wide, 'height': 1000})
+                assert_workspace_geometry(wide)
+            page.set_viewport_size({'width': 768, 'height': height})
+            assert_workspace_geometry(768)
             page.set_viewport_size({'width': width, 'height': height})
+            assert_workspace_geometry(width)
         assert page.locator('#room-theme').is_visible()
         assert page.locator('#room-language').is_visible()
         assert page.locator('#room-help').is_visible()
@@ -575,12 +586,13 @@ with sync_playwright() as playwright:
         assert page.locator('#sent-files .file-row button').inner_text() == '撤回'
         assert page.locator('#shared-availability').inner_text() == '连接恢复后可接收'
         assert page.locator('#drop-zone').get_attribute('data-compact') == 'true'
-        assert page.locator('#drop-zone strong').inner_text() == '添加文件'
+        assert page.locator('#drop-zone strong').inner_text() == ('添加文件' if width <= 860 else '拖放文件到这里')
         assert page.locator('#drop-zone').bounding_box()['height'] < 100
         if width <= 860:
-            add_box = page.locator('#drop-zone').bounding_box()
-            heading_box = page.locator('.upload-panel .section-heading').bounding_box()
-            assert add_box['height'] >= 44 and abs(add_box['y'] + add_box['height']/2 - heading_box['y'] - heading_box['height']/2) <= 2
+            assert page.locator('#drop-zone').bounding_box()['height'] >= 44
+        else:
+            assert page.locator('#drop-zone').evaluate("node => getComputedStyle(node).borderStyle") == 'dashed'
+            assert page.locator('#drop-zone .drop-detail').is_visible()
         assert '已分享' not in page.locator('#sent-files .file-row').inner_text()
         assert page.locator('#shared-count').inner_text() == '1 个文件'
 
@@ -702,7 +714,7 @@ with sync_playwright() as playwright:
         assert page.locator('#peer-list .device-icon').first.inner_text() == ''
         assert page.locator('#peer-list .device-icon').first.evaluate("node => node.style.backgroundImage === (() => { const el = document.createElement('div'); el.style.backgroundImage = deviceAvatar('Amber Bear'); return el.style.backgroundImage; })()")
         assert page.locator('#peer-list .device-icon').evaluate_all("nodes => nodes.every(n => getComputedStyle(n).backgroundImage.includes('radial-gradient'))")
-        peer_size = '28px' if width <= 370 else '30px' if width <= 600 else '40px'
+        peer_size = '28px' if width <= 370 else '30px' if width <= 600 else '36px' if width > 860 else '40px'
         assert page.locator('#peer-list .device-icon').evaluate_all(f"nodes => nodes.every(node => getComputedStyle(node).width === '{peer_size}' && getComputedStyle(node).height === '{peer_size}')")
         if width <= 600:
             assert page.locator('#peer-list .device-row').evaluate_all("""nodes => nodes.every(row => {
@@ -768,6 +780,15 @@ with sync_playwright() as playwright:
         assert page.locator('#incoming-requests .file-row').count() == 2
         assert page.locator('.request .file-row button').count() == 2
         assert page.locator('.request-footer button').inner_text() == '接收全部 (2)'
+        if width <= 860:
+            assert page.locator('#receive-tab-count').inner_text() == '2'
+            assert '2 待接收' in page.locator('#receive-tab-status').inner_text()
+            assert page.locator('#share-panel').is_visible()
+            assert page.locator('#receive-panel').is_hidden()
+            page.screenshot(path=str(ROOT / 'docs' / f'room-{label}-share-tab-static.png'), full_page=True)
+            page.locator('#receive-tab').click()
+            assert page.locator('#receive-panel').is_visible()
+            assert page.locator('#share-panel').is_hidden()
         if width <= 600:
             assert page.locator('.request .file-row').evaluate_all("""rows => rows.every(row => {
                 const info = row.querySelector('.item-info').getBoundingClientRect();
@@ -870,6 +891,14 @@ with sync_playwright() as playwright:
         progress = page.locator('#incoming-requests .job-row [role="progressbar"]').first
         assert progress.get_attribute('aria-label') == '接收进度'
         assert progress.get_attribute('aria-valuenow') == '50'
+        if width <= 860:
+            job_snapshot = page.evaluate("JSON.stringify(state.jobs.map(j=>[j.fileId,j.status,j.received]))")
+            page.locator('#share-tab').click()
+            assert page.locator('#receive-panel').is_hidden()
+            assert '2 进行中' in page.locator('#receive-tab-status').inner_text()
+            assert page.evaluate("JSON.stringify(state.jobs.map(j=>[j.fileId,j.status,j.received]))") == job_snapshot
+            page.locator('#receive-tab').click()
+            assert page.locator('#incoming-requests [role=progressbar]').first.get_attribute('aria-valuenow') == '50'
         for icon_selector, name in [('#sent-files .file-icon', 'file-up'), ('#incoming-requests .file-icon', 'file-down')]:
             icons = page.locator(icon_selector)
             assert icons.count() > 0
@@ -955,9 +984,14 @@ with sync_playwright() as playwright:
         assert page.locator('#incoming-requests .job-row').count() == 2
 
         # Withdrawal propagates to every connected device without affecting other files.
+        if width <= 860:
+            page.locator('#share-tab').click()
+            assert '可保存' in page.locator('#receive-tab-status').inner_text()
         page.locator('#sent-files .file-row button').first.click()
         assert page.locator('#sent-files .file-row').count() == 1
         assert page.evaluate('window.__messages.filter(m => m.packet.kind === "file-withdraw").length') == 3
+        if width <= 860:
+            page.locator('#receive-tab').click()
         # Files shared by disconnected uploader disappear, rather than implying cloud storage.
         page.evaluate('''async () => {
             const d = window.__demo;
@@ -995,6 +1029,36 @@ with sync_playwright() as playwright:
         assert page.locator('.history-group .item-info strong').evaluate_all("nodes => nodes.every(n => n.scrollWidth <= n.clientWidth + 1)")
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth'), f'{label} horizontal overflow'
+        if width > 860:
+            # Many shared/remote files must not push the neighboring pane or
+            # drag target below the viewport. Only the lists scroll.
+            page.evaluate("""() => {
+                state.ownOffers.push({offerId:'layout-many',files:Array.from({length:40},(_,i)=>({id:'layout-own-'+i,name:'Shared-'+i+'.zip',size:1024}))});
+                state.offers.set('peer-2:layout-many',{peerId:'peer-2',offerId:'layout-many',files:Array.from({length:40},(_,i)=>({id:'layout-remote-'+i,name:'Remote-'+i+'.zip',size:1024,status:'pending'}))});
+                renderSentFiles(); renderRoomFiles();
+                window.scrollTo(0,0);
+            }""")
+            assert page.evaluate("""() => {
+                const share = document.getElementById('sent-files'), receive = document.getElementById('incoming-requests');
+                return share.scrollHeight > share.clientHeight && receive.scrollHeight > receive.clientHeight;
+            }""")
+            assert page.evaluate("""() => {
+                const share = document.getElementById('sent-files'), receive = document.getElementById('incoming-requests');
+                const drop = document.getElementById('drop-zone'), panel = document.getElementById('receive-panel');
+                const y = panel.getBoundingClientRect().top, dropY = drop.getBoundingClientRect().top;
+                share.scrollTop = share.scrollHeight;
+                return share.scrollTop > 0 && receive.scrollTop === 0 &&
+                    panel.getBoundingClientRect().top === y && drop.getBoundingClientRect().top === dropY && y < innerHeight;
+            }""")
+            page.evaluate("document.getElementById('sent-files').scrollTop = 0")
+            page.screenshot(path=str(ROOT / 'docs' / 'room-desktop-many-files-static.png'), full_page=True)
+            # Exercise the actual drag/drop event on an already populated pane.
+            page.evaluate("""() => {
+                const dt = new DataTransfer();
+                dt.items.add(new File(['dragged'], 'layout-drag.txt', {type:'text/plain'}));
+                document.getElementById('drop-zone').dispatchEvent(new DragEvent('drop',{bubbles:true,cancelable:true,dataTransfer:dt}));
+            }""")
+            assert page.locator('#sent-files').get_by_text('layout-drag.txt',exact=True).count() == 1
         assert not errors, errors
         print(f'PASS: {label} room broadcast, late join sync, withdrawal, receive queue, rename, no overflow')
         page.close()
@@ -1013,7 +1077,10 @@ with sync_playwright() as playwright:
                 assert bounds['x'] >= 0 and bounds['x'] + bounds['width'] <= touch_width + 1
         assert_touch_controls(['home-help','home-language','home-theme','edit-home-device-name','regenerate-code'])
         touch.evaluate("state.code = '5832'; showRoom(true); setRoomCodeDisplay('5832'); renderPeers()")
-        assert_touch_controls(['room-help','room-language','room-theme','edit-device-name','copy-code','copy-room-link','leave-room','toggle-diagnostics'])
+        assert_touch_controls(['room-help','room-language','room-theme','edit-device-name','copy-room-link','leave-room','toggle-diagnostics'])
+        assert_touch_controls(['share-tab','receive-tab'])
+        assert touch.locator('#share-panel').is_visible()
+        assert touch.locator('#receive-panel').is_hidden()
         assert touch.locator('#drop-zone strong').inner_text() == '选择文件'
         assert touch.locator('#drop-zone .drop-detail').inner_text() == '可一次选择多个文件'
         touch.locator('#room-language').click()
@@ -1021,10 +1088,14 @@ with sync_playwright() as playwright:
         assert touch.locator('#drop-zone .drop-detail').inner_text() == 'Select one or more files'
         touch.locator('#room-theme').click()
         assert touch.locator('#drop-zone strong').inner_text() == 'Choose files'
-        assert_touch_controls(['room-help','room-language','room-theme','edit-device-name','copy-code','copy-room-link','leave-room','toggle-diagnostics'])
+        assert_touch_controls(['room-help','room-language','room-theme','edit-device-name','copy-room-link','leave-room','toggle-diagnostics'])
         touch.evaluate("setRoomCodeDisplay('WWWWWWWWWWWWWWWW')")
         assert touch.evaluate('document.documentElement.scrollWidth <= innerWidth')
         touch.screenshot(path=str(ROOT / 'docs' / f'room-touch-{touch_width}-static.png'), full_page=True)
+        touch.locator('#receive-tab').click()
+        assert touch.locator('#receive-panel').is_visible()
+        assert touch.locator('#share-panel').is_hidden()
+        assert touch.evaluate('document.documentElement.scrollWidth <= innerWidth')
         touch.close()
     # Simulate a short viewport (keyboard-like height) and landscape. This is
     # not a native mobile keyboard test, but all entry controls must be scrollable.
