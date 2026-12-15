@@ -2183,11 +2183,11 @@ async function requireTransferPath(peer, token, phase) {
   const safeKinds = new Set(['mdns', 'hidden', 'redacted', 'private-ipv4']);
   let code = 'stats-error';
   let proofRequested = false;
-  // Missing selection records are sampled sooner: a short stats gap need
-  // not always impose a 250 ms stall. Allow at most 2 s of scheduled waits
-  // per checkpoint; every retry still requires a fresh approved pair.
-  // Explicitly unsuccessful selected pairs retain the ordinary retry limit.
-  const missingSelectionDelays = [25, 75, 150, 250, 250, 250, 500, 500];
+  // Sample missing selection records and nominated host/host pairs still
+  // settling sooner. Allow at most 2 s of scheduled waits per checkpoint;
+  // every retry still requires a fresh approved pair. Failed, un-nominated
+  // and otherwise explicitly unsuccessful pairs retain the ordinary limit.
+  const quickRecheckDelays = [25, 75, 150, 250, 250, 250, 500, 500];
   let scheduledWaitMs = 0;
   for (let retry = 0; retry <= 8; retry += 1) {
     if (token.cancelled) return false;
@@ -2229,9 +2229,22 @@ async function requireTransferPath(peer, token, phase) {
       ['mdns', 'hidden', 'redacted'].includes(evidence.remoteAddressKind);
     const missingSelection = code === 'pair-unavailable' &&
       ['selected-record-missing', 'selection-not-reported', 'selected-record-incomplete'].includes(verdict.pairEvidence?.kind);
-    const retryLimit = missingSelection || settlingAttestedPair ? 8 : 2;
+    // Field report: a connected, previously verified channel's actual
+    // selected, nominated host/host pair temporarily reports in-progress.
+    // The route policy already checked the candidate types and addresses;
+    // this branch changes retry timing only, never the approval verdict.
+    const selectedPair = verdict.pairEvidence;
+    const settlingHostPair = code === 'pair-unavailable' &&
+      selectedPair?.kind === 'selected-pair-not-succeeded' &&
+      selectedPair.selectedByTransport && selectedPair.nominated === 'yes' &&
+      selectedPair.pairState === 'in-progress' &&
+      verdict.localCandidateType === 'host' && verdict.remoteCandidateType === 'host' &&
+      safeKinds.has(verdict.localAddressKind) && safeKinds.has(verdict.remoteAddressKind) &&
+      peer.verified && peer.remoteReady && peer.localReadySent;
+    const quickRecheck = missingSelection || settlingHostPair;
+    const retryLimit = quickRecheck || settlingAttestedPair ? 8 : 2;
     if ((!transient.has(code) && !safeReflexive) || retry >= retryLimit || scheduledWaitMs >= 2000) break;
-    const delay = Math.min(missingSelection ? missingSelectionDelays[retry] : 250, 2000 - scheduledWaitMs);
+    const delay = Math.min(quickRecheck ? quickRecheckDelays[retry] : 250, 2000 - scheduledWaitMs);
     scheduledWaitMs += delay;
     peer.routeRecheckScheduledMs = (peer.routeRecheckScheduledMs || 0) + delay;
     countTransfer(peer, 'route-check-retried');
