@@ -3884,6 +3884,147 @@ test('T03: keepalive timeout preserves active and queued receive intents for ver
   assert.equal(priorFailure.status,'失败：文件 SHA-256 校验失败，已丢弃数据');
 });
 
+// Same-channel recovery must drain the old ordinary raw-frame send before
+// restarting the authorized job. A catalog replay is not a drain ACK.
+test('RTC interruption preserves active and queued intent and drains old bytes before restart',async()=>{
+  const t=await linkedFilePeers({realRoutePolicy:true});
+  t.a.pc.getStats=async()=>goodPathStats();
+  t.b.pc.getStats=async()=>goodPathStats();
+  t.b.readyAt=Date.now();t.b.localReadySent=true;
+  const payload=new Uint8Array(256*1024+123);
+  for(let i=0;i<payload.length;i++)payload[i]=(i*29+Math.floor(i/251))%256;
+  const original=new Blob([payload]);
+  const second=new Blob(['queued next file']);
+  let releaseRead,blocked=false;
+  const source={size:original.size,slice(start,end){
+    if(start===256*1024&&!blocked){
+      blocked=true;
+      return {arrayBuffer:()=>new Promise(resolve=>{releaseRead=resolve;})};
+    }
+    return original.slice(start,end);
+  },arrayBuffer:()=>original.arrayBuffer()};
+  t.sender.state.outbound.set('offer-sleep',new Map([['f1',source],['f2',second]]));
+  t.sender.state.ownOffers.push({offerId:'offer-sleep',files:[
+    {id:'f1',name:'sleep.bin',size:original.size},{id:'f2',name:'queued.txt',size:second.size}]});
+  t.sender.run('syncSharedOffers(state.peers.get("receiver"))');
+  await flushUntil(()=>t.receiver.state.offers.has('sender:offer-sleep'));
+  t.receiver.run('state.offers.get("sender:offer-sleep").files.forEach(f=>acceptFile(state.offers.get("sender:offer-sleep"),f))');
+  await flushUntil(()=>Boolean(releaseRead)&&t.receiver.state.active?.received===256*1024);
+  const [active,queued]=t.receiver.state.jobs;
+  t.b.pc.connectionState='disconnected';t.b.pc.onconnectionstatechange();
+  assert.equal(active.recovering,true);
+  assert.equal(active.received,0,'this release restarts, not byte-resumes');
+  assert.equal(queued.recovering,true);
+  assert.equal(t.receiver.state.active,null);
+  assert.equal(t.receiver.state.queue.length,0);
+  assert.equal(t.receiver.state.offers.has('sender:offer-sleep'),false);
+  t.b.pc.connectionState='connected';t.b.pc.onconnectionstatechange();
+  await flushUntil(()=>t.b.receiveDrain?.nonce && t.a.sending.get('f1')?.cancelled);
+  const nonce=t.b.receiveDrain.nonce;
+  const requestCount=()=>t.receiverMessages.filter(x=>typeof x==='string'&&JSON.parse(x).kind==='request-file').length;
+  assert.equal(requestCount(),1);
+  // Deliver stale raw bytes and an old/wrong ACK before the actual drain.
+  await t.receiver.run('receiveChannel(state.peers.get("sender"),new ArrayBuffer(16384))');
+  await t.receiver.run('receiveChannel(state.peers.get("sender"),JSON.stringify({kind:"file-drain-ack",nonce:"wrong"}))');
+  assert.equal(t.b.receiveDrain.nonce,nonce);
+  assert.equal(active.received,0);
+  assert.equal(requestCount(),1);
+  releaseRead(await original.slice(256*1024).arrayBuffer());
+  await flushUntil(()=>t.receiver.state.jobs.every(j=>j.status==='校验通过，点击保存'),6000);
+  assert.equal(t.receiver.state.jobs.length,2);
+  assert.equal(t.receiver.state.jobs[0],active);
+  assert.equal(t.receiver.state.jobs[1],queued);
+  assert.equal(requestCount(),3,'one original request and one restart per unfinished file');
+  assert.equal(t.b.receiveDrain,null);
+  assert.equal(active.peerRecoveryCount,1);
+  assert.equal(queued.peerRecoveryCount,1);
+  assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(original));
+  assert.equal(await t.receiver.savedBlobs[1].text(),'queued next file');
+  assert.equal(t.receiver.run('diagnosticsSnapshot().receive.recent[0].connectionRestarts'),1);
+  assert.equal(t.receiver.run('diagnosticsSnapshot().peers[0].transfer.drainPending'),false);
+});
+test('RTC peer replacement reuses receive intent only after matching fresh verified catalog',async()=>{
+  const t=harness();
+  t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  await join(t,t.FakeWebSocket.sockets[0]);
+  await t.run('createPeer("sender","Phone",true,"generation-a")');
+  t.run(`window.sent=[];const p=state.peers.get('sender');p.ready=true;p.channel.readyState='open';
+    state.jobs=[{peerId:'sender',offerId:'offer-a',fileId:'f1',name:'first.bin',size:10,
+      status:'传输中',received:3,chunks:[new ArrayBuffer(3)],url:null,cancelled:false},
+      {peerId:'other',offerId:'offer-b',fileId:'f2',name:'done.bin',size:4,
+      status:'校验通过，点击保存',received:4,url:'blob:done',cancelled:false}];
+    state.active=state.jobs[0];
+    dropPeer('sender','generation-a');
+    state.peers.set('sender',{id:'sender',name:'Phone',ready:true,channel:{readyState:'open',
+      send(data){window.sent.push(JSON.parse(data));}},pc:{connectionState:'connected',iceConnectionState:'connected'}});`);
+  const job=t.state.jobs[0];
+  assert.equal(job.recovering,true);
+  assert.equal(job.chunks.length,0);
+  assert.equal(t.state.jobs[1].url,'blob:done');
+  await t.run('receiveChannel(state.peers.get("sender"),JSON.stringify({kind:"file-list",offerId:"unrelated",files:[{id:"f1",name:"first.bin",size:10}]}))');
+  assert.equal(job.recovering,true);
+  assert.equal(t.run('window.sent.length'),0);
+  await t.run('receiveChannel(state.peers.get("sender"),JSON.stringify({kind:"file-list",offerId:"offer-a",files:[{id:"f1",name:"first.bin",size:10}]}))');
+  assert.equal(job.recovering,false);
+  assert.equal(job.status,'等待发送端');
+  assert.equal(t.run('window.sent.filter(m=>m.kind==="request-file").length'),1);
+  assert.equal(t.run('window.sent.filter(m=>m.kind==="file-drain-request").length'),0);
+  assert.equal(job.peerRecoveryCount,1);
+});
+function pendingRtcRecovery() {
+  const t=harness();
+  t.run(`window.sent=[];state.code='5832';
+    state.peers.set('sender',{id:'sender',name:'Phone',ready:false,channel:{readyState:'open',
+      send(data){window.sent.push(JSON.parse(data));}},pc:{connectionState:'connected',iceConnectionState:'connected'}});
+    state.jobs=[{peerId:'sender',offerId:'offer-a',fileId:'f1',name:'first.bin',size:10,
+      status:'传输中',received:3,chunks:[new ArrayBuffer(3)],url:null,cancelled:false}];
+    state.active=state.jobs[0];
+    suspendReceivesForSignalRecovery(state.peers.get('sender'));
+    state.peers.get('sender').ready=true;beginReceiveDrain(state.peers.get('sender'));`);
+  return t;
+}
+test('RTC drain without ACK is bounded; legacy sender never receives a new raw request',()=>{
+  const t=pendingRtcRecovery(),p=t.state.peers.get('sender');
+  for(let i=0;i<3;i++){
+    const id=p.receiveDrain.timer;
+    const timer=t.timers.get(id);
+    assert.equal(timer.ms,5000);
+    t.timers.delete(id);timer.cb();
+  }
+  assert.equal(p.receiveDrain.failed,true);
+  assert.equal(t.state.jobs[0].recovering,false);
+  assert.equal(t.state.jobs[0].status,'失败：旧传输未确认结束，请重新配对');
+  assert.equal(t.run('window.sent.filter(m=>m.kind==="file-drain-request").length'),3);
+  assert.equal(t.run('window.sent.filter(m=>m.kind==="request-file").length'),0);
+});
+for(const action of ['cancel','withdraw']){
+  test('RTC recovery respects '+action+' before catalog replay',async()=>{
+    const t=pendingRtcRecovery(),p=t.state.peers.get('sender');
+    if(action==='cancel')t.run('cancelJob(state.jobs[0])');
+    else t.run('withdrawPeerFile("sender","offer-a","f1")');
+    assert.equal(t.state.jobs[0].recovering,false);
+    assert.equal(t.state.jobs[0].handoffRetryTimer,null);
+    // Fake peer has a simple catalog refresh sequence just like the real one.
+    p.catalogRefreshSeq=0;
+    await t.run('receiveChannel(state.peers.get("sender"),JSON.stringify({kind:"file-drain-ack",nonce:state.peers.get("sender").receiveDrain.nonce}))');
+    await t.run('receiveChannel(state.peers.get("sender"),JSON.stringify({kind:"file-list",offerId:"offer-a",files:[{id:"f1",name:"first.bin",size:10}]}))');
+    assert.equal(t.run('window.sent.filter(m=>m.kind==="request-file").length'),0);
+    assert.equal(t.state.jobs[0].status,action==='cancel'?'已取消':'已撤回');
+  });
+}
+test('RTC recovery wait expires and repeated interruptions have a finite budget',()=>{
+  const t=pendingRtcRecovery(),job=t.state.jobs[0];
+  const id=job.handoffRetryTimer,timer=t.timers.get(id);
+  assert.ok(timer.ms<=90000&&timer.ms>0);
+  t.timers.delete(id);timer.cb();
+  assert.equal(job.recovering,false);
+  assert.equal(job.status,'失败：连接恢复超时，请手动重试');
+  t.run(`state.jobs[0].peerRecoveryCount=3;state.jobs[0].status='传输中';
+    state.active=state.jobs[0];suspendReceivesForSignalRecovery(state.peers.get('sender'));`);
+  assert.equal(job.recovering,false);
+  assert.equal(job.status,'失败：连接多次中断，请手动重试');
+});
+
 test('T03: unexpected WebSocket close re-requests and verifies the whole file after P2P rebuild', async () => {
   const t=await linkedFilePeers({realChecksum:true});
   const bytes=new Blob(['complete contents must be retransmitted from byte zero']);
