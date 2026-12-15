@@ -100,6 +100,7 @@ const debugStartedAt = Date.now();
 const debugEvents = [];
 const $ = id => document.getElementById(id);
 let homeEnglish = false;
+let peerListChoice = null, historyExpanded = true;
 let lastFeedbackText = '', lastToastText = '';
 // Presentation only. Keep protocol values and receive-job statuses canonical
 // so language changes never change retry, recovery or mirror behavior.
@@ -1073,6 +1074,8 @@ function showRoom(visible) {
   if (!visible) stopReceiveRateTicker();
   $('room-screen').hidden = !visible;
   $('home-screen').hidden = visible;
+  $(visible ? 'room-toast-slot' : 'home-toast-slot').append($('toast'));
+  if (!visible) { peerListChoice = null; historyExpanded = true; }
   if (!visible && $('action-confirmation').open) $('action-confirmation').close('cancel');
   paintFeedback();
   if (visible) setEntryLoading(false);
@@ -3764,6 +3767,43 @@ function peerReadinessText(peer) {
   if (peer.readyAt != null || /重新协商|已断开|重新连接/.test(reason)) return '正在恢复直连';
   return peer.connectTimer != null ? '正在建立直连' : '等待直连';
 }
+function syncPeerDisclosure() {
+  const peers = [...state.peers.values()];
+  const present = roomPresenceConfirmed();
+  const compact = window.matchMedia?.('(max-width: 860px)')?.matches && peers.length > 2;
+  const expanded = peers.length === 0 || (peerListChoice ?? !compact);
+  const summary = $('peer-summary'), button = $('toggle-peer-list');
+  $('peer-disclosure').hidden = peers.length === 0;
+  $('peer-list').hidden = !expanded;
+  summary.hidden = expanded;
+  button.setAttribute('aria-expanded', String(expanded));
+  $('peer-toggle-label').textContent = expanded ? tr('收起','Collapse') : tr('展开','Expand');
+  summary.replaceChildren();
+  if (expanded) return;
+  const avatars = elem('div','peer-preview');
+  avatars.setAttribute('aria-hidden','true');
+  for (const peer of peers.slice(0,4)) {
+    const avatar = elem('span','peer-preview-avatar');
+    paintDeviceAvatar(avatar, peer.name);
+    avatars.append(avatar);
+  }
+  if (peers.length > 4) avatars.append(elem('span','peer-preview-extra',`+${peers.length-4}`));
+  const ready = present ? peers.filter(peer => peer.ready).length : 0;
+  const failed = present ? peers.filter(peer => !peer.ready &&
+    ['直连检查未通过','直连暂不可用'].includes(peerReadinessText(peer))).length : 0;
+  const waiting = peers.length - ready - failed;
+  const parts = present ? [
+    ready ? tr(`${ready} 台可直传`,`${ready} ready`) : '',
+    waiting ? tr(`${waiting} 台未就绪`,`${waiting} waiting`) : '',
+    failed ? tr(`${failed} 台直连异常`,`${failed} direct connection failed`) : '',
+  ].filter(Boolean) : [tr('状态待确认','Status unconfirmed')];
+  summary.append(avatars, elem('span',failed ? 'peer-summary-status failed' : 'peer-summary-status',parts.join(' · ')));
+}
+$('toggle-peer-list').addEventListener('click', () => {
+  peerListChoice = $('peer-list').hidden;
+  syncPeerDisclosure();
+});
+window.matchMedia?.('(max-width: 860px)')?.addEventListener?.('change',syncPeerDisclosure);
 function renderPeers() {
   scheduleRoomView();
   const list = $('peer-list');
@@ -3805,6 +3845,7 @@ function renderPeers() {
     row.append(elem('span', 'device-status ' + tone, displayStatus));
     list.append(row);
   }
+  syncPeerDisclosure();
   updateConnectionSummary();
   renderDiagnostics();
   renderSentFiles();
@@ -4515,14 +4556,32 @@ function renderRoomFiles() {
   // withdraws a file or leaves the room; never render the same job twice.
   const olderJobs = state.jobs.filter(job => !shownJobs.has(job));
   if (olderJobs.length) {
-    const group = elem('div', 'request');
+    const group = elem('div', 'request history-group');
     const top = elem('div', 'request-head');
+    const saving = olderJobs.filter(job => job.url).length;
+    const live = olderJobs.some(job => state.active === job || state.queue.includes(job) || job.recovering);
+    if (live) historyExpanded = true;
     top.append(elem('strong', '', uiText('接收记录')),
-      elem('small', '', fileCountText(olderJobs.length)));
+      elem('small', '', fileCountText(olderJobs.length) +
+        (saving ? tr(` · ${saving} 可保存`,` · ${saving} ready to save`) : '')));
+    if (!live) {
+      const button = addButton(top, '', () => {
+        historyExpanded = !historyExpanded;
+        paintHistoryDisclosure();
+      }, 'text-button disclosure-button');
+      const label = elem('span');
+      button.replaceChildren(label, lucideIcon('chevron-down',16));
+      function paintHistoryDisclosure() {
+        group.setAttribute('data-collapsed', String(!historyExpanded));
+        button.setAttribute('aria-expanded', String(historyExpanded));
+        label.textContent = historyExpanded ? tr('收起','Collapse') : tr('展开','Expand');
+      }
+      paintHistoryDisclosure();
+    }
     group.append(top);
     for (const job of [...olderJobs].reverse()) appendFileRow(group, job, null, job);
     root.append(group);
-  }
+  } else historyExpanded = true;
 
   // Count currently shared remote files separately from retained history.
   // A job still attached to a share is counted once, not twice.
