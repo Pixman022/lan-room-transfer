@@ -605,6 +605,8 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
     # room at the end of this long smoke can hit the intended join-rate cap.
     # These are browser-verified local Blobs, not actual WebRTC transfer bytes.
     save_page = outside
+    save_page.locator('#receive-tab').click()
+    assert save_page.locator('#receive-panel').is_visible()
     # Real Chromium module loading under the existing same-origin CSP.
     # Make a non-aligned large Blob and prohibit whole-file arrayBuffer.
     incremental = save_page.evaluate("""async () => {
