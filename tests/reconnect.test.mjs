@@ -111,6 +111,7 @@ function harness({debug = false, realRoutePolicy = false, realChecksum = false, 
       addEventListener(type, callback) { (this.handlers ??= {})[type] = callback; },
     },
     document: {
+      addEventListener(type, callback) { (this.handlers ??= {})[type] = callback; },
       getElementById: element,
       createElement: tag => element(Symbol(tag)),
       createElementNS(namespace, tag) { const node = this.createElement(tag); node.namespaceURI = namespace; return node; },
@@ -4577,6 +4578,106 @@ test('real ordinary receive counts accepted bytes and idle tick updates only rat
   assert.equal(t.run('receiveRateTimer'),null);
   assert.equal(t.intervals.has(interval),false);
   assert.equal(t.run('roomViewSnapshot().jobs[0].transferRate'),undefined);
+});
+
+function fakeScreenLock(t) {
+  const locks=[], requests=[];
+  const api={request(type){
+    assert.equal(type,'screen');
+    let resolve,reject;
+    const result=new Promise((yes,no)=>{resolve=yes;reject=no;});
+    requests.push({resolve,reject});
+    return result;
+  }};
+  const grant=(request=requests.at(-1))=>{
+    const listeners=[];
+    const lock={released:false,releases:0,
+      addEventListener(type,fn){assert.equal(type,'release');listeners.push(fn);},
+      async release(){if(this.released)return;this.released=true;this.releases++;
+        for(const fn of listeners)fn();}
+    };
+    locks.push(lock);request.resolve(lock);return lock;
+  };
+  t.run('document.visibilityState="visible"');
+  t.run('navigator').wakeLock=api;
+  return {requests,locks,grant};
+}
+test('active receive holds screen lock, finishes and releases without affecting file integrity',async()=>{
+  const t=await linkedFilePeers();
+  const wake=fakeScreenLock(t.receiver);
+  let releaseRead;
+  const blob=new Blob(['hello']);
+  const source={size:blob.size,slice(){return {arrayBuffer:()=>new Promise(resolve=>{releaseRead=resolve;})};},
+    arrayBuffer:()=>blob.arrayBuffer()};
+  t.receiver.run('renderRoomFiles()');
+  assert.equal(wake.requests.length,0,'no lock while paired without a receive');
+  offerBatchedSource(t,source);
+  await flushUntil(()=>wake.requests.length===1&&Boolean(releaseRead));
+  const lock=wake.grant();
+  await flushUntil(()=>t.receiver.run('receiveWakeSnapshot().active'));
+  assert.equal(t.receiver.elements.get('receive-wake-status').textContent,'接收期间保持屏幕常亮');
+  t.receiver.run('homeEnglish=true;renderRoomFiles()');
+  assert.equal(t.receiver.elements.get('receive-wake-status').textContent,'Keeping screen awake while receiving');
+  assert.equal(wake.requests.length,1);
+  releaseRead(await blob.arrayBuffer());
+  await flushUntil(()=>t.receiver.state.jobs[0].url&&lock.released);
+  assert.equal(lock.releases,1);
+  assert.equal(t.receiver.elements.get('receive-wake-status').hidden,true);
+  assert.equal(await t.receiver.savedBlobs[0].text(),'hello');
+  assert.equal(t.receiver.run('diagnosticsSnapshot().receiveWakeLock.active'),false);
+});
+test('screen lock releases on hidden and pagehide and reacquires once on visible pageshow',async()=>{
+  const t=harness(),wake=fakeScreenLock(t);
+  t.run("state.code='5832';state.active={size:5,received:0,status:'传输中'};syncReceiveWakeLock()");
+  const first=wake.grant();
+  await flushUntil(()=>t.run('receiveWakeSnapshot().active'));
+  t.run('document.visibilityState="hidden";document.handlers.visibilitychange()');
+  assert.equal(first.released,true);
+  t.run('document.visibilityState="visible";document.handlers.visibilitychange()');
+  assert.equal(wake.requests.length,2);
+  const second=wake.grant();
+  await flushUntil(()=>t.run('receiveWakeSnapshot().active'));
+  t.run('window.handlers.pagehide()');
+  assert.equal(second.released,true);
+  t.run('window.handlers.pageshow({persisted:false})');
+  assert.equal(wake.requests.length,3);
+  const third=wake.grant();
+  await flushUntil(()=>t.run('receiveWakeSnapshot().active'));
+  t.run('state.active.cancelled=true;syncReceiveWakeLock()');
+  assert.equal(third.released,true);
+  assert.equal(t.elements.get('receive-wake-status').hidden,true);
+});
+test('late screen-lock grant after leave is released; a new receive can acquire its own',async()=>{
+  const t=harness(),wake=fakeScreenLock(t);
+  t.run("state.code='5832';state.active={size:5,received:0,status:'传输中'};syncReceiveWakeLock()");
+  t.run("leaveRoomLocally();state.code='5832';state.leaving=false;state.active={size:5,received:0,status:'传输中'};syncReceiveWakeLock()");
+  assert.equal(wake.requests.length,1);
+  const late=wake.grant(wake.requests[0]);
+  await flushUntil(()=>late.released&&wake.requests.length===2);
+  assert.equal(t.run('receiveWakeSnapshot().active'),false);
+  const current=wake.grant();
+  await flushUntil(()=>t.run('receiveWakeSnapshot().active'));
+  t.run('state.active=null;syncReceiveWakeLock()');
+  assert.equal(current.released,true);
+});
+test('unsupported, denied and OS-released wake locks do not block transfers or repeatedly request permission',async()=>{
+  const t=harness();
+  t.run("document.visibilityState='visible';state.code='5832';state.active={size:5,received:0,status:'传输中'};syncReceiveWakeLock()");
+  assert.equal(t.run('receiveWakeSnapshot().supported'),false);
+  assert.equal(t.elements.get('receive-wake-status').textContent,'接收期间请保持屏幕开启');
+  const wake=fakeScreenLock(t);
+  t.run('syncReceiveWakeLock()');
+  wake.requests[0].reject(Error('NotAllowedError'));
+  await flushUntil(()=>!t.run('receiveWakePending'));
+  t.run('syncReceiveWakeLock();syncReceiveWakeLock()');
+  assert.equal(wake.requests.length,1);
+  t.run('document.visibilityState="hidden";document.handlers.visibilitychange();document.visibilityState="visible";document.handlers.visibilitychange()');
+  const lock=wake.grant();
+  await flushUntil(()=>t.run('receiveWakeSnapshot().active'));
+  await lock.release();
+  t.run('syncReceiveWakeLock()');
+  assert.equal(wake.requests.length,2,'do not fight OS power policy');
+  assert.equal(t.elements.get('receive-wake-status').textContent,'接收期间请保持屏幕开启');
 });
 
 test('ordinary binary progress coalesces burst renders and terminal state cancels trailing render', async()=>{
