@@ -3082,7 +3082,7 @@ test('functional icons use only the pinned local Lucide sprite', () => {
   const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
   const sprite = readFileSync(new URL('../public/lucide.svg', import.meta.url), 'utf8');
   const ids = new Set([...sprite.matchAll(/<symbol id="([^"]+)"/g)].map(m=>m[1]));
-  assert.equal(ids.size,19);
+  assert.equal(ids.size,18);
   assert.match(sprite,/Lucide 1\.91\.0/);
   for (const svg of html.matchAll(/<svg\b[^>]*>[\s\S]*?<\/svg>/g)) {
     if (/class="(?:orbit-brand-mark|home-stars)"/.test(svg[0])) continue;
@@ -3169,18 +3169,18 @@ test('room file rows merge receive, transfer progress and saved download without
 });
 
 
-test('room title distinguishes raw pairing code copy from invite-link copy', async () => {
+test('room title retains one invitation action and the full selectable pairing code', async () => {
   const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
   const title = html.match(/<div class="room-title-line">([\s\S]*?)<\/div>/)?.[1] ?? '';
   const actions = html.match(/<div class="room-actions">([\s\S]*?)<\/div>/)?.[1] ?? '';
   assert.match(title, /id="room-name"/);
   assert.match(title, /id="copy-room-link"/);
   assert.match(title, /aria-label="复制邀请链接"/);
-  assert.equal((title.match(/<button\b/g) ?? []).length, 2);
+  assert.equal((title.match(/<button\b/g) ?? []).length, 1);
   assert.doesNotMatch(title, /class="chip ready"|>在线</);
   assert.doesNotMatch(actions, /id="copy-room-link"/);
   assert.match(actions, /id="leave-room"/);
-  assert.match(title, /id="copy-code"[^>]*aria-label="复制配对码"/);
+  assert.doesNotMatch(title, /id="copy-code"/);
   assert.equal((html.match(/id="copy-room-link"/g) ?? []).length, 1);
 
   // Clipboard access is unavailable in this fake browser: existing fallback
@@ -3190,9 +3190,6 @@ test('room title distinguishes raw pairing code copy from invite-link copy', asy
   await t.elements.get('copy-room-link').onclick();
   assert.equal(t.elements.get('feedback').textContent, '邀请链接：https://test.example/#room=ROOM42');
   t.run("navigator.clipboard={writeText:async value=>{window.copied=value}}");
-  await t.elements.get('copy-code').onclick();
-  assert.equal(t.run('window.copied'),'ROOM42');
-  assert.equal(t.elements.get('toast-message').textContent,'配对码已复制');
   await t.elements.get('copy-room-link').onclick();
   assert.equal(t.run('window.copied'),'https://test.example/#room=ROOM42');
 });
