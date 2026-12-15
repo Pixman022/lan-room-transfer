@@ -3082,7 +3082,7 @@ test('functional icons use only the pinned local Lucide sprite', () => {
   const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
   const sprite = readFileSync(new URL('../public/lucide.svg', import.meta.url), 'utf8');
   const ids = new Set([...sprite.matchAll(/<symbol id="([^"]+)"/g)].map(m=>m[1]));
-  assert.equal(ids.size,16);
+  assert.equal(ids.size,19);
   assert.match(sprite,/Lucide 1\.91\.0/);
   for (const svg of html.matchAll(/<svg\b[^>]*>[\s\S]*?<\/svg>/g)) {
     if (/class="(?:orbit-brand-mark|home-stars)"/.test(svg[0])) continue;
