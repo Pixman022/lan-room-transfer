@@ -2239,6 +2239,95 @@ test('connected DataChannel without reciprocal ready reports pending handshake, 
   assert.equal(t.run('diagnosticsSnapshot().peers[0].canTransfer'),true);
 });
 
+for (const outcome of ['late-success','persistent','unsafe','ready-send-failed']) {
+  test(`initial open channel can recover bounded transient path failures: ${outcome}`,async()=>{
+    const t=harness({realRoutePolicy:true});
+    t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
+    const ws=t.FakeWebSocket.sockets[0];
+    await join(t,ws);
+    await t.run('createPeer("phone","Phone",true,"gen-phone")');
+    const peer=t.state.peers.get('phone');
+    peer.pc.connectionState='connected';
+    peer.pc.iceConnectionState='connected';
+    let stats=outcome==='unsafe'?goodPathStats('relay'):outcome==='ready-send-failed'?goodPathStats():new Map();
+    peer.pc.getStats=async()=>stats;
+    const sent=[];
+    peer.channel.readyState='open';
+    peer.channel.send=data=>{
+      if(outcome==='ready-send-failed')throw Error('channel send failed');
+      sent.push(JSON.parse(data));
+    };
+    peer.remoteReady=true;
+    const pcCount=t.FakeRTCPeerConnection.instances.length;
+    const open=peer.channel.onopen();
+    for(let i=0;i<20;i++){
+      await flushUntil(()=>[...t.transportTimers.values()].some(timer=>timer.ms===600));
+      const [id,timer]=[...t.transportTimers].find(([,timer])=>timer.ms===600);
+      t.timers.delete(id);timer.cb();
+    }
+    await open;
+    assert.equal(peer.ready,false);
+    assert.equal(peer.localReadySent,false);
+    assert.equal(peer.verified,false);
+    assert.equal(sent.length,0);
+    const diag=()=>t.run('diagnosticsSnapshot().peers[0]');
+    assert.equal(diag().readyPathRetryable,outcome!=='unsafe');
+    if(outcome==='unsafe'){
+      assert.equal(diag().route.code,'non-host');
+      assert.equal(t.run('peerReadinessText(state.peers.get("phone"))'),'直连检查未通过');
+      fireNextTimer(t);
+    }else{
+      assert.equal([...t.transportTimers.values()][0].ms,5000);
+      assert.notEqual(t.run('peerReadinessText(state.peers.get("phone"))'),'直连检查未通过');
+      if(outcome==='late-success')stats=goodPathStats();
+      const retries=outcome==='late-success'?1:3;
+      for(let i=0;i<retries;i++){
+        fireNextTimer(t);
+        await new Promise(resolve=>setImmediate(resolve));
+      }
+      if(outcome==='late-success'){
+        assert.equal(peer.ready,true);
+        assert.equal(peer.localReadySent,true);
+        assert.equal(diag().route.code,'private-ipv4-host-pair');
+        assert.equal(sent.filter(p=>p.kind==='ready').length,1);
+      }else{
+        assert.equal(peer.ready,false);
+        assert.equal(peer.localReadySent,false);
+        assert.equal(peer.verified,false);
+        assert.equal(sent.length,0);
+        assert.equal(diag().readyPathRechecks,3);
+        assert.equal(t.run('peerReadinessText(state.peers.get("phone"))'),'直连检查未通过');
+      }
+    }
+    assert.equal(t.FakeRTCPeerConnection.instances.length,pcCount);
+    assert.equal(t.transportTimers.size,0,'bounded checks stop');
+  });
+}
+
+test('previously ready peer recovers a transient selected-path denial without new ICE negotiation',async()=>{
+  const t=await linkedFilePeers({realRoutePolicy:true});
+  t.b.localReadySent=true;
+  t.b.readyAt=Date.now();
+  const pcCount=t.receiver.FakeRTCPeerConnection.instances.length;
+  let stats=new Map();
+  t.b.pc.getStats=async()=>stats;
+  t.b.pc.connectionState='disconnected';
+  t.b.pc.onconnectionstatechange();
+  t.b.pc.connectionState='connected';
+  t.b.pc.onconnectionstatechange();
+  await flushUntil(()=>t.receiver.run('diagnosticsSnapshot().peers[0].readyPathRetryable')===true);
+  assert.equal(t.b.ready,false);
+  assert.equal(t.receiver.run('diagnosticsSnapshot().peers[0].route.code'),'pair-unavailable');
+  assert.equal(t.receiver.run('diagnosticsSnapshot().peers[0].lastReadyPathEvidence.kind'),'selection-not-reported');
+  assert.equal(t.receiver.run('diagnosticsSnapshot().peers[0].transfer.catalogRefreshRequestsSent'),0);
+  stats=goodPathStats();
+  fireNextTimer(t.receiver);
+  await flushUntil(()=>t.b.ready);
+  assert.equal(t.receiver.run('diagnosticsSnapshot().peers[0].transfer.catalogRefreshRequestsSent'),1);
+  assert.equal(t.receiver.FakeRTCPeerConnection.instances.length,pcCount);
+  assert.equal(t.receiver.transportTimers.size,0);
+});
+
 test('early remote ready is accepted after local path verification and local ready send', async () => {
   const t=harness();
   t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
