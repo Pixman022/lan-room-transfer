@@ -222,6 +222,9 @@ const englishMessages = {
   "文件大小无效": "Invalid file size.",
   "大文件已加入共享列表；传输可能因浏览器内存不足而失败": "Large files shared. Transfer may fail if browser memory is insufficient.",
   "文件已加入共享列表": "Files added to shared list.",
+  "正在检查重复文件…": "Checking for duplicate files…",
+  "文件已分享，无需重复添加": "These files are already shared.",
+  "无法分享文件，请重试": "Could not share files. Try again.",
   "文件已分享，等待设备直连": "Files shared. Waiting for direct connections.",
   "邀请链接已复制": "Invite link copied",
   "无法生成邀请链接": "Could not create an invite link.",
@@ -298,6 +301,13 @@ function uiText(text) {
   if (!homeEnglish) return value;
   if (Object.hasOwn(englishMessages, value)) return englishMessages[value];
   let match;
+  if ((match = /^已添加 (\d+) 个文件(?:，跳过 (\d+) 个重复文件)?(；部分文件无法确认是否重复，已保留)?(；大文件传输可能因浏览器内存不足而失败)?$/.exec(value))) {
+    const added = Number(match[1]), skipped = Number(match[2] || 0);
+    return 'Added ' + added + ' file' + (added === 1 ? '' : 's') +
+      (skipped ? ', skipped ' + skipped + ' duplicate' + (skipped === 1 ? '' : 's') : '') + '.' +
+      (match[3] ? ' Some duplicates could not be verified; files were kept.' : '') +
+      (match[4] ? ' Large transfers may exceed browser memory.' : '');
+  }
   if ((match = /^连接中断，将在 (\d+) 秒后自动恢复…$/.exec(value))) return `Connection interrupted. Reconnecting in ${match[1]} s…`;
   if ((match = /^连接已恢复，正在重新接收 (\d+) 个未完成文件$/.exec(value))) return `Connection restored. Receiving ${match[1]} unfinished files again.`;
   if ((match = /^(.*) 分享了 (\d+) 个文件$/.exec(value))) return `${match[1]} shared ${match[2]} file(s).`;
@@ -356,6 +366,15 @@ const state = {
   signalErrors: 0, lastSignalError: '', lastRoomEntry: null,
 };
 
+// Serialize file selections at the transport owner, including mirrored tabs.
+// Hashes are local File-object cache entries, never part of a file catalog.
+let shareQueue = Promise.resolve();
+let shareEpoch = 0;
+const shareDigests = new WeakMap();
+function invalidatePendingShares() {
+  shareEpoch += 1;
+  shareQueue = Promise.resolve();
+}
 let currentDeviceName;
 const localRoomTabId = crypto.randomUUID();
 // A room belongs to one active tab per browser profile/origin. Hold the lock
@@ -385,6 +404,7 @@ function acquireRoomTab(code) {
   });
 }
 function releaseRoomTab(notifyChanging = true) {
+  invalidatePendingShares();
   closeOwnerRoomChannel(notifyChanging);
   const lease = roomTabLease;
   roomTabLease = null;
@@ -3216,12 +3236,82 @@ function shareFiles(files, ownerTabId = localRoomTabId) {
     sendMirrorAction({ kind: 'share', files });
     return;
   }
-  const offerId = crypto.randomUUID();
-  const fileMap = new Map();
+  const code = state.code, epoch = shareEpoch, owner = ownerRoomChannel, lease = roomTabLease;
+  const isCurrent = () => state.code === code && shareEpoch === epoch && !state.leaving &&
+    !mirroredRoom && ownerRoomChannel === owner && roomTabLease === lease;
+  shareQueue = shareQueue.then(() => addDistinctSharedFiles(files, ownerTabId, isCurrent)).catch(err => {
+    if (!isCurrent()) return;
+    trace('file.share.failed', { error: String(err) });
+    notify('无法分享文件，请重试', 'error');
+  });
+  return shareQueue;
+}
+async function shareDigest(file, isCurrent) {
+  if (shareDigests.has(file)) return shareDigests.get(file);
+  const hash = await sha256Hex(file, isCurrent);
+  if (isCurrent()) shareDigests.set(file, hash);
+  return hash;
+}
+async function addDistinctSharedFiles(files, ownerTabId, isCurrent) {
+  if (!isCurrent()) return;
+  const accepted = [];
+  let skipped = 0, uncertain = false, checking = false;
   trace('file.share.selection', { files: files.map(file => ({
     name: file.name, size: file.size, type: file.type, lastModified: file.lastModified,
   })) });
-  const metadata = files.map(file => {
+  for (const file of files) {
+    if (!isCurrent()) return;
+    // Only same name AND size can be an exact duplicate. Modification time
+    // is not identity; different names intentionally remain separate.
+    const candidates = [];
+    for (const offer of state.ownOffers) {
+      for (const item of offer.files) {
+        if (item.name !== file.name || item.size !== file.size) continue;
+        const source = state.outbound.get(offer.offerId)?.get(item.id);
+        if (source) candidates.push({ source, offerId: offer.offerId, fileId: item.id });
+      }
+    }
+    for (const source of accepted) {
+      if (source.name === file.name && source.size === file.size) candidates.push({ source });
+    }
+    let duplicate = false, unreadable = false;
+    if (candidates.length && !checking) {
+      checking = true;
+      notify('正在检查重复文件…', 'info');
+    }
+    for (const candidate of candidates) {
+      let matches;
+      try {
+        matches = candidate.source === file ||
+          await shareDigest(candidate.source, isCurrent) === await shareDigest(file, isCurrent);
+      } catch {
+        if (!isCurrent()) return;
+        unreadable = true;
+        continue;
+      }
+      if (!isCurrent()) return;
+      // The user may withdraw the old share while its hash is in flight.
+      // Only skip if that exact source is still on the current shelf.
+      if (matches && (!candidate.offerId ||
+          state.outbound.get(candidate.offerId)?.get(candidate.fileId) === candidate.source)) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate) skipped += 1;
+    else {
+      accepted.push(file);
+      uncertain ||= unreadable;
+    }
+  }
+  if (!isCurrent()) return;
+  if (!accepted.length) {
+    notify('文件已分享，无需重复添加', 'info');
+    return;
+  }
+  const offerId = crypto.randomUUID();
+  const fileMap = new Map();
+  const metadata = accepted.map(file => {
     const id = crypto.randomUUID(); fileMap.set(id, file);
     return { id, name: file.name, size: file.size };
   });
@@ -3232,9 +3322,16 @@ function shareFiles(files, ownerTabId = localRoomTabId) {
   for (const peer of state.peers.values()) syncSharedOffers(peer);
   renderSentFiles();
   const ready = [...state.peers.values()].filter(peer => peer.ready).length;
-  const large = files.some(file => file.size > LARGE_FILE_WARNING_BYTES);
-  notify(large ? '大文件已加入共享列表；传输可能因浏览器内存不足而失败'
-    : ready ? '文件已加入共享列表' : '文件已分享，等待设备直连', large ? 'warning' : 'success');
+  const large = accepted.some(file => file.size > LARGE_FILE_WARNING_BYTES);
+  if (skipped || uncertain) {
+    notify('已添加 ' + accepted.length + ' 个文件' + (skipped ? '，跳过 ' + skipped + ' 个重复文件' : '') +
+      (uncertain ? '；部分文件无法确认是否重复，已保留' : '') +
+      (large ? '；大文件传输可能因浏览器内存不足而失败' : ''),
+      large || uncertain ? 'warning' : 'success');
+  } else {
+    notify(large ? '大文件已加入共享列表；传输可能因浏览器内存不足而失败'
+      : ready ? '文件已加入共享列表' : '文件已分享，等待设备直连', large ? 'warning' : 'success');
+  }
 }
 function withdrawSharedFile(offerId, fileId) {
   if (mirroredRoom) {
@@ -4172,6 +4269,8 @@ window.addEventListener('pageshow', event => {
   if (event.persisted && state.active) renderRoomFiles();
 });
 window.addEventListener('pagehide', () => {
+  // Uncommitted comparisons do not transfer ownership to another tab.
+  invalidatePendingShares();
   stopReceiveRateTicker();
   // A tab/window close does not remove the logical device's shared files.
   // The controller republishes its existing File handles to surviving tabs
