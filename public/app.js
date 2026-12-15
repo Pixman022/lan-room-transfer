@@ -2343,6 +2343,9 @@ function handleBinary(peer, data) {
     }
     return;
   }
+  // Ordinary zero-byte files use file-start/file-end with no payload.
+  // Empty frames are not progress: do not retain buffers or renew the idle timer.
+  if (data.byteLength === 0) return;
   if (data.byteLength > CHUNK_SIZE || job.received + data.byteLength > job.size) { failActive('数据块超过允许大小'); return; }
   if (!job.cancelled) {
     if (job.size > WEBCRYPTO_BLOB_LIMIT) {
