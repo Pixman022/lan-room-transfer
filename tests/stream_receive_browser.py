@@ -167,7 +167,7 @@ window.__streamMirrorSetup=async()=>{
     qa.evaluate("args => window.__streamFixtureSetup(args)", {"size": size, "expected": expected})
     qa.get_by_role("button", name="检测流式支持", exact=True).click()
     qa.get_by_role("button", name="接收并保存（测试）", exact=True).click()
-    qa.get_by_text("校验通过，已保存到设备", exact=False).wait_for(timeout=30000)
+    qa.locator(".transfer-status.saved").get_by_text("已保存", exact=False).wait_for(timeout=30000)
     actual = qa.evaluate("() => window.__streamFixtureResult()")
     assert actual == {"digest": expected, "bytes": size, "pickerCalls": 1,
                       "openOptions": {"keepExistingData": False, "mode": "exclusive"},
@@ -210,7 +210,7 @@ window.__streamMirrorSetup=async()=>{
     # open writer. No new picker or cross-tab file-byte stream is needed.
     mirror.close()
     owner.evaluate("() => window.__streamFixtureRelease()")
-    owner.get_by_text("校验通过，已保存到设备", exact=False).wait_for(timeout=30000)
+    owner.locator(".transfer-status.saved").get_by_text("已保存", exact=False).wait_for(timeout=30000)
     delegated = owner.evaluate("() => window.__streamFixtureResult()")
     assert delegated["digest"] == expected and delegated["bytes"] == size, delegated
     assert delegated["pickerCalls"] == 0 and delegated["streamSaved"], delegated
