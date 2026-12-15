@@ -2578,8 +2578,13 @@ async function startSendingFile(peer, request) {
         // Other control packets may have used buffer space while reading.
         if (await waitForStreamCapacity(length) && !await requireTransferPath(peer, token, '传输途中')) break;
       }
+      let bufferWaitDeadline = null;
       while (!stream && channel.bufferedAmount + length > ORDINARY_SEND_BUFFER_MAX && !token.cancelled) {
         if (!isCurrentSend()) throw new Error('设备直连状态已改变，已停止发送');
+        // A connected channel can remain full indefinitely. Bound the time
+        // waiting for the next frame's headroom, just like other stalls.
+        bufferWaitDeadline ??= performance.now() + TRANSFER_IDLE_MS;
+        if (performance.now() >= bufferWaitDeadline) throw new Error('传输停滞超时');
         // Refill promptly on the native low-water event instead of always
         // sleeping 45 ms. The bounded fallback also covers missed events,
         // cancellation and browsers which do not expose EventTarget here.
