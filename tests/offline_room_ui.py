@@ -968,8 +968,13 @@ with sync_playwright() as playwright:
         assert page.locator('#incoming-requests .file-row').count() == 2
         assert page.locator('#incoming-requests a.download-link[download="Design.pdf"]').count() == 1
         page.screenshot(path=str(ROOT / 'docs' / f'room-{label}-queue-static.png'), full_page=True)
-        # History can be collapsed without losing the underlying receipt or download.
+        # The disconnected receive is still recovering. Keep its Cancel action
+        # visible, then verify folding only after the user cancels that task.
         history_toggle = page.locator('.history-group .disclosure-button')
+        assert page.evaluate('state.jobs.some(job => job.recovering)')
+        assert history_toggle.count() == 0
+        page.locator('.history-group').get_by_role('button', name='取消', exact=True).click()
+        assert not page.evaluate('state.jobs.some(job => job.recovering)')
         assert history_toggle.is_visible()
         history_toggle.click()
         assert history_toggle.get_attribute('aria-expanded') == 'false'
