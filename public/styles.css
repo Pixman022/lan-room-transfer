@@ -633,7 +633,7 @@ body:has(#room-screen:not([hidden])) .site-header:has(#toast:not([hidden])) {
   #room-screen .room-right > .panel {display:flex;flex-direction:column;min-height:0;height:clamp(300px,calc(100svh - 330px),720px);padding:18px;}
   #room-screen .room-right > .panel > :not(#sent-files):not(#incoming-requests) {flex-shrink:0;}
   #room-screen #sent-files,#room-screen #incoming-requests {flex:1;min-height:0;overflow-y:auto;overscroll-behavior-y:contain;scrollbar-gutter:stable;padding-right:4px;}
-  #room-screen .drop-zone {min-height:156px;}
+  #room-screen .drop-zone {min-height:156px;padding:12px 15px;}
   #room-screen .drop-zone[data-compact="true"] {min-height:82px;flex-direction:column;gap:4px;padding:8px;}
   #room-screen .drop-zone[data-compact="true"] .drop-symbol {width:26px;height:26px;background:transparent;margin:0;}
   #room-screen .drop-zone[data-compact="true"] .drop-symbol svg:not(.drop-add-icon) {display:block;}
