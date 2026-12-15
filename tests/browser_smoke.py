@@ -160,10 +160,9 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
     a.evaluate("""() => Object.defineProperty(navigator,'clipboard',{
       configurable:true,value:{writeText:async text=>{window.__roomLink=text;}}
     })""")
-    a.locator('#copy-code').click()
-    a.wait_for_function("window.__roomLink === 'HOME2026'")
+    assert a.locator('.room-title-line button').count() == 1
     a.locator('#copy-room-link').click()
-    a.wait_for_function("window.__roomLink !== 'HOME2026'")
+    a.wait_for_function("typeof window.__roomLink === 'string'")
     link = a.evaluate("window.__roomLink")
     assert link == ROOT.rstrip('/') + '/#room=HOME2026', link
     b.goto(link)
@@ -364,6 +363,7 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
       return job && job.recovering && job.received === 0 &&
         job.status === '等待连接恢复后重新接收';
     }""", timeout=15000)
+    b.locator('#receive-tab').click()
     b.locator('#incoming-requests').get_by_text('handoff-partial.bin').wait_for()
     assert b.locator('#incoming-requests').get_by_role('button', name='取消').count() == 1
     b.locator('#toggle-diagnostics').click()
