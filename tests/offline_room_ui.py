@@ -289,8 +289,10 @@ with sync_playwright() as playwright:
         }''')
         # Only an ongoing state (or an actionable invite fallback) may stay.
         page.evaluate("feedback('正在恢复连接…')")
+        assert page.locator('#feedback').is_hidden()
+        page.evaluate("feedback('连接中断，将在 2 秒后自动恢复…', true)")
         assert page.locator('#feedback').is_visible()
-        assert page.locator('#feedback').inner_text() == '正在恢复连接…'
+        assert '2 秒' in page.locator('#feedback').inner_text()
         page.evaluate("feedback('')")
         assert page.locator('#feedback').is_hidden()
         # Raw code copy and invite-link copy are explicitly distinct.
@@ -892,11 +894,13 @@ with sync_playwright() as playwright:
         assert retry.count() == 1
         assert page.locator('#incoming-requests .transfer-status.failed').count() == 1
         # A failed record can be removed independently of a verified Blob.
-        page.once('dialog', lambda dialog: dialog.dismiss())
         page.get_by_role('button', name='清除记录', exact=True).click()
+        assert page.locator('#action-confirmation').is_visible()
+        assert page.locator('#action-confirm-title').inner_text() == '清除记录'
+        page.locator('#action-confirm-cancel').click()
         assert page.evaluate('window.__demo.state.jobs.length') == 2
-        page.once('dialog', lambda dialog: dialog.accept())
         page.get_by_role('button', name='清除记录', exact=True).click()
+        page.locator('#action-confirm-accept').click()
         assert page.evaluate('window.__demo.state.jobs.length') == 1
         assert page.locator('#request-count').inner_text() == '2 个文件'
         assert page.locator('#incoming-requests a.download-link[download="Design.pdf"]').count() == 1
