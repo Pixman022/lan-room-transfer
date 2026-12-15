@@ -4564,7 +4564,7 @@ function renderRoomFiles() {
     const group = elem('div', 'request history-group');
     const top = elem('div', 'request-head');
     const saving = olderJobs.filter(job => job.url).length;
-    const live = olderJobs.some(job => state.active === job || state.queue.includes(job) || job.recovering);
+    const live = olderJobs.some(job => !settledReceiveRecord(job));
     if (live) historyExpanded = true;
     top.append(elem('strong', '', uiText('接收记录')),
       elem('small', '', fileCountText(olderJobs.length) +
