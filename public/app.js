@@ -3536,6 +3536,7 @@ function diagnosticsSnapshot() {
     // QA-enabled transport owner.
     if (!QA_MODE) delete summary.qa;
     if (mirrorActionsUnavailable()) summary.signal = 'unknown';
+    summary.receiveWakeLock = receiveWakeSnapshot();
     return summary;
   }
   return {
@@ -3555,6 +3556,7 @@ function diagnosticsSnapshot() {
     closedTransferHistory: closedTransferHistory.slice(),
     localSharedFiles: state.ownOffers.reduce((n, offer) => n + offer.files.length, 0),
     visibleRemoteFiles: [...state.offers.values()].reduce((n, offer) => n + offer.files.length, 0),
+    receiveWakeLock: receiveWakeSnapshot(),
     receive: {
       totalJobs: state.jobs.length,
       recent: state.jobs.slice(-3).map(receiveJobOutcome),
@@ -3918,14 +3920,23 @@ function renderSentFiles() {
 let receiveWakeSentinel = null, receiveWakePending = false;
 let receiveWakeWanted = false, receiveWakeAttempted = false, receiveWakeEpoch = 0;
 let receiveWakePageHidden = false;
+function receiveWakeSnapshot() {
+  return {
+    supported: typeof navigator.wakeLock?.request === 'function',
+    requested: receiveWakeWanted && receiveWakeAttempted,
+    active: Boolean(receiveWakeSentinel && !receiveWakeSentinel.released),
+  };
+}
 function paintReceiveWakeStatus() {
   const label = $('receive-wake-status');
+  if (!label) return; // Older cached markup may not have the optional hint.
   label.hidden = !receiveWakeWanted;
-  label.textContent = receiveWakeWanted
-    ? receiveWakeSentinel && !receiveWakeSentinel.released
+  const text = receiveWakeWanted
+    ? receiveWakeSnapshot().active
       ? tr('接收期间保持屏幕常亮', 'Keeping screen awake while receiving')
       : tr('接收期间请保持屏幕开启', 'Keep the screen on while receiving')
     : '';
+  if (label.textContent !== text) label.textContent = text;
 }
 function syncReceiveWakeLock() {
   const wanted = !receiveWakePageHidden && document.visibilityState === 'visible' &&
