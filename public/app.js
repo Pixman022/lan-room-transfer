@@ -2032,6 +2032,9 @@ async function receiveChannel(peer, data) {
   let msg;
   try { msg = JSON.parse(data); }
   catch { return; }
+  // JSON syntax alone does not establish a valid P2P control envelope.
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg) ||
+      typeof msg.kind !== 'string') return;
   tracePeer(peer, 'datachannel.receive', { message: msg });
   if (TRANSFER_CONTROLS.has(msg.kind)) countTransfer(peer, msg.kind + ':received');
   if (msg.kind === 'ready') {
@@ -2123,8 +2126,10 @@ async function receiveChannel(peer, data) {
   } else if (msg.kind === 'file-list') {
     if (peer.receiveDrain) return;
     if (typeof msg.offerId !== 'string' || !Array.isArray(msg.files) || msg.files.length > MAX_FILES ||
-        msg.files.some(f => typeof f.id !== 'string' || typeof f.name !== 'string' ||
-          f.name.length > 255 || !Number.isSafeInteger(f.size) || f.size < 0)) return;
+        msg.files.some(f => !f || typeof f !== 'object' || Array.isArray(f) ||
+          typeof f.id !== 'string' || typeof f.name !== 'string' ||
+          f.name.length > 255 || !Number.isSafeInteger(f.size) || f.size < 0) ||
+        new Set(msg.files.map(f => f.id)).size !== msg.files.length) return;
     const key = `${peer.id}:${msg.offerId}`;
     if (state.offers.has(key)) return;
     const offer = { peerId: peer.id, offerId: msg.offerId,
