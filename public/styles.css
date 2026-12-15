@@ -600,8 +600,7 @@ html[data-home-theme="dark"] #room-screen .device-status.ready {color:#9fd5bb;}
 #room-screen .sent-files .quiet-button {background:transparent;border-color:transparent;}
 #room-screen .file-row {align-items:center;}
 #room-screen .request .job-actions:empty {display:none;}
-#room-screen .peer-disclosure {display:flex;align-items:center;justify-content:space-between;gap:8px;}
-#room-screen .peer-disclosure:not(:has(.peer-summary:not([hidden]))) {justify-content:flex-end;}
+#room-screen .peer-disclosure {display:flex;align-items:center;gap:8px;padding:2px 0;}
 #room-screen .disclosure-button {display:inline-flex;align-items:center;justify-content:center;gap:4px;min-height:36px;padding:4px 6px;color:var(--muted);white-space:nowrap;}
 #room-screen .disclosure-button svg {flex:none;}
 #room-screen .disclosure-button[aria-expanded="true"] svg {transform:rotate(180deg);}
@@ -655,7 +654,7 @@ body:has(#room-screen:not([hidden])) .site-header:has(#toast:not([hidden])) {
   #room-screen .drop-zone:not([data-compact="true"]) {min-height:104px;padding:10px;gap:3px;}
   #room-screen .drop-zone:not([data-compact="true"]) .drop-symbol {width:40px;height:40px;margin-bottom:2px;}
   #room-screen .drop-zone:not([data-compact="true"]) strong {font-size:14px;}
-  #room-screen .request .file-row {display:grid;grid-template-columns:34px minmax(0,1fr) auto;align-items:center;gap:8px;padding:8px 0;}
+  #room-screen .request .file-row {display:grid;grid-template-columns:34px minmax(0,1fr) fit-content(43%);align-items:center;gap:8px;padding:8px 0;}
   #room-screen .request .file-icon {width:34px;height:34px;}
   #room-screen .request .job-actions {max-width:none;min-width:0;justify-content:flex-end;}
   #room-screen .request .file-row:has(.job-actions > :nth-child(2)) {grid-template-columns:34px minmax(0,1fr);}
@@ -665,6 +664,9 @@ body:has(#room-screen:not([hidden])) .site-header:has(#toast:not([hidden])) {
 }
 @media(max-width:370px) {
   #room-screen .panel {padding:12px;}
+  #room-screen .peer-panel .section-tools {gap:4px;}
+  #room-screen #toggle-peer-list {min-width:44px;}
+  #room-screen #peer-toggle-label {display:none;}
   #room-screen .device-icon {width:28px;height:28px;}
   #room-screen #room-name[data-extended-code="true"] {font-size:clamp(15px,4.7vw,17px);}
   #room-screen .copy-code-icon {width:16px;height:16px;}
@@ -681,3 +683,14 @@ body:has(#room-screen:not([hidden])) .site-header:has(#toast:not([hidden])) {
   .entry-room-code {margin-bottom:12px;}
 }
 .orbit-guide-head .orbit-icon {min-width:44px;min-height:44px;}
+/* Long labels remain readable without changing the usual one-line layout. */
+#room-screen .identity-copy .device-name-text:not([contenteditable="plaintext-only"]) {white-space:normal;overflow-wrap:anywhere;overflow:visible;text-overflow:clip;}
+#room-screen .request .job-actions > * {min-width:0;overflow-wrap:anywhere;}
+@media(max-width:860px) {
+  #room-screen .small-button,#room-screen .download-link {min-height:44px;}
+}
+@media(max-width:600px) {
+  #room-screen .request .job-actions > button,#room-screen .request .job-actions > a {min-width:44px;}
+  #room-screen .peer-panel .section-heading {column-gap:6px;}
+  #room-screen .peer-panel .section-tools {gap:6px;}
+}
