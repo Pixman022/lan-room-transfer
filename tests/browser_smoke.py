@@ -249,7 +249,7 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
     mirror_chooser.value.set_files({'name': 'mirror-shared.txt', 'mimeType': 'text/plain', 'buffer': b'mirror'})
     a.locator('#sent-files').get_by_text('mirror-shared.txt').wait_for()
     duplicate.locator('#sent-files').get_by_text('mirror-shared.txt').wait_for()
-    duplicate.locator('#sent-files .file-row').filter(has_text='mirror-shared.txt').get_by_text('移除').click()
+    duplicate.locator('#sent-files .file-row').filter(has_text='mirror-shared.txt').get_by_text('撤回').click()
     a.locator('#sent-files').get_by_text('mirror-shared.txt').wait_for(state='detached')
 
     rename(duplicate, '#edit-device-name', '#my-device-label', 'Mirror Rename')
