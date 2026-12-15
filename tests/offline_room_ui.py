@@ -836,8 +836,8 @@ with sync_playwright() as playwright:
                 page.locator('#toggle-peer-list').click()
             page.evaluate("if (toastTimer !== null) { clearTimeout(toastTimer); toastTimer = null; document.getElementById('toast').hidden = true; } window.scrollTo(0,0)")
             first = page.locator('#incoming-requests .file-row').first.bounding_box()
-            assert first and first['y'] + first['height'] <= height, 'first receive action must be reachable in the initial viewport'
             page.screenshot(path=str(ROOT / 'docs' / f'room-{label}-compact-static.png'), full_page=True)
+            assert first and first['y'] + first['height'] <= height, (label, 'first receive action must be reachable in the initial viewport', first, height)
             page.locator('#toggle-peer-list').click()
         page.screenshot(path=str(ROOT / 'docs' / f'room-{label}-static.png'), full_page=True)
         page.locator('.request .file-row button').first.click()
