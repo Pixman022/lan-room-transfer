@@ -1508,6 +1508,41 @@ test('retry of a withdrawn file is rejected when its offer still has other files
   assert.equal(sent.length,1,'do not send another request for a withdrawn file');
 });
 
+test('manual retry cannot substitute a changed file with the same offer and file IDs', async () => {
+  for (const changed of [{name:'replacement.txt',size:5},{name:'original.txt',size:6}]) {
+    const t=harness();
+    t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
+    await join(t,t.FakeWebSocket.sockets[0]);
+    await t.run('createPeer("sender","Desktop",true,"gen-sender")');
+    const peer=t.state.peers.get('sender');
+    peer.ready=true;peer.channel.readyState='open';
+    const sent=[];
+    peer.channel.send=data=>sent.push(JSON.parse(data));
+    const original={id:'f1',name:'original.txt',size:5};
+    const catalog=file=>JSON.stringify({kind:'file-list',offerId:'offer-a',files:[file]});
+    await t.run('receiveChannel(state.peers.get("sender"),'+JSON.stringify(catalog(original))+')');
+    t.run('acceptFile(state.offers.get("sender:offer-a"),state.offers.get("sender:offer-a").files[0]);failActive("模拟失败")');
+    const job=t.state.jobs[0];
+    assert.equal(sent.filter(x=>x.kind==='request-file').length,1);
+    // Recovery can replace the catalog while retaining failed receive records.
+    t.state.offers.delete('sender:offer-a');
+    await t.run('receiveChannel(state.peers.get("sender"),'+JSON.stringify(catalog({id:'f1',...changed}))+')');
+    t.run('retryJob(state.jobs[0])');
+    assert.equal(job.status,'已撤回');
+    assert.equal(t.state.active,null);
+    assert.equal(t.state.queue.length,0);
+    assert.equal(sent.filter(x=>x.kind==='request-file').length,1);
+    // The new source remains available, but needs a new explicit receive.
+    t.run('clearReceiveRecord(state.jobs[0])');
+    assert.equal(t.state.jobs.length,0);
+    assert.equal(t.state.offers.get('sender:offer-a').files[0].status,'pending');
+    t.run('acceptFile(state.offers.get("sender:offer-a"),state.offers.get("sender:offer-a").files[0])');
+    assert.equal(t.state.active.name,changed.name);
+    assert.equal(t.state.active.size,changed.size);
+    assert.equal(sent.filter(x=>x.kind==='request-file').length,2);
+  }
+});
+
 test('file request acknowledges promptly then transfers a small file over the private channel', async () => {
   const sender=harness();
   const receiver=harness();
