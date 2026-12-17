@@ -4238,7 +4238,8 @@ test('repeated confirmed socket losses before file-start exhaust the existing at
 
 // Same-channel recovery must drain the old ordinary raw-frame send before
 // restarting the authorized job. A catalog replay is not a drain ACK.
-test('RTC interruption retains the verified prefix and queued intent, drains old bytes and resumes',async()=>{
+for (const trigger of ['RTC interruption','receiver stall','sender stall','unsafe stall']) {
+test(trigger+' retains the verified prefix and queued intent; drains only after fresh path approval',async()=>{
   const t=await linkedFilePeers({realRoutePolicy:true});
   t.a.pc.getStats=async()=>goodPathStats();
   t.b.pc.getStats=async()=>goodPathStats();
@@ -4263,14 +4264,41 @@ test('RTC interruption retains the verified prefix and queued intent, drains old
   t.receiver.run('state.offers.get("sender:offer-sleep").files.forEach(f=>acceptFile(state.offers.get("sender:offer-sleep"),f))');
   await flushUntil(()=>Boolean(releaseRead)&&t.receiver.state.active?.received===256*1024);
   const [active,queued]=t.receiver.state.jobs;
-  t.b.pc.connectionState='disconnected';t.b.pc.onconnectionstatechange();
+  if (trigger==='RTC interruption') {
+    t.b.pc.connectionState='disconnected';t.b.pc.onconnectionstatechange();
+  } else if (trigger==='sender stall') {
+    // Simulate the exact ordinary sender's terminal stall control while its
+    // old source read is still unwinding. The drain must still gate retry.
+    await t.receiver.run('receiveChannel(state.peers.get("sender"),JSON.stringify({kind:"file-error",fileId:"f1",message:"传输停滞超时"}))');
+  } else {
+    if (trigger==='unsafe stall') t.b.pc.getStats=async()=>goodPathStats('relay');
+    const timer=t.receiver.timers.get(active.timer);
+    assert.equal(timer.ms,30000);
+    t.receiver.timers.delete(active.timer);timer.cb();
+  }
   assert.equal(active.recovering,true);
   assert.equal(active.received,256*1024,'retain the accepted prefix in the live page');
   assert.equal(queued.recovering,true);
   assert.equal(t.receiver.state.active,null);
   assert.equal(t.receiver.state.queue.length,0);
   assert.equal(t.receiver.state.offers.has('sender:offer-sleep'),false);
-  t.b.pc.connectionState='connected';t.b.pc.onconnectionstatechange();
+  if (trigger==='unsafe stall') {
+    await flushUntil(()=>!t.b.recoveryCheckInFlight && t.b.routeInfo?.code==='non-host');
+    assert.equal(t.b.ready,false);
+    assert.equal(t.receiverMessages.filter(x=>typeof x==='string'&&JSON.parse(x).kind==='file-drain-request').length,0);
+    assert.equal(t.receiverMessages.filter(x=>typeof x==='string'&&JSON.parse(x).kind==='request-file').length,1);
+    assert.equal(t.receiver.savedBlobs.length,0);
+    const recoveryTimer=t.receiver.timers.get(active.handoffRetryTimer);
+    t.receiver.timers.delete(active.handoffRetryTimer);recoveryTimer.cb();
+    assert.equal(active.status,'失败：连接恢复超时，请手动重试');
+    releaseRead(await original.slice(256*1024).arrayBuffer());
+    await flushUntil(()=>t.a.sending.size===0);
+    assert.equal(t.receiver.savedBlobs.length,0);
+    return;
+  }
+  if (trigger==='RTC interruption') {
+    t.b.pc.connectionState='connected';t.b.pc.onconnectionstatechange();
+  }
   await flushUntil(()=>t.b.receiveDrain?.nonce && t.a.sending.get('f1')?.cancelled);
   const nonce=t.b.receiveDrain.nonce;
   const requestCount=()=>t.receiverMessages.filter(x=>typeof x==='string'&&JSON.parse(x).kind==='request-file').length;
@@ -4295,6 +4323,9 @@ test('RTC interruption retains the verified prefix and queued intent, drains old
   assert.equal(t.receiver.run('diagnosticsSnapshot().receive.recent[0].connectionRestarts'),1);
   assert.equal(t.receiver.run('diagnosticsSnapshot().receive.recent[0].resumedBytes'),256*1024);
   assert.equal(t.receiver.run('diagnosticsSnapshot().receive.recent[0].resumeCount'),1);
+  assert.equal(t.receiver.run('diagnosticsSnapshot().receive.recent[0].stallRecoveries'),trigger==='RTC interruption'?0:1);
+  assert.equal(t.receiver.run('diagnosticsSnapshot().receive.recent[0].lastStallOrigin'),
+    trigger==='RTC interruption'?null:trigger==='sender stall'?'sender':'receiver');
   const requests=t.receiverMessages.filter(x=>typeof x==='string').map(JSON.parse).filter(m=>m.kind==='request-file');
   assert.equal(requests[1].offset,256*1024);
   assert.equal(requests[1].prefixSha256,await realSha256Hex(original.slice(0,256*1024)));
@@ -4302,6 +4333,7 @@ test('RTC interruption retains the verified prefix and queued intent, drains old
     original.size+second.size,'prefix was not sent again');
   assert.equal(t.receiver.run('diagnosticsSnapshot().peers[0].transfer.drainPending'),false);
 });
+}
 // Model the verified catalog replay on a fresh peer connection with a
 // retained, real in-page prefix. No wire bytes from the old channel exist.
 async function retainedPrefixHarness({large=false,full=false,corrupt=false,legacy=false}={}){

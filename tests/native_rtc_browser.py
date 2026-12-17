@@ -235,6 +235,26 @@ window.__rtcReleaseSource=()=>{
   release();
 };
 window.__rtcCloseSignal=()=>state.ws.close();
+window.__rtcStallWaiting=()=>{
+  const peer=pinned?.peer,job=pinned?.job;
+  return !!job?.recovering && job.stallRecoveryCount===1 &&
+    job.lastStallOrigin==='receiver' && state.ws===pinned.ws &&
+    state.peers.get(job.peerId)===peer && peer.channel===pinned.channel &&
+    !!peer.ready && !!peer.receiveDrain?.nonce && job.received===256*1024;
+};
+window.__rtcOldSendCancelled=()=>[...state.peers.values()].some(peer=>
+  !!peer.sendDrainNonce && [...peer.sending.values()].some(token=>token.cancelled));
+window.__rtcStallResult=name=>{
+  const job=state.jobs.find(j=>j.name===name);
+  const peer=job && state.peers.get(job.peerId);
+  return {sameJob:job===pinned?.job,sameSocket:state.ws===pinned?.ws,
+    samePeer:peer===pinned?.peer,sameChannel:peer?.channel===pinned?.channel,
+    verified:!!peer?.ready && !!peer.verified && !!peer.remoteReady,
+    native:peer?.channel instanceof RTCDataChannel,
+    saved:!!job?.url,resumedBytes:job?.resumedBytes||0,resumeCount:job?.resumeCount||0,
+    stallRecoveries:job?.stallRecoveryCount||0,lastStallOrigin:job?.lastStallOrigin||null,
+    disconnects:diagnosticsSnapshot().signalKeepalive.disconnects};
+};
 window.__rtcQueueEvidence=names=>{
   const jobs=state.jobs.filter(j=>names.includes(j.name));
   return {total:jobs.length,unique:new Set(jobs.map(j=>j.name)).size,
@@ -455,6 +475,33 @@ def signal_close_attempt(a, b):
           json.dumps(queue_result, ensure_ascii=False))
 
 
+def receive_stall_attempt(a, b):
+    # Hold an actual source read after one real 256 KiB batch. The native
+    # transport stays connected; let the real 30 s receive watchdog expire.
+    name = "native-idle-stall-resume.bin"
+    payload = b"T" * (1024 * 1024 + 18) + b"!"
+    extra = [("native-idle-stall-queued.txt", b"queued after idle stall")]
+    row, pinned = stage_gated_receive(a, b, name, payload, extra)
+    try:
+        b.wait_for_function("() => window.__rtcStallWaiting()", timeout=45000)
+        a.wait_for_function("() => window.__rtcOldSendCancelled()", timeout=8000)
+    finally:
+        a.evaluate("window.__rtcReleaseSource()")
+    verify_ordinary_download(b, row, name, payload)
+    evidence = b.evaluate("name => window.__rtcStallResult(name)", name)
+    assert all(evidence[k] for k in ("sameJob","sameSocket","samePeer","sameChannel",
+                                    "verified","native","saved")), evidence
+    assert evidence["resumedBytes"] == pinned["received"] == 256 * 1024, evidence
+    assert evidence["resumeCount"] == evidence["stallRecoveries"] == 1, evidence
+    assert evidence["lastStallOrigin"] == "receiver", evidence
+    assert evidence["disconnects"] == pinned["disconnects"], evidence
+    for filename, data in extra:
+        queued = b.locator("#incoming-requests .file-row").filter(has_text=filename)
+        verify_ordinary_download(b, queued, filename, data)
+    print("PASS: ordinary idle watchdog drained a still-connected native RTC send, resumed verified prefix and preserved queued file",
+          json.dumps(evidence, ensure_ascii=False), flush=True)
+
+
 def ordinary_buffer_benchmark(a, b):
     """Measure 33/64/100 MiB, interleaved repeats, on one verified native channel."""
     configs = [(512, 384), (1024, 768), (2048, 1536)]
@@ -592,6 +639,7 @@ def app_attempt(browser):
         assert Path(info.value.path()).read_bytes() == b"native normal"
         heartbeat_fault_attempt(a, b)
         signal_close_attempt(a, b)
+        receive_stall_attempt(a, b)
         ordinary_buffer_benchmark(a, b)
         assert not errors, errors
         print("PASS: actual app signalling, verified native RTC, streamed OPFS commit and normal download", json.dumps(result))
