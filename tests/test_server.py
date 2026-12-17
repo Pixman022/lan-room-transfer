@@ -487,6 +487,24 @@ class RoomLifecycleIntegrationTests(AioHTTPTestCase):
             await asyncio.sleep(0.01)
         self.fail("WebSocket teardown did not reach the expected room state")
 
+    async def test_log_write_failure_preserves_peer_cleanup(self):
+        code = "CLOSELOG"
+        a, _ = await self.enter(code, "A")
+        b, info = await self.enter(code, "B")
+        self.assertEqual((await a.receive_json(timeout=2))["type"], "peer-online")
+        member = self.registry.rooms[code].members[info["id"]]
+        with patch("server.print", create=True, side_effect=BrokenPipeError) as output:
+            await b.close()
+            await self.until(lambda: output.call_count == 1)
+            self.assertIsNone(member.ws)
+            self.assertIsNotNone(member.offline_since)
+            self.assertEqual(await a.receive_json(timeout=2), {
+                "type": "peer-offline", "id": info["id"], "generation": info["generation"],
+            })
+            await a.close()
+            await self.until(lambda: code not in self.registry.rooms)
+            self.assertEqual(output.call_count, 2)
+
     async def test_joined_socket_close_records_only_redacted_liveness(self):
         with patch("server.print", create=True) as output:
             ws, welcome = await self.enter("SENSITIVE123", "Private Device")

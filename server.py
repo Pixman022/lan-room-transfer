@@ -253,7 +253,11 @@ def log_socket_close(ws, replaced, last_ack_at):
         "secondsSinceAckSent": (None if last_ack_at is None
                                 else max(0, round(time.monotonic() - last_ack_at))),
     }
-    print(json.dumps(event, separators=(",", ":")), flush=True)
+    # A missing or closed output stream must not skip room cleanup.
+    try:
+        print(json.dumps(event, separators=(",", ":")), flush=True)
+    except (OSError, ValueError):
+        pass
 
 
 async def ws_handler(request):
