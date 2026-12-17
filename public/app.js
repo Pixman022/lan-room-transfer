@@ -3976,6 +3976,18 @@ function receiveFailureCode(job) {
   if (status === '失败：数据块超过允许大小') return 'invalid-chunk';
   return 'other-failure';
 }
+// Sender file-error text is untrusted. Preserve only exact, fixed route
+// verdict codes, never arbitrary reason text, filenames or addresses.
+function receivePathFailure(job) {
+  const match = /^失败：(文件启动前|传输途中)路径检查失败（([a-z-]+)）$/.exec(String(job.status || ''));
+  if (!match) return {checkpoint:'unknown', code:'unknown'};
+  const allowed = ['pair-unavailable','stats-unavailable','stats-error','prflx-unverified',
+    'non-host','ipv6-unsupported','unsupported-address','subnet-mismatch','same-address'];
+  return {
+    checkpoint:match[1] === '文件启动前' ? 'before-start' : 'mid-transfer',
+    code:allowed.includes(match[2]) ? match[2] : 'unknown',
+  };
+}
 function receiveJobOutcome(job) {
   const status = String(job.status || '');
   const failure = receiveFailureCode(job);
@@ -3987,6 +3999,7 @@ function receiveJobOutcome(job) {
       : status === '校验中' ? 'checking'
       : status === '传输中' ? 'receiving' : 'waiting',
     failure,
+    ...(failure === 'path-check-failed' ? {pathFailure:receivePathFailure(job)} : {}),
     receivedAllBytes: job.received === job.size,
     saveReady: Boolean(job.url),
     autoRetries: job.handoffRetryCount || 0,
