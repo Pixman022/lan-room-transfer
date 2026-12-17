@@ -4515,12 +4515,14 @@ function receiveWakeSnapshot() {
 function paintReceiveWakeStatus() {
   const label = $('receive-wake-status');
   if (!label) return; // Older cached markup may not have the optional hint.
-  label.hidden = !receiveWakeWanted;
-  const text = receiveWakeWanted
-    ? receiveWakeSnapshot().active
-      ? tr('接收期间保持屏幕常亮', 'Keeping screen awake while receiving')
-      : tr('接收期间请保持屏幕开启', 'Keep the screen on while receiving')
-    : '';
+  const wake = receiveWakeSnapshot();
+  // Do not announce successful automatic wake lock or flash a warning
+  // during a pending request. Warn only when the active receive needs
+  // manual screen-on help (unsupported, denied, or OS-released lock).
+  const needsHelp = receiveWakeWanted && !wake.active &&
+    (!wake.supported || (receiveWakeAttempted && !receiveWakePending));
+  label.hidden = !needsHelp;
+  const text = needsHelp ? tr('请保持屏幕开启', 'Keep the screen on') : '';
   if (label.textContent !== text) label.textContent = text;
 }
 function syncReceiveWakeLock() {

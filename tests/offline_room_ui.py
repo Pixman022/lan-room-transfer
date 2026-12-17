@@ -946,7 +946,17 @@ with sync_playwright() as playwright:
         assert save_link.evaluate("node => getComputedStyle(node).backgroundColor") == page.locator('.primary').first.evaluate("node => getComputedStyle(node).backgroundColor")
         clear_button = page.get_by_role('button', name='清理缓存', exact=True)
         assert clear_button.count() == 1
-        assert clear_button.evaluate("node => node.id === 'clear-download-cache'")
+        assert clear_button.evaluate("node => node.id === 'clear-download-cache' && node.previousElementSibling.id === 'incoming-requests'")
+        # One unobtrusive bottom-right control, outside the list scroll area.
+        assert clear_button.evaluate("""node => {
+            const list = node.previousElementSibling.getBoundingClientRect();
+            const button = node.getBoundingClientRect();
+            const panel = node.parentElement.getBoundingClientRect();
+            return button.top >= list.bottom - 1 && button.right <= panel.right &&
+                button.left >= list.left + list.width / 2;
+        }""")
+        assert clear_button.bounding_box()['height'] >= (44 if width <= 860 else 36)
+        assert page.locator('#receive-panel .section-heading #clear-download-cache').count() == 0
         assert page.locator('#incoming-requests').get_by_role('button', name='清理缓存', exact=True).count() == 0
         assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
         assert save_link.bounding_box()['height'] >= (44 if width <= 600 else 36)
