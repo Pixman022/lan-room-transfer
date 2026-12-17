@@ -39,8 +39,10 @@ let signalRecover = null;
 let signalKeepalivePending = null;
 let signalKeepaliveSequence = 0;
 let signalKeepaliveSentAt = null, signalLastAckAt = null;
+let signalKeepaliveSentMono = null, signalKeepaliveTickAt = null, signalKeepaliveRetry = null;
 const signalHealth = { sent: 0, acksReceived: 0, timeouts: 0, disconnects: 0, reconnectsScheduled: 0,
-  lastDisconnect: null, lastDisconnectDetail: null };
+  firstMisses: 0, retryProbes: 0, recoveredAfterMiss: 0, lastAckRttMs: null, maxAckRttMs: null,
+  maxWatchdogDelayMs: 0, lastDisconnect: null, lastDisconnectDetail: null };
 // This short, tab-local event order is safer than sharing full debug logs.
 // In particular, it distinguishes a new "created" room from "resumed" after
 // an idle disconnect without exposing room/session identifiers or IPs.
@@ -915,7 +917,9 @@ const receiveRateMeters = new WeakMap();
 let receiveRateTimer = null, receiveRateLabel = null;
 // Accepted bytes, checksum and the watchdog still update on every frame.
 // Bound only ordinary progress presentation; state transitions render immediately.
-const RECEIVE_PROGRESS_RENDER_MS = 100;
+// Progress is presentation-only; four updates per second are sufficient
+// for bytes/percentage and leave more main-thread time for RTC and heartbeat.
+const RECEIVE_PROGRESS_RENDER_MS = 250;
 let receiveProgressRenderTimer = null, lastReceiveRenderAt = -Infinity;
 function renderReceiveProgress(job) {
   const remaining = RECEIVE_PROGRESS_RENDER_MS - (performance.now() - lastReceiveRenderAt);
@@ -1268,31 +1272,53 @@ function stopSignalKeepalive() {
   signalKeepaliveTimer = null;
   signalKeepalivePending = null;
   signalKeepaliveSentAt = null;
+  signalKeepaliveSentMono = null;
+  signalKeepaliveTickAt = null;
+  signalKeepaliveRetry = null;
   signalLastAckAt = null;
 }
 // Browser JavaScript cannot observe native WebSocket ping/pong frames. An
 // application-level ack makes even a silent one-member room observable.
 function startSignalKeepalive(ws, onLost) {
   stopSignalKeepalive();
+  signalKeepaliveTickAt = performance.now();
   signalKeepaliveTimer = setInterval(() => {
     if (state.ws !== ws || state.leaving) return;
-    if (ws.readyState !== WebSocket.OPEN || signalKeepalivePending !== null) {
-      signalHealth.timeouts += 1;
-      signalHealth.lastDisconnect = 'keepalive-timeout';
-      trace('websocket.keepalive.timeout', { pending: signalKeepalivePending });
-      // Detach and schedule recovery NOW: close() on a black-holed network
-      // may not fire a browser close event until the TCP timeout.
-      onLost('keepalive-timeout');
+    const now = performance.now();
+    signalHealth.maxWatchdogDelayMs = Math.max(signalHealth.maxWatchdogDelayMs,
+      Math.round(Math.max(0, now - signalKeepaliveTickAt - SIGNAL_KEEPALIVE_MS)));
+    signalKeepaliveTickAt = now;
+    if (ws.readyState !== WebSocket.OPEN) {
+      onLost('socket-close');
       try { ws.close(); } catch { /* Already unusable. */ }
       return;
+    }
+    // A delayed timer must not shorten a newly sent probe's full response
+    // window. Keep the original connection and all existing P2P gates on
+    // the first miss; a second independent probe confirms a silent loss.
+    if (signalKeepalivePending !== null) {
+      if (now - signalKeepaliveSentMono < SIGNAL_KEEPALIVE_MS) return;
+      if (signalKeepaliveRetry !== null) {
+        signalHealth.timeouts += 1;
+        signalHealth.lastDisconnect = 'keepalive-timeout';
+        trace('websocket.keepalive.timeout', { pending: signalKeepalivePending, confirmed: true });
+        onLost('keepalive-timeout');
+        try { ws.close(); } catch { /* Already unusable. */ }
+        return;
+      }
+      signalHealth.firstMisses += 1;
+      signalKeepaliveRetry = { seq: signalKeepalivePending, sentMono: signalKeepaliveSentMono };
+      trace('websocket.keepalive.confirming', { pending: signalKeepalivePending });
     }
     const seq = ++signalKeepaliveSequence;
     try {
       ws.send(JSON.stringify({ type: 'keepalive', seq }));
       signalHealth.sent += 1;
+      if (signalKeepaliveRetry !== null) signalHealth.retryProbes += 1;
       signalKeepalivePending = seq;
       signalKeepaliveSentAt = Date.now();
-      trace('websocket.keepalive.sent', { seq });
+      signalKeepaliveSentMono = performance.now();
+      trace('websocket.keepalive.sent', { seq, retry: signalKeepaliveRetry !== null });
       renderDiagnostics();
     } catch (error) {
       signalHealth.timeouts += 1;
@@ -1362,10 +1388,10 @@ function connect(action) {
       clearTimeout(peer.receiveDrain?.timer);
       peer.pc.close();
     }
-    // WebSocket recovery rebuilds every WebRTC peer. Preserve unfinished
-    // receive *intent*, not old partial bytes or obsolete send permissions.
-    // The receiver may request the same file only after a fresh verified P2P
-    // channel reannounces its original offer and matching file metadata.
+    // Confirmed socket loss requires a fresh server generation. Keep
+    // receive intent and only eligible, digest-checked resume prefixes;
+    // never reuse old peers or obsolete send permissions. The first missed
+    // heartbeat never reaches this teardown path.
     suspendReceivesForSignalRecovery();
     state.offers.clear();
     if (!state.leaving && (wasJoined || action.code)) {
@@ -1420,13 +1446,23 @@ function connect(action) {
 async function handleServer(msg) {
   switch (msg.type) {
     case 'keepalive-ack':
-      if (signalKeepalivePending !== null && msg.seq === signalKeepalivePending &&
-          state.ws?.readyState === WebSocket.OPEN) {
+      if (signalKeepalivePending !== null && state.ws?.readyState === WebSocket.OPEN &&
+          (msg.seq === signalKeepalivePending || msg.seq === signalKeepaliveRetry?.seq)) {
+        // Either matching probe on this same socket confirms liveness. A
+        // late original ACK must not be discarded just because we retried.
+        const sentMono = msg.seq === signalKeepalivePending ? signalKeepaliveSentMono
+          : signalKeepaliveRetry.sentMono;
+        const rtt = Math.max(0, Math.round(performance.now() - sentMono));
+        signalHealth.lastAckRttMs = rtt;
+        signalHealth.maxAckRttMs = Math.max(signalHealth.maxAckRttMs ?? 0, rtt);
+        if (signalKeepaliveRetry !== null) signalHealth.recoveredAfterMiss += 1;
+        signalKeepaliveRetry = null;
         signalKeepalivePending = null;
         signalKeepaliveSentAt = null;
+        signalKeepaliveSentMono = null;
         signalLastAckAt = Date.now();
         signalHealth.acksReceived += 1;
-        trace('websocket.keepalive.ack', { seq: msg.seq });
+        trace('websocket.keepalive.ack', { seq: msg.seq, rttMs: rtt });
         renderDiagnostics();
       }
       break;
@@ -3928,6 +3964,11 @@ function diagnosticsSnapshot() {
     signalKeepalive: {
       sent: signalHealth.sent, acksReceived: signalHealth.acksReceived,
       timeouts: signalHealth.timeouts, pending: signalKeepalivePending !== null,
+      retryPending: signalKeepaliveRetry !== null,
+      firstMisses: signalHealth.firstMisses, retryProbes: signalHealth.retryProbes,
+      recoveredAfterMiss: signalHealth.recoveredAfterMiss,
+      lastAckRttMs: signalHealth.lastAckRttMs, maxAckRttMs: signalHealth.maxAckRttMs,
+      maxWatchdogDelayMs: signalHealth.maxWatchdogDelayMs,
       disconnects: signalHealth.disconnects, reconnectsScheduled: signalHealth.reconnectsScheduled,
       lastDisconnect: signalHealth.lastDisconnect,
       lastDisconnectDetail: signalHealth.lastDisconnectDetail,
@@ -4203,6 +4244,14 @@ function renderDiagnostics() {
   root.append(elem('p','diagnostic-line',current
     ? tr(`在线设备：${data.peerCount} 台 · 可直传：${direct} 台`, `Online: ${data.peerCount} · Ready: ${direct}`)
     : uiText('设备在线状态待确认')));
+  if (data.signalKeepalive.retryPending) {
+    root.append(elem('p','diagnostic-line',tr('正在二次确认信令连接；已验证直连不受影响。','Rechecking signaling; verified direct connections remain available.')));
+  }
+  if (data.signalKeepalive.firstMisses) {
+    root.append(elem('p','diagnostic-line',tr(
+      `心跳延迟：${data.signalKeepalive.firstMisses} 次 · 二次确认恢复：${data.signalKeepalive.recoveredAfterMiss} 次`,
+      `Delayed heartbeats: ${data.signalKeepalive.firstMisses} · Recovered on recheck: ${data.signalKeepalive.recoveredAfterMiss}`)));
+  }
   if (data.signalErrors || data.signalKeepalive.timeouts) {
     root.append(elem('p','diagnostic-line',tr(`连接异常：${data.signalErrors} 次 · 心跳超时：${data.signalKeepalive.timeouts} 次`, `Connection errors: ${data.signalErrors} · Timeouts: ${data.signalKeepalive.timeouts}`)));
   }
