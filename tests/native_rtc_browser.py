@@ -9,6 +9,8 @@ checks. A policy-blocked same-host run remains BLOCKED, not a LAN pass.
 import hashlib
 import json
 import os
+import statistics
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -256,9 +258,98 @@ window.__rtcResumeEvidence=name=>{
 """
 
 
+# Only the isolated CI browser receives these experimental send-buffer values.
+# The public app module, wire frame size, route checks and checksum are unchanged.
+BENCH_INSTRUMENT = """
+let rtcBenchActive=false,rtcBenchPeak=0,rtcBenchBytes=0,rtcBenchFrames=0;
+let rtcBenchWaitCount=0,rtcBenchWaitMs=0,rtcBenchReceiveName=null;
+let rtcBenchReceiveJob=null,rtcBenchStarted=null,rtcBenchFinished=null;
+window.__rtcBenchArmReceive=name=>{
+  rtcBenchReceiveName=name;
+  rtcBenchReceiveJob=rtcBenchStarted=rtcBenchFinished=null;
+};
+window.__rtcBenchReceiveResult=()=>{
+  if (!rtcBenchReceiveJob?.url || !Number.isFinite(rtcBenchStarted) ||
+      !Number.isFinite(rtcBenchFinished) || rtcBenchFinished<=rtcBenchStarted)
+    throw Error('benchmark completion timestamp unavailable');
+  const elapsed=rtcBenchFinished-rtcBenchStarted;
+  rtcBenchReceiveName=rtcBenchReceiveJob=rtcBenchStarted=rtcBenchFinished=null;
+  return elapsed;
+};
+window.__rtcBenchIdle=()=>{
+  const peer=[...state.peers.values()][0];
+  return !!peer?.ready && peer.channel instanceof RTCDataChannel &&
+    peer.channel.bufferedAmount===0 && peer.sending.size===0;
+};
+window.__rtcBenchConfigure=([high,low])=>{
+  if (!window.__rtcBenchIdle() || ![512,1024,2048].includes(high) || low!==high*0.75)
+    throw Error('invalid benchmark configuration or non-idle sender');
+  ORDINARY_SEND_BUFFER_MAX=high*1024;
+  ORDINARY_SEND_BUFFER_LOW=low*1024;
+  [...state.peers.values()][0].channel.bufferedAmountLowThreshold=ORDINARY_SEND_BUFFER_LOW;
+  rtcBenchPeak=rtcBenchBytes=rtcBenchFrames=rtcBenchWaitCount=rtcBenchWaitMs=0;
+  rtcBenchActive=true;
+};
+window.__rtcBenchResult=()=>{
+  rtcBenchActive=false;
+  return {peakBufferedBytes:rtcBenchPeak,bytesSent:rtcBenchBytes,framesSent:rtcBenchFrames,
+    bufferWaitCount:rtcBenchWaitCount,bufferWaitMs:Math.round(rtcBenchWaitMs*100)/100};
+};
+window.__rtcBenchRelease=name=>{
+  const job=state.jobs.find(j=>j.name===name);
+  if (!job?.url || !settledReceiveRecord(job)) throw Error('benchmark download not verified');
+  releaseDownloadCache(job);
+};
+"""
+
+
 def inject_observation(route):
     response = route.fetch()
-    route.fulfill(response=response, body=response.body().decode("utf-8") + INSTRUMENT + FAULT_INSTRUMENT)
+    source = response.body().decode("utf-8")
+    # Fail if the production constants or send call changed; never benchmark
+    # a silently different controller or substitute a mock RTC data channel.
+    substitutions = (
+        ("const ORDINARY_SEND_BUFFER_MAX = 512 * 1024;",
+         "let ORDINARY_SEND_BUFFER_MAX = 512 * 1024;"),
+        ("const ORDINARY_SEND_BUFFER_LOW = 384 * 1024;",
+         "let ORDINARY_SEND_BUFFER_LOW = 384 * 1024;"),
+        ("  state.jobs.push(job);\n  state.queue.push(job);\n  renderRoomFiles(); startNext();",
+         """  state.jobs.push(job);
+  state.queue.push(job);
+  if (rtcBenchReceiveName===job.name) {
+    rtcBenchReceiveJob=job; rtcBenchStarted=performance.now();
+  }
+  renderRoomFiles(); startNext();"""),
+        ("  job.status = status;\n  if (file) file.status = status === '校验通过，点击保存' ? 'complete' : 'failed';",
+         """  job.status = status;
+  if (rtcBenchReceiveJob===job && status==='校验通过，点击保存' && job.url)
+    rtcBenchFinished=performance.now();
+  if (file) file.status = status === '校验通过，点击保存' ? 'complete' : 'failed';"""),
+        ("      let bufferWaitDeadline = null;",
+         "      let bufferWaitDeadline = null, rtcBenchWaitStart = null;"),
+        ("      while (!stream && channel.bufferedAmount + length > ORDINARY_SEND_BUFFER_MAX && !token.cancelled) {",
+         """      while (!stream && channel.bufferedAmount + length > ORDINARY_SEND_BUFFER_MAX && !token.cancelled) {
+        if (rtcBenchActive && rtcBenchWaitStart===null) rtcBenchWaitStart=performance.now();"""),
+        ("      if (chunk.byteLength !== Math.min(CHUNK_SIZE, file.size - offset)) throw new Error('文件数据块大小不匹配');",
+         """      if (rtcBenchActive && rtcBenchWaitStart!==null) {
+        rtcBenchWaitCount++;
+        rtcBenchWaitMs+=performance.now()-rtcBenchWaitStart;
+      }
+      if (chunk.byteLength !== Math.min(CHUNK_SIZE, file.size - offset)) throw new Error('文件数据块大小不匹配');"""),
+        ("} else peer.channel.send(chunk);",
+         """} else {
+           peer.channel.send(chunk);
+           if (rtcBenchActive) {
+             rtcBenchPeak=Math.max(rtcBenchPeak,peer.channel.bufferedAmount);
+             rtcBenchBytes+=chunk.byteLength;
+             rtcBenchFrames+=1;
+           }
+         }"""),
+    )
+    for original, replacement in substitutions:
+        assert source.count(original) == 1, original
+        source = source.replace(original, replacement)
+    route.fulfill(response=response, body=source + INSTRUMENT + FAULT_INSTRUMENT + BENCH_INSTRUMENT)
 
 
 def stage_gated_receive(a, b, name, payload, extra_files=()):
@@ -290,6 +381,7 @@ def verify_ordinary_download(b, row, name, expected):
     saved = Path(info.value.path()).read_bytes()
     assert saved == expected
     assert hashlib.sha256(saved).digest() == hashlib.sha256(expected).digest()
+    info.value.delete()
 
 
 def heartbeat_fault_attempt(a, b):
@@ -363,6 +455,76 @@ def signal_close_attempt(a, b):
           json.dumps(queue_result, ensure_ascii=False))
 
 
+def ordinary_buffer_benchmark(a, b):
+    """Measure 33/64/100 MiB, interleaved repeats, on one verified native channel."""
+    configs = [(512, 384), (1024, 768), (2048, 1536)]
+    with tempfile.TemporaryDirectory(prefix="samewave-rtc-bench-") as directory:
+        for size_mib in (33, 64, 100):
+            # Use real local file paths; Playwright in-memory upload payloads
+            # are limited in size. No network or public service upload.
+            size = size_mib * 1024 * 1024 + 19
+            name = f"native-ordinary-buffer-{size_mib}MiB.bin"
+            payload = b"S" * (size - 1) + b"{"
+            digest = hashlib.sha256(payload).hexdigest()
+            fixture = Path(directory) / name
+            fixture.write_bytes(payload)
+            a.locator("#send-files").set_input_files(str(fixture))
+            row = b.locator("#incoming-requests .file-row").filter(has_text=name)
+            receive = row.get_by_role("button", name="接收", exact=True)
+            receive.wait_for(timeout=15000)
+            samples = {high: [] for high, _ in configs}
+            # Rotate order to reduce systematic warm-up, cache and GC effects.
+            for repetition in range(3):
+                for high, low in configs[repetition:] + configs[:repetition]:
+                    a.wait_for_function("() => window.__rtcBenchIdle()", timeout=15000)
+                    before = [page.evaluate("window.__rtcEvidence()") for page in (a, b)]
+                    assert all(e["signal"] and e["peers"][0]["ready"] and
+                               e["peers"][0]["verified"] and e["peers"][0]["native"] for e in before), before
+                    a.evaluate("config => window.__rtcBenchConfigure(config)", [high, low])
+                    b.evaluate("name => window.__rtcBenchArmReceive(name)", name)
+                    started = time.monotonic_ns()
+                    receive.click(timeout=15000)
+                    row.locator("a.download-link").wait_for(state="visible", timeout=90000)
+                    ui_observed_ms = (time.monotonic_ns() - started) / 1_000_000
+                    # Use the actual app queue insertion and verified finish
+                    # on the receiver, not locator polling / click latency.
+                    elapsed_ms = b.evaluate("window.__rtcBenchReceiveResult()")
+                    counters = a.evaluate("window.__rtcBenchResult()")
+                    assert counters["bytesSent"] == size, counters
+                    assert counters["framesSent"] == (size + 16383) // 16384, counters
+                    assert 0 < counters["peakBufferedBytes"] <= high * 1024, counters
+                    verify_ordinary_download(b, row, name, payload)
+                    after = [page.evaluate("window.__rtcEvidence()") for page in (a, b)]
+                    assert all(e["signal"] and e["peers"][0]["ready"] and
+                               e["peers"][0]["verified"] and e["peers"][0]["native"] for e in after), after
+                    sample = {
+                        "highKiB": high, "lowKiB": low, "repetition": repetition + 1,
+                        "sizeMiB": size_mib, "bytes": size, "sha256": digest,
+                        "requestToVerifiedMs": round(elapsed_ms, 2),
+                        "uiObservedMs": round(ui_observed_ms, 2),
+                        "MiBps": round(size / (1024 * 1024) / (elapsed_ms / 1000), 3),
+                        **counters, "routeCodes": [e["peers"][0]["route"] for e in after],
+                        "scope": "same-host native ordinary app RTC; not physical LAN performance",
+                    }
+                    samples[high].append(sample)
+                    print("ORDINARY_RTC_BUFFER_SAMPLE", json.dumps(sample), flush=True)
+                    b.evaluate("name => window.__rtcBenchRelease(name)", name)
+                    receive.wait_for(timeout=15000)
+            print("ORDINARY_RTC_BUFFER_SUMMARY", json.dumps([
+                {"sizeMiB": size_mib, "highKiB": high, "lowKiB": low,
+                 "repetitions": len(samples[high]),
+                 "medianMiBps": round(statistics.median(s["MiBps"] for s in samples[high]), 3),
+                 "minMiBps": min(s["MiBps"] for s in samples[high]),
+                 "maxMiBps": max(s["MiBps"] for s in samples[high]),
+                 "peakBufferedBytes": max(s["peakBufferedBytes"] for s in samples[high]),
+                 "medianBufferWaitMs": statistics.median(s["bufferWaitMs"] for s in samples[high]),
+                 "totalBufferWaits": sum(s["bufferWaitCount"] for s in samples[high])}
+                for high, low in configs
+            ]), flush=True)
+            a.wait_for_function("() => window.__rtcBenchIdle()", timeout=15000)
+    # Restore the production limits after the test.
+    a.evaluate("window.__rtcBenchConfigure([512,384]); window.__rtcBenchResult()")
+
 def app_attempt(browser):
     contexts = [browser.new_context(accept_downloads=True) for _ in range(2)]
     pages = []
@@ -430,6 +592,7 @@ def app_attempt(browser):
         assert Path(info.value.path()).read_bytes() == b"native normal"
         heartbeat_fault_attempt(a, b)
         signal_close_attempt(a, b)
+        ordinary_buffer_benchmark(a, b)
         assert not errors, errors
         print("PASS: actual app signalling, verified native RTC, streamed OPFS commit and normal download", json.dumps(result))
         return "passed"
