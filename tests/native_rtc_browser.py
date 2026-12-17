@@ -326,6 +326,19 @@ window.__rtcBenchRelease=name=>{
 def inject_observation(route):
     response = route.fetch()
     source = response.body().decode("utf-8")
+
+    # Scope the finish observer to the status transition, independent of
+    # any diagnostics or UI bookkeeping next to that assignment.
+    finish_start = source.index("\nfunction finishJob(status) {\n")
+    finish_end = source.index("\nfunction failActive(reason)", finish_start)
+    finish = source[finish_start:finish_end]
+    status_assignment = "  job.status = status;\n"
+    assert finish.count(status_assignment) == 1, "finishJob status assignment changed"
+    finish = finish.replace(status_assignment, status_assignment +
+        """  if (rtcBenchReceiveJob===job && status==='校验通过，点击保存' && job.url)
+    rtcBenchFinished=performance.now();
+""")
+    source = source[:finish_start] + finish + source[finish_end:]
     # Fail if the production constants or send call changed; never benchmark
     # a silently different controller or substitute a mock RTC data channel.
     substitutions = (
@@ -340,11 +353,6 @@ def inject_observation(route):
     rtcBenchReceiveJob=job; rtcBenchStarted=performance.now();
   }
   renderRoomFiles(); startNext();"""),
-        ("  job.status = status;\n  if (file) file.status = status === '校验通过，点击保存' ? 'complete' : 'failed';",
-         """  job.status = status;
-  if (rtcBenchReceiveJob===job && status==='校验通过，点击保存' && job.url)
-    rtcBenchFinished=performance.now();
-  if (file) file.status = status === '校验通过，点击保存' ? 'complete' : 'failed';"""),
         ("      let bufferWaitDeadline = null;",
          "      let bufferWaitDeadline = null, rtcBenchWaitStart = null;"),
         ("      while (!stream && channel.bufferedAmount + length > ORDINARY_SEND_BUFFER_MAX && !token.cancelled) {",
