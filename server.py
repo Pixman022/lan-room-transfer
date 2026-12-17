@@ -222,6 +222,40 @@ async def task_context(app):
     await asyncio.gather(task, return_exceptions=True)
 
 
+def log_socket_close(ws, replaced, last_ack_at):
+    """One privacy-reduced event per admitted socket that reaches teardown.
+
+    A timeout exception is not proof of why the client stopped responding.
+    Never log exception text, close reason, credentials, addresses or IDs.
+    """
+    code = ws.close_code
+    error = ws.exception()
+    if replaced or code == 4001:
+        cause = "session-replaced"
+    elif isinstance(error, (asyncio.TimeoutError, TimeoutError)):
+        cause = "transport-timeout"
+    elif code == 1008:
+        cause = "policy-close"
+    elif error is not None:
+        cause = "transport-error"
+    elif code in (1000, 1001):
+        cause = "normal-close"
+    elif code in (None, 1006):
+        cause = "abnormal-close"
+    else:
+        cause = "other-close"
+    event = {
+        "event": "signal-socket-close",
+        "cause": cause,
+        "closeCode": code if code in (None, 1000, 1001, 1002, 1003, 1005, 1006,
+                                      1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015, 4001)
+                     else "other",
+        "secondsSinceAckSent": (None if last_ack_at is None
+                                else max(0, round(time.monotonic() - last_ack_at))),
+    }
+    print(json.dumps(event, separators=(",", ":")), flush=True)
+
+
 async def ws_handler(request):
     origin = request.headers.get("Origin")
     expected = request.app["origin"] or f"{request.scheme}://{request.host}"
@@ -248,6 +282,7 @@ async def ws_handler(request):
         lambda: asyncio.create_task(ws.close(code=1008, message=b"Room entry timeout")))
     room = None
     member = None
+    last_ack_at = None
     connection_traffic = deque()
 
     async for msg in ws:
@@ -329,7 +364,8 @@ async def ws_handler(request):
                 if (set(data) != {"type", "seq"} or type(seq) is not int or
                         not 1 <= seq <= 2147483647):
                     raise ValueError("心跳消息格式无效")
-                await send(ws, {"type": "keepalive-ack", "seq": seq})
+                if await send(ws, {"type": "keepalive-ack", "seq": seq}):
+                    last_ack_at = time.monotonic()
             elif kind == "rename":
                 if not room or not member:
                     raise ValueError("尚未加入房间")
@@ -399,6 +435,8 @@ async def ws_handler(request):
             await send(ws, {"type": "error", "message": str(exc)})
 
     entry_timeout.cancel()
+    if room and member:
+        log_socket_close(ws, member.ws is not ws, last_ack_at)
     if room and member and member.ws is ws:
         # An old socket replaced during resume must not announce that the
         # newly resumed incarnation is offline.
