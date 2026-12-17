@@ -254,14 +254,19 @@ def inject_observation(route):
     route.fulfill(response=response, body=response.body().decode("utf-8") + INSTRUMENT + FAULT_INSTRUMENT)
 
 
-def stage_gated_receive(a, b, name, payload):
+def stage_gated_receive(a, b, name, payload, extra_files=()):
     a.locator("#send-files").set_input_files([
-        {"name": name, "mimeType": "application/octet-stream", "buffer": payload},
+        {"name": filename, "mimeType": "application/octet-stream", "buffer": data}
+        for filename, data in [(name, payload), *extra_files]
     ])
     a.locator("#sent-files").get_by_text(name, exact=True).wait_for(timeout=8000)
     a.evaluate("(name) => window.__rtcGateSource(name)", name)
     row = b.locator("#incoming-requests .file-row").filter(has_text=name)
-    row.get_by_role("button", name="接收", exact=True).click(timeout=8000)
+    if extra_files:
+        b.locator("#incoming-requests").get_by_role(
+            "button", name=f"接收全部 ({1 + len(extra_files)})", exact=True).click(timeout=8000)
+    else:
+        row.get_by_role("button", name="接收", exact=True).click(timeout=8000)
     a.wait_for_function("() => window.__rtcSourceHeld()", timeout=8000)
     b.wait_for_function("""() => {
         const e=window.__rtcReceiveEvidence();
@@ -323,7 +328,10 @@ def signal_close_attempt(a, b):
     # only after the same catalog reappears on a newly verified native channel.
     name = "native-verified-resume.bin"
     payload = b"R" * (1024 * 1024 + 18) + b"?"
-    row, pinned = stage_gated_receive(a, b, name, payload)
+    extra = [(f"native-queued-{i}.bin", bytes([i]) * (32768 * i + 1)) for i in range(1, 5)]
+    row, pinned = stage_gated_receive(a, b, name, payload, extra)
+    names = [name, *[filename for filename, _ in extra]]
+    assert b.evaluate("""names => state.queue.filter(j => names.includes(j.name)).length""", names) == 4
     try:
         b.evaluate("window.__rtcCloseSignal()")
         b.wait_for_function("""() => window.__rtcReceiveEvidence().disconnects >
@@ -336,8 +344,22 @@ def signal_close_attempt(a, b):
                                      "verified", "saved")), evidence
     assert evidence["resumedBytes"] == pinned["received"] and evidence["resumeCount"] == 1, evidence
     assert evidence["disconnects"] == pinned["disconnects"] + 1, evidence
+    for filename, data in extra:
+        queued_row = b.locator("#incoming-requests .file-row").filter(has_text=filename)
+        verify_ordinary_download(b, queued_row, filename, data)
+    queue_result = b.evaluate("""names => {
+        const jobs=state.jobs.filter(j => names.includes(j.name));
+        return {total:jobs.length,unique:new Set(jobs.map(j=>j.name)).size,
+            verified:jobs.filter(j=>!!j.url && j.received===j.size).length,
+            remaining:state.queue.filter(j=>names.includes(j.name)).length,
+            active:names.includes(state.active?.name),disconnects:diagnosticsSnapshot().signalKeepalive.disconnects};
+    }""", names)
+    assert queue_result == {"total":5,"unique":5,"verified":5,"remaining":0,
+                            "active":False,"disconnects":pinned["disconnects"]+1}, queue_result
     print("PASS: actual WebSocket close rebuilt verified RTC and resumed from hash-verified prefix",
           json.dumps(evidence, ensure_ascii=False))
+    print("PASS: five-file Receive All queue survived actual socket closure with five verified downloads",
+          json.dumps(queue_result, ensure_ascii=False))
 
 
 def app_attempt(browser):
