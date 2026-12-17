@@ -173,7 +173,13 @@ window.__streamMirrorSetup=async()=>{
                       "openOptions": {"keepExistingData": False, "mode": "exclusive"},
                       "streamSaved": True, "chunks": 0, "url": None, "active": False}, actual
     assert qa.locator("#incoming-requests a.download-link").count() == 0
-    qa.get_by_role("button", name="清除记录", exact=True).click()
+    # Streamed saves have no Blob URL; the same panel action must still
+    # expose record cleanup without a per-file button.
+    assert qa.locator("#incoming-requests").get_by_role("button", name="清除记录", exact=True).count() == 0
+    assert qa.locator("#incoming-requests").get_by_role("button", name="清理缓存", exact=True).count() == 0
+    clear_cache = qa.locator("#clear-download-cache")
+    assert clear_cache.is_visible()
+    clear_cache.click()
     qa.locator("#action-confirm-accept").click()
     qa.locator("#incoming-requests .job-row").wait_for(state="detached")
     assert qa.locator("#incoming-requests .job-row").count() == 0

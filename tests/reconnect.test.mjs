@@ -3574,7 +3574,7 @@ test('explicit cache release drops only a completed download and restores receiv
   assert.equal(t.state.queue[0].fileId,'f');
 });
 
-test('one confirmed cache action clears completed files only and preserves active and queued jobs', async () => {
+test('one confirmed cache action clears completed caches and terminal records; preserves active and queued jobs', async () => {
   const t=harness();
   const makeJob=(fileId,status,url=null)=>({peerId:'p',offerId:'o',fileId,name:fileId+'.bin',
     size:5,received:url?5:1,blob:url?new Blob(['hello']):null,url,
@@ -3594,13 +3594,31 @@ test('one confirmed cache action clears completed files only and preserves activ
   assert.deepEqual(t.revokedUrls,['blob:first','blob:second']);
   assert.equal(first.blob,null);
   assert.equal(second.blob,null);
-  assert.equal(t.state.jobs.length,4);
+  assert.equal(t.state.jobs.length,3);
   assert.equal(t.state.active,active);
   assert.equal(active.chunks.length,1);
   assert.equal(t.state.queue[0],queued);
   assert.equal(recovering.recovering,true);
-  assert.ok(t.state.jobs.includes(failed));
+  assert.ok(!t.state.jobs.includes(failed));
   assert.equal(t.elements.get('clear-download-cache').hidden,true);
+});
+
+test('panel cache action is visible for terminal records alone and ignores later completions', async () => {
+  const t=harness();
+  const failed={peerId:'p',offerId:'o',fileId:'f',name:'failed.bin',size:5,
+    received:0,status:'失败：连接断开',url:null,chunks:[]};
+  t.state.jobs.push(failed);
+  t.run("state.code='5832'; renderRoomFiles(); confirmAction=()=>new Promise(resolve=>window.confirmClear=resolve)");
+  assert.equal(t.elements.get('clear-download-cache').hidden,false);
+  const clearing=t.run('confirmClearDownloadCaches()');
+  const later={peerId:'p',offerId:'o',fileId:'later',name:'later.bin',size:5,
+    received:5,status:'校验通过，点击保存',url:'blob:later',chunks:[]};
+  t.state.jobs.push(later);
+  t.run('window.confirmClear(true)');
+  await clearing;
+  assert.equal(t.state.jobs.length,1);
+  assert.equal(t.state.jobs[0],later);
+  assert.deepEqual(t.revokedUrls,[]);
 });
 
 test('mirror release delegates to owner; release handoff is authoritative before takeover snapshot', () => {
