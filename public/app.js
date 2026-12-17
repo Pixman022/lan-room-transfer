@@ -3070,16 +3070,21 @@ function beginReceiveDrain(peer) {
   };
   attempt();
 }
+function expirePeerRecovery(job) {
+  clearTimeout(job.handoffRetryTimer);
+  job.handoffRetryTimer = null;
+  job.recovering = false;
+  discardReceivePrefix(job);
+  job.received = 0;
+  job.status = '失败：连接恢复超时，请手动重试';
+}
 function armPeerRecoveryWait(job) {
   job.peerRecoveryUntil ??= Date.now() + PEER_RECEIVE_RECOVERY_MS;
   clearTimeout(job.handoffRetryTimer);
   job.handoffRetryTimer = setTimeout(() => {
     job.handoffRetryTimer = null;
     if (!job.recovering || job.cancelled || job.url || !state.jobs.includes(job)) return;
-    job.recovering = false;
-    discardReceivePrefix(job);
-    job.received = 0;
-    job.status = '失败：连接恢复超时，请手动重试';
+    expirePeerRecovery(job);
     renderRoomFiles();
   }, Math.max(0, job.peerRecoveryUntil - Date.now()));
 }
@@ -3151,7 +3156,11 @@ function suspendReceivesForSignalRecovery(onlyPeer = null, closing = false) {
     const matchable = typeof job.offerId === 'string' &&
       typeof job.fileId === 'string' && typeof job.name === 'string' &&
       Number.isSafeInteger(job.size) && job.size >= 0;
-    if ((onlyPeer || retain) && !job.recovering) job.peerRecoveryCount = (job.peerRecoveryCount || 0) + 1;
+    // Count an interrupted active attempt even when a signaling failure
+    // happened before the first resumable byte. An untouched queued job
+    // does not consume a new attempt solely because the socket was lost.
+    if ((onlyPeer || active === job || retain) && !job.recovering)
+      job.peerRecoveryCount = (job.peerRecoveryCount || 0) + 1;
     const exhausted = (job.peerRecoveryCount || 0) > PEER_RECEIVE_RECOVERY_MAX;
     job.recovering = matchable && !exhausted;
     if (!retain || !job.recovering) {
@@ -3160,7 +3169,10 @@ function suspendReceivesForSignalRecovery(onlyPeer = null, closing = false) {
     }
     job.status = exhausted ? '失败：连接多次中断，请手动重试'
       : matchable ? retain ? '等待连接恢复后继续接收' : '等待连接恢复后重新接收' : '失败：连接已中断';
-    if (job.recovering && job.peerRecoveryCount) armPeerRecoveryWait(job);
+    // Every suspended receive needs a bounded wait for its original
+    // source, including zero-byte prefixes and still-queued jobs. Repeated
+    // reconnect attempts while waiting must not extend that deadline.
+    if (job.recovering) armPeerRecoveryWait(job);
   }
   if (matches(active)) state.active = null;
   state.queue = state.queue.filter(job => !matches(job));
@@ -3175,7 +3187,7 @@ function suspendReceivesForSignalRecovery(onlyPeer = null, closing = false) {
 function restartHandoffReceives(offer) {
   const peer = state.peers.get(offer.peerId);
   if (!peer?.ready || peer.receiveDrain) return;
-  let restored = 0;
+  let restored = 0, expired = 0;
   for (const job of state.jobs) {
     if (!job.recovering || job.cancelled || job.url ||
         job.offerId !== offer.offerId) continue;
@@ -3185,6 +3197,14 @@ function restartHandoffReceives(offer) {
       item.name === job.name && item.size === job.size);
     if (!file || file.status !== 'pending') continue;
     job.peerId = offer.peerId;
+    // A foregrounded browser can dispatch catalog replay before a delayed
+    // recovery timer. Do not auto-request after the original wait expired.
+    if (job.peerRecoveryUntil != null && Date.now() >= job.peerRecoveryUntil) {
+      expirePeerRecovery(job);
+      file.status = 'failed';
+      expired += 1;
+      continue;
+    }
     const retain = canRetainReceivePrefix(job);
     if (!retain || offer.resumeVersion !== RESUME_VERSION) {
       discardReceivePrefix(job);
@@ -3209,7 +3229,7 @@ function restartHandoffReceives(offer) {
     notify(`连接已恢复，正在重新接收 ${restored} 个未完成文件`);
     renderRoomFiles();
     startNext();
-  }
+  } else if (expired) renderRoomFiles();
 }
 function acceptFile(offer, file) {
   if (state.jobs.some(job => job.streamMode && job.peerId === offer.peerId &&
