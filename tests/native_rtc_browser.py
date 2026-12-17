@@ -286,6 +286,13 @@ window.__rtcBatchReceiver = names => ({
       resumedBytes:outcome.resumedBytes};
   })
 });
+window.__rtcQueueEvidence=names=>{
+  const jobs=state.jobs.filter(j=>names.includes(j.name));
+  return {total:jobs.length,unique:new Set(jobs.map(j=>j.name)).size,
+    verified:jobs.filter(j=>!!j.url && j.received===j.size).length,
+    remaining:state.queue.filter(j=>names.includes(j.name)).length,
+    active:names.includes(state.active?.name),disconnects:diagnosticsSnapshot().signalKeepalive.disconnects};
+};
 window.__rtcResumeEvidence=name=>{
   const job=state.jobs.find(j=>j.name===name);
   const peer=job && state.peers.get(job.peerId);
@@ -350,6 +357,19 @@ window.__rtcBenchRelease=name=>{
 def inject_observation(route):
     response = route.fetch()
     source = response.body().decode("utf-8")
+
+    # Scope the finish observer to the status transition, independent of
+    # any diagnostics or UI bookkeeping next to that assignment.
+    finish_start = source.index("\nfunction finishJob(status) {\n")
+    finish_end = source.index("\nfunction failActive(reason)", finish_start)
+    finish = source[finish_start:finish_end]
+    status_assignment = "  job.status = status;\n"
+    assert finish.count(status_assignment) == 1, "finishJob status assignment changed"
+    finish = finish.replace(status_assignment, status_assignment +
+        """  if (rtcBenchReceiveJob===job && status==='校验通过，点击保存' && job.url)
+    rtcBenchFinished=performance.now();
+""")
+    source = source[:finish_start] + finish + source[finish_end:]
     # Fail if the production constants or send call changed; never benchmark
     # a silently different controller or substitute a mock RTC data channel.
     substitutions = (
@@ -366,11 +386,6 @@ def inject_observation(route):
     rtcBenchReceiveJob=job; rtcBenchStarted=performance.now();
   }
   renderRoomFiles(); startNext();"""),
-        ("  job.status = status;\n  if (file) file.status = status === '校验通过，点击保存' ? 'complete' : 'failed';",
-         """  job.status = status;
-  if (rtcBenchReceiveJob===job && status==='校验通过，点击保存' && job.url)
-    rtcBenchFinished=performance.now();
-  if (file) file.status = status === '校验通过，点击保存' ? 'complete' : 'failed';"""),
         ("      let bufferWaitDeadline = null;",
          "      let bufferWaitDeadline = null, rtcBenchWaitStart = null;"),
         ("      while (!stream && channel.bufferedAmount + length > ORDINARY_SEND_BUFFER_MAX && !token.cancelled) {",
@@ -502,6 +517,40 @@ def publish_batch(case, evidence, downloads, **details):
 
 
 def signal_close_attempt(a, b):
+    # A real browser WebSocket close is different from one missed heartbeat.
+    # The old authorization must be revoked, then an ordinary receive resumes
+    # only after the same catalog reappears on a newly verified native channel.
+    name = "native-verified-resume.bin"
+    payload = b"R" * (1024 * 1024 + 18) + b"?"
+    extra = [(f"native-queued-{i}.bin", bytes([i]) * (32768 * i + 1)) for i in range(1, 5)]
+    row, pinned = stage_gated_receive(a, b, name, payload, extra)
+    names = [name, *[filename for filename, _ in extra]]
+    assert b.evaluate("names => window.__rtcQueueEvidence(names).remaining", names) == 4
+    try:
+        b.evaluate("window.__rtcCloseSignal()")
+        b.wait_for_function("""() => window.__rtcReceiveEvidence().disconnects >
+            """ + str(pinned["disconnects"]), timeout=8000)
+    finally:
+        a.evaluate("window.__rtcReleaseSource()")
+    verify_ordinary_download(b, row, name, payload)
+    evidence = b.evaluate("(name) => window.__rtcResumeEvidence(name)", name)
+    assert all(evidence[k] for k in ("sameJob", "newSocket", "newPeer", "native",
+                                     "verified", "saved")), evidence
+    assert evidence["resumedBytes"] == pinned["received"] and evidence["resumeCount"] == 1, evidence
+    assert evidence["disconnects"] == pinned["disconnects"] + 1, evidence
+    for filename, data in extra:
+        queued_row = b.locator("#incoming-requests .file-row").filter(has_text=filename)
+        verify_ordinary_download(b, queued_row, filename, data)
+    queue_result = b.evaluate("names => window.__rtcQueueEvidence(names)", names)
+    assert queue_result == {"total":5,"unique":5,"verified":5,"remaining":0,
+                            "active":False,"disconnects":pinned["disconnects"]+1}, queue_result
+    print("PASS: actual WebSocket close rebuilt verified RTC and resumed from hash-verified prefix",
+          json.dumps(evidence, ensure_ascii=False))
+    print("PASS: five-file Receive All queue survived actual socket closure with five verified downloads",
+          json.dumps(queue_result, ensure_ascii=False))
+
+
+def short_offline_batch_attempt(a, b):
     # R10: the receiver's browser networking is disabled for 10 seconds
     # and its native WebSocket is explicitly closed. This does not simulate
     # an OS/Wi-Fi radio or claim that Chromium also stops all RTC traffic.
@@ -744,6 +793,7 @@ def app_attempt(browser):
         assert Path(info.value.path()).read_bytes() == b"native normal"
         heartbeat_fault_attempt(a, b)
         signal_close_attempt(a, b)
+        short_offline_batch_attempt(a, b)
         repeated_signal_close_attempt(a, b)
         receive_stall_attempt(a, b)
         ordinary_buffer_benchmark(a, b)

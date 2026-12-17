@@ -68,6 +68,10 @@ function rememberClosedTransfer(peer, cause) {
     pathRechecksFailed: events['route-check-failed'] || 0,
     lastFailedPath: peer.lastFailedPath || null,
     binaryIgnored: events['binary-ignored'] || 0,
+    ...(events['file-drain-ack:received'] ? {
+      drainAcksReceived: events['file-drain-ack:received'],
+      drainAckDisposition: drainAckDispositionSnapshot(peer),
+    } : {}),
   });
   if (closedTransferHistory.length > 6) closedTransferHistory.shift();
 }
@@ -1132,6 +1136,22 @@ function countTransfer(peer, event) {
   peer.transferEvents[event] = (peer.transferEvents[event] || 0) + 1;
   peer.lastTransferEvent = event;
 }
+// Separate classified outcomes from the raw packet counter and lastEvent.
+// Keep only bounded, fixed categories; never retain the ACK nonce here.
+function noteDrainAckDisposition(peer, key) {
+  const counts = peer.drainAckDisposition ??= {};
+  counts[key] = Math.min(65535, (counts[key] || 0) + 1);
+}
+function drainAckDispositionSnapshot(peer) {
+  const counts = peer.drainAckDisposition;
+  return {
+    accepted: counts?.accepted || 0,
+    notReady: counts?.notReady || 0,
+    staleOrMismatched: counts?.staleOrMismatched || 0,
+    deadlineExpired: counts?.deadlineExpired || 0,
+    noActiveDrain: counts?.noActiveDrain || 0,
+  };
+}
 function sendPeer(peer, control) {
   if (!peer?.ready || peer.channel?.readyState !== 'open') {
     if (TRANSFER_CONTROLS.has(control.kind)) countTransfer(peer, 'send-unavailable');
@@ -1506,6 +1526,7 @@ async function handleServer(msg) {
           discardReceivePrefix(job);
           job.received = 0;
           job.status = '失败：原配对已结束，请重新选择接收';
+          noteRecoveryTerminal(job);
         }
       }
       stopReconnect();
@@ -1951,9 +1972,13 @@ async function restorePeerAfterTransientDisconnect(peer) {
       return;
     }
     peer.ready = true;
+    noteRecoveryPeerReady(peer);
     peer.readyPathRechecks = 0;
     peer.reason = '文件直连就绪';
     clearTimeout(peer.connectTimer);
+    // An authorized drain ACK may have been stranded when the old send
+    // finished while this endpoint was temporarily not ready.
+    finishSendDrain(peer);
     // Metadata is safe to replay on a freshly re-verified P2P connection.
     // Recipients deduplicate by offerId; refresh requests are sequenced.
     peer.syncedOffers.clear();
@@ -1995,6 +2020,7 @@ async function verifyPeerPath(peer) {
     peer.reason = peer.ready ? '文件直连就绪' : '文件通道已打开，等待对端完成安全路径验证';
     if (peer.ready) {
       peer.readyAt ??= Date.now();
+      noteRecoveryPeerReady(peer);
       clearTimeout(peer.connectTimer);
     }
     syncSharedOffers(peer);
@@ -2136,6 +2162,7 @@ async function receiveChannel(peer, data) {
       void reannounceVerifiedReady(peer, false);
     }
     if (peer.ready) {
+      noteRecoveryPeerReady(peer);
       peer.reason = '文件直连就绪';
       clearTimeout(peer.connectTimer);
     }
@@ -2145,7 +2172,11 @@ async function receiveChannel(peer, data) {
     return;
   }
   if (!peer.ready) {
-    if (msg.kind === 'file-list') countTransfer(peer, 'catalog-ignored-unready');
+    if (msg.kind === 'file-list') {
+      countTransfer(peer, 'catalog-ignored-unready');
+      noteRecoveryCatalogBlocked(peer, msg, 'peer-unready');
+    }
+    if (msg.kind === 'file-drain-ack') noteDrainAckDisposition(peer, 'notReady');
     if (TRANSFER_CONTROLS.has(msg.kind)) countTransfer(peer, 'control-ignored-unready');
     return;
   }
@@ -2192,19 +2223,34 @@ async function receiveChannel(peer, data) {
     finishSendDrain(peer);
   } else if (msg.kind === 'file-drain-ack') {
     const drain = peer.receiveDrain;
-    if (!drain || drain.failed || !drain.nonce || msg.nonce !== drain.nonce) return;
+    if (!drain || drain.failed || !drain.nonce || msg.nonce !== drain.nonce) {
+      noteDrainAckDisposition(peer, !drain ? 'noActiveDrain'
+        : drain.deadlineExpired && drain.nonce && msg.nonce === drain.nonce
+          ? 'deadlineExpired' : 'staleOrMismatched');
+      return;
+    }
+    noteDrainAckDisposition(peer, 'accepted');
     clearTimeout(drain.timer);
     peer.receiveDrain = null;
     requestSharedOffers(peer, true);
   } else if (msg.kind === 'file-list') {
-    if (peer.receiveDrain) return;
+    if (peer.receiveDrain) {
+      noteRecoveryCatalogBlocked(peer, msg, 'drain-pending');
+      return;
+    }
     if (typeof msg.offerId !== 'string' || !Array.isArray(msg.files) || msg.files.length > MAX_FILES ||
         msg.files.some(f => !f || typeof f !== 'object' || Array.isArray(f) ||
           typeof f.id !== 'string' || typeof f.name !== 'string' ||
           f.name.length > 255 || !Number.isSafeInteger(f.size) || f.size < 0) ||
-        new Set(msg.files.map(f => f.id)).size !== msg.files.length) return;
+        new Set(msg.files.map(f => f.id)).size !== msg.files.length) {
+      noteRecoveryCatalogBlocked(peer, msg, 'invalid-catalog');
+      return;
+    }
     const key = `${peer.id}:${msg.offerId}`;
-    if (state.offers.has(key)) return;
+    if (state.offers.has(key)) {
+      noteRecoveryCatalogBlocked(peer, msg, 'duplicate-catalog');
+      return;
+    }
     const offer = { peerId: peer.id, offerId: msg.offerId,
       resumeVersion: msg.resumeVersion === RESUME_VERSION && peer.channel?.ordered !== false ? RESUME_VERSION : 0,
       files: msg.files.map(f => ({ id: f.id, name: f.name, size: f.size, status: 'pending' })) };
@@ -2220,6 +2266,7 @@ async function receiveChannel(peer, data) {
         file.status = 'failed';
     }
     state.offers.set(key, offer);
+    noteRecoveryCatalog(offer);
     renderRoomFiles();
     notify(`${peerDisplayName(peer)} 分享了 ${msg.files.length} 个文件`);
     // Only the original matching catalog on a verified, drained/new
@@ -3049,6 +3096,7 @@ function beginReceiveDrain(peer) {
         drain.nonce !== nonce || !peer.ready) return;
     if (drain.tries >= RECEIVE_DRAIN_MAX) {
       drain.failed = true;
+      drain.deadlineExpired = true;
       drain.timer = null;
       for (const job of state.jobs) {
         if (job.peerId !== peer.id || !job.recovering) continue;
@@ -3058,6 +3106,7 @@ function beginReceiveDrain(peer) {
         discardReceivePrefix(job);
         job.received = 0;
         job.status = '失败：旧传输未确认结束，请重新配对';
+        noteRecoveryTerminal(job);
       }
       renderRoomFiles();
       return;
@@ -3068,6 +3117,74 @@ function beginReceiveDrain(peer) {
   };
   attempt();
 }
+// Ordinary, local diagnostics only. Keep one fixed-size trace per receive
+// job, out of handoff/wire payloads. Export coarse elapsed time, never clocks,
+// identities, file metadata, hashes or exception/candidate text.
+const receiveRecoveryEvidence = new WeakMap();
+function recoveryElapsedMs(trace) {
+  return Math.min(300000, Math.floor(Math.max(0, performance.now() - trace.started) / 100) * 100);
+}
+function noteRecoveryPeerReady(peer) {
+  for (const job of state.jobs) {
+    const trace = receiveRecoveryEvidence.get(job);
+    if (job.peerId === peer.id && trace &&
+        (!trace.terminal || trace.terminal.reason === 'recovery-timeout')) {
+      trace.readyMs ??= recoveryElapsedMs(trace);
+    }
+  }
+}
+function noteRecoveryBlocked(job, reason) {
+  const trace = receiveRecoveryEvidence.get(job);
+  if (trace && !trace.terminal) trace.lastBlocked = { reason, elapsedMs: recoveryElapsedMs(trace) };
+}
+function noteRecoveryCatalogBlocked(peer, msg, reason) {
+  if (typeof msg.offerId !== 'string') return; // Cannot associate an invalid identity with a job.
+  for (const job of state.jobs) {
+    if (job.recovering && job.peerId === peer.id && job.offerId === msg.offerId) {
+      noteRecoveryBlocked(job, reason);
+    }
+  }
+}
+function noteRecoveryCatalog(offer) {
+  for (const job of state.jobs) {
+    const trace = receiveRecoveryEvidence.get(job);
+    if (!trace || (!job.recovering && trace.terminal?.reason !== 'recovery-timeout')) continue;
+    if (job.offerId !== offer.offerId) {
+      if (job.peerId === offer.peerId && job.recovering) noteRecoveryBlocked(job, 'different-offer');
+      continue;
+    }
+    if (!offer.files.some(item => item.id === job.fileId && item.name === job.name && item.size === job.size)) {
+      if (job.peerId === offer.peerId && job.recovering) noteRecoveryBlocked(job, 'file-not-matched');
+      continue;
+    }
+    trace.readyMs ??= recoveryElapsedMs(trace);
+    trace.matchingCatalogMs ??= recoveryElapsedMs(trace);
+  }
+}
+function noteRecoveryRequest(job) {
+  const trace = receiveRecoveryEvidence.get(job);
+  if (trace) trace.requestEnqueuedMs ??= recoveryElapsedMs(trace);
+}
+function noteRecoveryTerminal(job) {
+  const trace = receiveRecoveryEvidence.get(job);
+  if (!trace || trace.terminal) return;
+  const failure = receiveFailureCode(job);
+  const reason = job.url ? 'verified' : failure ||
+    (job.status === '已取消' ? 'cancelled' : job.status === '已撤回' ? 'withdrawn' : null);
+  if (reason) trace.terminal = { reason, elapsedMs: recoveryElapsedMs(trace) };
+}
+function recoveryEvidenceSnapshot(job) {
+  const trace = receiveRecoveryEvidence.get(job);
+  if (!trace) return null;
+  return {
+    readyMs: trace.readyMs ?? null,
+    matchingCatalogMs: trace.matchingCatalogMs ?? null,
+    requestEnqueuedMs: trace.requestEnqueuedMs ?? null,
+    lastBlocked: trace.lastBlocked ? { ...trace.lastBlocked } : null,
+    terminal: trace.terminal ? { ...trace.terminal } : null,
+  };
+}
+
 function expirePeerRecovery(job) {
   clearTimeout(job.handoffRetryTimer);
   job.handoffRetryTimer = null;
@@ -3075,6 +3192,7 @@ function expirePeerRecovery(job) {
   discardReceivePrefix(job);
   job.received = 0;
   job.status = '失败：连接恢复超时，请手动重试';
+  noteRecoveryTerminal(job);
 }
 function armPeerRecoveryWait(job) {
   job.peerRecoveryUntil ??= Date.now() + PEER_RECEIVE_RECOVERY_MS;
@@ -3148,6 +3266,7 @@ function suspendReceivesForSignalRecovery(onlyPeer = null, closing = false) {
     if (job.cancelled) {
       job.recovering = false;
       job.status = '已取消';
+      noteRecoveryTerminal(job);
       continue;
     }
     if (job.url) continue;
@@ -3160,6 +3279,9 @@ function suspendReceivesForSignalRecovery(onlyPeer = null, closing = false) {
     // failure budget when its peer disconnects or is replaced.
     if (active === job && !job.recovering)
       job.peerRecoveryCount = (job.peerRecoveryCount || 0) + 1;
+    if (matchable && !receiveRecoveryEvidence.has(job)) {
+      receiveRecoveryEvidence.set(job, { started: performance.now() });
+    }
     const exhausted = (job.peerRecoveryCount || 0) > PEER_RECEIVE_RECOVERY_MAX;
     job.recovering = matchable && !exhausted;
     if (!retain || !job.recovering) {
@@ -3172,6 +3294,7 @@ function suspendReceivesForSignalRecovery(onlyPeer = null, closing = false) {
     // source, including zero-byte prefixes and still-queued jobs. Repeated
     // reconnect attempts while waiting must not extend that deadline.
     if (job.recovering) armPeerRecoveryWait(job);
+    else noteRecoveryTerminal(job);
   }
   if (matches(active)) state.active = null;
   state.queue = state.queue.filter(job => !matches(job));
@@ -3194,11 +3317,16 @@ function restartHandoffReceives(offer) {
     // unrelated file can never silently replace the intended download.
     const file = offer.files.find(item => item.id === job.fileId &&
       item.name === job.name && item.size === job.size);
-    if (!file || file.status !== 'pending') continue;
+    if (!file) continue;
+    if (file.status !== 'pending') {
+      noteRecoveryBlocked(job, 'file-not-pending');
+      continue;
+    }
     job.peerId = offer.peerId;
     // A foregrounded browser can dispatch catalog replay before a delayed
     // recovery timer. Do not auto-request after the original wait expired.
     if (job.peerRecoveryUntil != null && Date.now() >= job.peerRecoveryUntil) {
+      noteRecoveryBlocked(job, 'deadline-passed');
       expirePeerRecovery(job);
       file.status = 'failed';
       expired += 1;
@@ -3255,6 +3383,8 @@ function startNext() {
   if (!peer?.ready || peer.receiveDrain) {
     discardReceivePrefix(job);
     job.status = peer?.receiveDrain ? '失败：旧传输未确认结束，请重新配对' : '失败：设备暂不可用';
+    noteRecoveryBlocked(job, peer?.receiveDrain ? 'drain-pending' : 'peer-unready');
+    noteRecoveryTerminal(job);
     renderRoomFiles(); startNext(); return;
   }
   state.active = job;
@@ -3272,6 +3402,7 @@ function startNext() {
     failActive('文件请求发送失败');
     return;
   }
+  noteRecoveryRequest(job);
   renderRoomFiles();
 }
 async function requestResumedFile(job, peer) {
@@ -3293,6 +3424,7 @@ async function requestResumedFile(job, peer) {
       failActive('文件请求发送失败');
       return;
     }
+    noteRecoveryRequest(job);
     renderRoomFiles();
   } catch {
     if (current()) failActive('文件校验失败');
@@ -3411,6 +3543,7 @@ function finishJob(status) {
     return;
   }
   job.status = status;
+  noteRecoveryTerminal(job);
   if (file) file.status = status === '校验通过，点击保存' ? 'complete' : 'failed';
   discardReceivePrefix(job);
   state.active = null;
@@ -3431,6 +3564,7 @@ function cancelJob(job) {
     job.cancelled = true;
     discardReceivePrefix(job);
     job.status = '已取消';
+    noteRecoveryTerminal(job);
     renderRoomFiles();
     return;
   }
@@ -3456,6 +3590,7 @@ function cancelJob(job) {
     state.queue.splice(state.queue.indexOf(job), 1);
     discardReceivePrefix(job);
     job.status = '已取消';
+    noteRecoveryTerminal(job);
     const offer = state.offers.get(`${job.peerId}:${job.offerId}`);
     const file = offer?.files.find(f => f.id === job.fileId);
     if (file) file.status = 'failed';
@@ -3559,6 +3694,7 @@ function retryJob(job) {
   job.received = 0; job.cancelled = false; job.status = '排队中';
   job.resumedBytes = 0; job.resumeCount = 0;
   job.fromHandoff = false; // A manual retry is an independent user action.
+  receiveRecoveryEvidence.delete(job);
   job.peerRecoveryCount = 0;
   job.peerRecoveryUntil = null;
   job.stallRecoveryCount = 0;
@@ -3860,6 +3996,7 @@ function withdrawPeerFile(peerId, offerId, fileId) {
       job.recovering = false;
       discardReceivePrefix(job);
       job.status = '已撤回';
+      noteRecoveryTerminal(job);
     }
   }
   state.queue = state.queue.filter(job => !(job.peerId === peerId && job.offerId === offerId && job.fileId === fileId));
@@ -4025,6 +4162,7 @@ function receivePathFailure(job) {
 function receiveJobOutcome(job) {
   const status = String(job.status || '');
   const failure = receiveFailureCode(job);
+  const recovery = recoveryEvidenceSnapshot(job);
   return {
     phase: job.streamSaved ? 'saved' : job.url ? 'verified' : failure ? 'failed'
       : job.cancelled || status === '已取消' ? 'cancelled'
@@ -4042,6 +4180,7 @@ function receiveJobOutcome(job) {
     lastStallOrigin: ['sender','receiver'].includes(job.lastStallOrigin) ? job.lastStallOrigin : null,
     resumedBytes: job.resumedBytes || 0,
     resumeCount: job.resumeCount || 0,
+    ...(recovery ? { recovery } : {}),
     ...(job.streamMode ? {stream:{
       writtenBytes:job.streamMetrics?.writtenBytes ?? job.streamSession?.receiver.stats.written ?? job.received,
       peakPendingBytes:job.streamMetrics?.peakPendingBytes ?? job.streamSession?.receiver.stats.peakPending ?? null,
@@ -4169,6 +4308,7 @@ function diagnosticsSnapshot() {
         catalogRefreshRequestsReceived: peer.transferEvents?.['catalog-refresh-request:received'] || 0,
         drainRequestsSent: peer.transferEvents?.['file-drain-request:sent'] || 0,
         drainAcksReceived: peer.transferEvents?.['file-drain-ack:received'] || 0,
+        drainAckDisposition: drainAckDispositionSnapshot(peer),
         drainPending: Boolean(peer.receiveDrain && !peer.receiveDrain.failed),
         drainFailed: Boolean(peer.receiveDrain?.failed),
         catalogRequestsSent: peer.transferEvents?.['file-list-request:sent'] || 0,
