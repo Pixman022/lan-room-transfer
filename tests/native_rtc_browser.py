@@ -14,9 +14,22 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
 
+def is_loopback_base(value):
+    try:
+        url = urlsplit(value)
+        return (url.scheme in ("http", "https") and
+                url.hostname in ("127.0.0.1", "localhost", "::1") and
+                url.username is None and url.password is None and url.port != 0)
+    except ValueError:
+        return False
+
+
 BASE = os.getenv("LAN_ROOM_TEST_URL", "http://127.0.0.1:8765")
+if not is_loopback_base(BASE):
+    raise SystemExit("Native fault-injection tests require an isolated loopback server")
 SIZE = 33 * 1024 * 1024 + 19
 EXPECTED = hashlib.sha256(b"S" * (SIZE - 1) + b"{").hexdigest()
 
@@ -323,6 +336,65 @@ window.__rtcBenchRelease=name=>{
 """
 
 
+PHASE_OBSERVER = Path(__file__).with_name("receive-phase-observer.mjs")
+
+
+def observe_receive_phases(source):
+    hooks = (
+        ("    currentRoomExitRevision = readRoomExitRevision(code);",
+         "    rtcPhases.join();"),
+        ("      noteSignalTransition('entry', state.lastRoomEntry);",
+         "      rtcPhases.admitted();"),
+        ("function noteRecoveryPeerReady(peer) {",
+         "  if (peer.ready && peer.verified && peer.remoteReady) rtcPhases.ready();"),
+        ("    rtcBenchReceiveJob=job; rtcBenchStarted=performance.now();\n  }",
+         "  if (rtcPhaseName===job.name && rtcPhaseJob===null) rtcPhaseJob=job;"),
+        ("function noteRecoveryRequest(job) {",
+         "  if (job===rtcPhaseJob) rtcPhases.request();"),
+        ("  if (!job.cancelled && data.byteLength > 0) recordReceiveProgress(job);",
+         "  if (job===rtcPhaseJob && !job.cancelled) rtcPhases.bytes(data.byteLength);"),
+        ("    if (job.url) continue;",
+         "    if (job===rtcPhaseJob && active===job) rtcPhases.suspend();"),
+        ("    job.verification = verification;",
+         "    if (job===rtcPhaseJob) rtcPhases.end();"),
+        ("      finishJob('校验通过，点击保存');",
+         "      if (job===rtcPhaseJob && job.url) rtcPhases.saved();"),
+    )
+    for anchor, hook in hooks:
+        line = anchor + "\n"
+        assert source.count(line) == 1, f"receive phase hook anchor changed: {anchor}"
+        source = source.replace(line, line + hook + "\n")
+    js = PHASE_OBSERVER.read_text(encoding="utf-8").replace(
+        "export function createReceivePhaseObserver", "function createReceivePhaseObserver", 1)
+    return source + js + """
+const rtcPhases=createReceivePhaseObserver();
+let rtcPhaseName=null,rtcPhaseJob=null;
+window.__rtcPhaseArm=name=>{
+  rtcPhaseName=name;rtcPhaseJob=null;rtcPhases.arm();
+};
+window.__rtcPhaseResult=()=>{
+  if (!rtcPhaseJob?.url) throw Error('unverified phase benchmark');
+  return rtcPhases.snapshot();
+};
+"""
+
+
+def emit_receive_phases(page, scenario, expected_bytes, attempts):
+    evidence = page.evaluate("window.__rtcPhaseResult()")
+    rows = evidence["attempts"]
+    assert evidence["pairStartToRoomMs"] is not None, evidence
+    assert evidence["roomToVerifiedMs"] is not None, evidence
+    assert evidence["fileEndToSaveReadyMs"] is not None, evidence
+    assert len(rows) == attempts and sum(r["acceptedBytesThisAttempt"] for r in rows) == expected_bytes, evidence
+    assert all(r["requestToFirstPayloadMs"] is not None and r["payloadMs"] is not None for r in rows), evidence
+    assert bool(rows[0]["pauseToNextRequestMs"] is not None) == (attempts > 1), evidence
+    assert rows[-1]["lastPayloadToFileEndMs"] is not None, evidence
+    print("ORDINARY_RTC_PHASE_SAMPLE", json.dumps({
+        "scenario": scenario, "scope": "same-host-native-chromium",
+        "independentBrowserDownloadVerified": True, **evidence,
+    }), flush=True)
+
+
 def inject_observation(route):
     response = route.fetch()
     source = response.body().decode("utf-8")
@@ -377,7 +449,7 @@ def inject_observation(route):
     for original, replacement in substitutions:
         assert source.count(original) == 1, original
         source = source.replace(original, replacement)
-    route.fulfill(response=response, body=source + INSTRUMENT + FAULT_INSTRUMENT + BENCH_INSTRUMENT)
+    route.fulfill(response=response, body=observe_receive_phases(source) + INSTRUMENT + FAULT_INSTRUMENT + BENCH_INSTRUMENT)
 
 
 def stage_gated_receive(a, b, name, payload, extra_files=()):
@@ -456,6 +528,7 @@ def signal_close_attempt(a, b):
     name = "native-verified-resume.bin"
     payload = b"R" * (1024 * 1024 + 18) + b"?"
     extra = [(f"native-queued-{i}.bin", bytes([i]) * (32768 * i + 1)) for i in range(1, 5)]
+    b.evaluate("name => window.__rtcPhaseArm(name)", name)
     row, pinned = stage_gated_receive(a, b, name, payload, extra)
     names = [name, *[filename for filename, _ in extra]]
     assert b.evaluate("names => window.__rtcQueueEvidence(names).remaining", names) == 4
@@ -479,6 +552,7 @@ def signal_close_attempt(a, b):
                             "active":False,"disconnects":pinned["disconnects"]+1}, queue_result
     print("PASS: actual WebSocket close rebuilt verified RTC and resumed from hash-verified prefix",
           json.dumps(evidence, ensure_ascii=False))
+    emit_receive_phases(b, "verified-prefix-after-websocket-close", len(payload), 2)
     print("PASS: five-file Receive All queue survived actual socket closure with five verified downloads",
           json.dumps(queue_result, ensure_ascii=False))
 
@@ -536,6 +610,8 @@ def ordinary_buffer_benchmark(a, b):
                     assert all(e["signal"] and e["peers"][0]["ready"] and
                                e["peers"][0]["verified"] and e["peers"][0]["native"] for e in before), before
                     a.evaluate("config => window.__rtcBenchConfigure(config)", [high, low])
+                    if high == 512:
+                        b.evaluate("name => window.__rtcPhaseArm(name)", name)
                     b.evaluate("name => window.__rtcBenchArmReceive(name)", name)
                     started = time.monotonic_ns()
                     receive.click(timeout=15000)
@@ -549,6 +625,8 @@ def ordinary_buffer_benchmark(a, b):
                     assert counters["framesSent"] == (size + 16383) // 16384, counters
                     assert 0 < counters["peakBufferedBytes"] <= high * 1024, counters
                     verify_ordinary_download(b, row, name, payload)
+                    if high == 512:
+                        emit_receive_phases(b, "production-caps-no-fault", size, 1)
                     after = [page.evaluate("window.__rtcEvidence()") for page in (a, b)]
                     assert all(e["signal"] and e["peers"][0]["ready"] and
                                e["peers"][0]["verified"] and e["peers"][0]["native"] for e in after), after
