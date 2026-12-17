@@ -192,6 +192,11 @@ handleServer=async msg=>{
   return nativeHandleServer(msg);
 };
 window.__rtcFault=()=>fault;
+window.__rtcSignalHealth=()=>({
+  ...diagnosticsSnapshot().signalKeepalive,
+  pendingAgeMs:signalKeepaliveSentMono===null?null:Math.round(performance.now()-signalKeepaliveSentMono),
+  recheckScheduled:signalKeepaliveRecheckTimer!==null
+});
 window.__rtcReceiveEvidence=receiveEvidence;
 window.__rtcPinReceive=()=>{
   const job=state.active, peer=state.peers.get(job?.peerId);
@@ -285,7 +290,14 @@ def heartbeat_fault_attempt(a, b):
     payload = b"H" * (1024 * 1024 + 18) + b"!"
     row, pinned = stage_gated_receive(a, b, name, payload)
     try:
-        b.wait_for_function("() => window.__rtcFault().phase==='recovered'", timeout=28000)
+        try:
+            b.wait_for_function("() => window.__rtcFault().phase==='recovered'", timeout=28000)
+        except PlaywrightTimeout:
+            print("HEARTBEAT_FAULT_TIMEOUT", json.dumps(b.evaluate("""() => ({
+                fault:window.__rtcFault(), receive:window.__rtcReceiveEvidence(),
+                health:window.__rtcEvidence(), diagnostics:window.__rtcSignalHealth()
+            })"""), ensure_ascii=False))
+            raise
         evidence = b.evaluate("window.__rtcFault()")
         baseline, before, after = (evidence[key] for key in ("baseline", "before", "after"))
         assert pinned["received"] == 256 * 1024, pinned
