@@ -967,20 +967,38 @@ with sync_playwright() as playwright:
         retry = page.locator('#incoming-requests').get_by_role('button', name='重试', exact=True)
         assert retry.count() == 1
         assert page.locator('#incoming-requests .transfer-status.failed').count() == 1
-        # A failed record can be removed independently of a verified Blob.
-        page.get_by_role('button', name='清除记录', exact=True).click()
+        # Both kinds of finished receive use the same panel action;
+        # individual rows never expose a cache/record cleanup action.
+        assert page.locator('#incoming-requests').get_by_role('button', name='清除记录', exact=True).count() == 0
+        assert page.locator('#incoming-requests').get_by_role('button', name='清理缓存', exact=True).count() == 0
+        clear_button.click()
         assert page.locator('#action-confirmation').is_visible()
-        assert page.locator('#action-confirm-title').inner_text() == '清除记录'
+        assert page.locator('#action-confirm-title').inner_text() == '清理缓存'
+        assert '已结束的记录' in page.locator('#action-confirm-message').inner_text()
         page.locator('#action-confirm-cancel').click()
         assert page.evaluate('window.__demo.state.jobs.length') == 2
-        page.get_by_role('button', name='清除记录', exact=True).click()
+        clear_button.click()
         page.locator('#action-confirm-accept').click()
-        # Native dialog close is dispatched asynchronously. Wait for the
-        # requested state transition, not merely the button's click event.
-        page.wait_for_function('window.__demo.state.jobs.length === 1')
-        assert page.evaluate('window.__demo.state.jobs.length') == 1
+        page.wait_for_function('window.__demo.state.jobs.length === 0')
         assert page.locator('#request-count').inner_text() == '2 个文件'
-        assert page.locator('#incoming-requests a.download-link[download="Design.pdf"]').count() == 1
+        assert clear_button.is_hidden()
+        assert page.locator('#incoming-requests a.download-link').count() == 0
+        assert page.locator('#incoming-requests').get_by_role('button', name='接收', exact=True).count() == 2
+        # Re-stage a verified receive and a queued/active receive for the
+        # separate withdrawal and retained-history layout regressions below.
+        page.locator('#incoming-requests').get_by_role('button', name='接收', exact=True).first.click()
+        page.evaluate('''() => {
+            const d = window.__demo;
+            const job = d.state.jobs[0];
+            clearTimeout(job.timer);
+            job.timer = null;
+            job.received = job.size;
+            job.status = '校验通过，点击保存';
+            job.url = 'blob:test-received';
+            d.state.active = null;
+            d.state.offers.get('peer-1:received').files.find(f => f.id === job.fileId).status = 'complete';
+            d.renderRoomFiles();
+        }''')
         page.locator('#incoming-requests').get_by_role('button', name='接收', exact=True).click()
         assert page.evaluate('window.__demo.state.jobs.length') == 2
         assert page.locator('#incoming-requests .job-row').count() == 2

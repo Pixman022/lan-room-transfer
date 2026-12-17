@@ -181,7 +181,6 @@ const englishMessages = {
   "清理缓存": "Clear cache",
   "取消": "Cancel",
   "重试": "Retry",
-  "清除记录": "Clear record",
   "已保存": "Saved",
   "已加入队列": "Queued",
   "已接收": "Received",
@@ -278,9 +277,8 @@ const englishMessages = {
   "等待进度同步": "Waiting for progress synchronization",
   "正在估算速度…": "Estimating speed…",
   "空文件（0 B）可能无法在部分设备保存；校验通过不代表已保存到本地": "Empty files (0 B) may not save on some devices. Verification does not mean the file is saved locally.",
-  "清理全部接收缓存？不会删除已保存到设备的文件；未保存的文件需要重新接收。": "Clear all received file caches? Saved files stay on your device. Unsaved files must be received again.",
-  "写入清理结果未确认，请先检查目标文件。清除记录不会删除设备上的文件。确定清除？": "Cleanup is unconfirmed. Check the destination file first. Clearing the record will not delete saved files. Continue?",
-  "清除此接收记录？不会删除设备上的文件；仍在共享的文件可重新接收。": "Clear this receive record? Saved files remain on your device. Files still shared can be received again.",
+  "清理全部接收缓存及已结束的记录？不会删除已保存到设备的文件，也不会中断正在接收的任务；未保存的文件需要重新接收。": "Clear all receive caches and finished records? Saved files stay on your device, and ongoing receives will not be interrupted. Unsaved files must be received again.",
+  "部分写入清理结果未确认，请先检查目标文件。确定清理全部接收缓存及已结束的记录？不会删除已保存到设备的文件，也不会中断正在接收的任务；未保存的文件需要重新接收。": "Some write cleanup results are unconfirmed. Check the destination files first. Clear all receive caches and finished records? Saved files stay on your device, and ongoing receives will not be interrupted. Unsaved files must be received again.",
   "当前有文件正在传输，退出将中断此任务。确定退出？": "A file is being transferred. Exiting will interrupt it. Exit anyway?",
   "完整调试报告含配对凭据、网络地址及文件名。请勿公开分享。确定复制或下载？": "The full debug report includes pairing credentials, network addresses and file names. Do not share publicly. Copy or download it?",
   "已发送流式能力检测，请确认发送端也开启验收模式": "Streaming support check sent. Enable QA mode on the sender as well.",
@@ -3478,22 +3476,30 @@ function releaseDownloadCache(job) {
   }
   forgetReceiveRecord(job, '已释放下载缓存');
 }
-// Capture only completed downloads present when confirmation opens.
-// A new completion or changed room must not remove unrelated data.
+// One panel action for completed downloads and terminal receive records.
+// Capture only the records present when confirmation opens.
+function canClearReceiveCache(job) {
+  return (settledReceiveRecord(job) && !!job.url) || canClearReceiveRecord(job);
+}
 async function confirmClearDownloadCaches() {
   const code = state.code, revision = currentRoomExitRevision, mirror = mirroredRoom;
-  const targets = state.jobs.filter(job => settledReceiveRecord(job) && job.url)
-    .map(job => ({job, key:roomJobKey(job), url:job.url}));
+  const targets = state.jobs.filter(canClearReceiveCache)
+    .map(job => ({job, key:roomJobKey(job), status:job.status, url:job.url}));
   if (!targets.length || mirrorActionsUnavailable()) return;
-  if (!await confirmAction(tr('清理缓存','Clear cache'),
-      '清理全部接收缓存？不会删除已保存到设备的文件；未保存的文件需要重新接收。',
+  const warning = targets.some(({status}) => status.includes('未确认写入清理'))
+    ? '部分写入清理结果未确认，请先检查目标文件。确定清理全部接收缓存及已结束的记录？不会删除已保存到设备的文件，也不会中断正在接收的任务；未保存的文件需要重新接收。'
+    : '清理全部接收缓存及已结束的记录？不会删除已保存到设备的文件，也不会中断正在接收的任务；未保存的文件需要重新接收。';
+  if (!await confirmAction(tr('清理缓存','Clear cache'), warning,
       tr('清理缓存','Clear cache'))) return;
   if (state.code !== code || currentRoomExitRevision !== revision ||
       mirroredRoom !== mirror || mirrorActionsUnavailable()) return;
   for (const target of targets) {
     const current = mirror ? state.jobs.find(job => roomJobKey(job) === target.key &&
       job.name === target.job.name && job.size === target.job.size) : target.job;
-    if (current && current.url === target.url) releaseDownloadCache(current);
+    if (!current || current.url !== target.url || current.status !== target.status ||
+        !canClearReceiveCache(current)) continue;
+    if (current.url) releaseDownloadCache(current);
+    else clearReceiveRecord(current);
   }
 }
 function clearReceiveRecord(job) {
@@ -4551,18 +4557,6 @@ async function confirmAction(title, message, actionLabel) {
     dialog.showModal();
   });
 }
-async function confirmReceiveAction(job, title, message, actionLabel, action) {
-  const code = state.code, revision = currentRoomExitRevision, mirror = mirroredRoom;
-  const key = roomJobKey(job), status = job.status, url = job.url;
-  if (!await confirmAction(title, message, actionLabel)) return;
-  if (state.code !== code || currentRoomExitRevision !== revision || mirroredRoom !== mirror) return;
-  // Mirrors replace view objects on each snapshot. Re-resolve the exact
-  // unchanged terminal record; never act on a different/new receive.
-  const current = mirror ? state.jobs.find(item => roomJobKey(item) === key &&
-    item.name === job.name && item.size === job.size) : job;
-  if (!current || !state.jobs.includes(current) || current.status !== status || current.url !== url) return;
-  action(current);
-}
 function renderRoomFiles() {
   syncReceiveWakeLock();
   if (receiveProgressRenderTimer !== null) clearTimeout(receiveProgressRenderTimer);
@@ -4656,16 +4650,6 @@ function renderRoomFiles() {
       actions.append(elem('span', file.status === 'complete' ? 'chip ready' : file.status === 'failed' ? 'chip failed' : 'chip',
         uiText(({ queued: '已加入队列', complete: '已接收', failed: '接收失败' })[file.status] || file.status)));
     }
-    if (job && canClearReceiveRecord(job)) {
-      const clear = addButton(actions,'清除记录',()=>{
-        const warning = job.status.includes('未确认写入清理')
-          ? '写入清理结果未确认，请先检查目标文件。清除记录不会删除设备上的文件。确定清除？'
-          : '清除此接收记录？不会删除设备上的文件；仍在共享的文件可重新接收。';
-        void confirmReceiveAction(job, tr('清除记录','Clear record'), warning,
-          tr('清除记录','Clear record'), clearReceiveRecord);
-      },'quiet-button small-button');
-      clear.disabled = mirrorActionsUnavailable();
-    }
     row.append(actions);
     container.append(row);
   }
@@ -4740,7 +4724,7 @@ function renderRoomFiles() {
   // A job still attached to a share is counted once, not twice.
   $('request-count').textContent = fileCountText(sharedCount) + (olderJobs.length ? tr(` · ${olderJobs.length} 条历史`, ` · ${olderJobs.length} history`) : '');
   const clearCache = $('clear-download-cache');
-  clearCache.hidden = !state.jobs.some(job => settledReceiveRecord(job) && job.url);
+  clearCache.hidden = !state.jobs.some(canClearReceiveCache);
   clearCache.disabled = mirrorActionsUnavailable();
   $('receive-tab-count').textContent = String(sharedCount + olderJobs.length);
   const ongoing = state.jobs.filter(job => !settledReceiveRecord(job)).length;
