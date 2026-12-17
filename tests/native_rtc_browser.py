@@ -516,9 +516,9 @@ def signal_close_attempt(a, b):
     try:
         b.context.set_offline(True)
         b.evaluate("window.__rtcCloseSignal()")
-        b.wait_for_function("window.__rtcReceiveEvidence().disconnects > "
-                            + str(pinned["disconnects"]), timeout=8000)
-        b.wait_for_function("window.__rtcEvidence().peers.length === 0", timeout=8000)
+        b.wait_for_function("count => window.__rtcReceiveEvidence().disconnects > count",
+                            arg=pinned["disconnects"], timeout=8000)
+        b.wait_for_function("() => window.__rtcEvidence().peers.length === 0", timeout=8000)
         time.sleep(max(0, offline + 10 - time.monotonic()))
         assert not b.evaluate("window.__rtcEvidence().signal")
     finally:
@@ -551,7 +551,7 @@ def repeated_signal_close_attempt(a, b):
     try:
         for attempt in range(1, 5):
             if attempt > 1:
-                a.wait_for_function("window.__rtcSourceHeld()", timeout=20000)
+                a.wait_for_function("() => window.__rtcSourceHeld()", timeout=20000)
                 b.wait_for_function("""() => {
                     const e = window.__rtcReceiveEvidence();
                     return e.receiving && e.received === 0 && e.native && e.verified;
