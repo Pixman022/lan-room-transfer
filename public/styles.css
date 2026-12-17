@@ -739,6 +739,10 @@ body:has(#room-screen:not([hidden])) .site-header:has(#toast:not([hidden])) {
 @media(max-width:860px) {
   #room-screen .room-right {gap:10px;}
   #room-screen .room-right > .panel .section-heading {display:none;}
+  /* Mobile tabs replace the panel heading, but must retain the one cache action. */
+  #room-screen .room-right > .receive-panel .section-heading:has(#clear-download-cache:not([hidden])) {display:flex;justify-content:flex-end;margin-bottom:4px;}
+  #room-screen .receive-panel #receive-panel-title,#room-screen .receive-panel #request-count {display:none;}
+  #room-screen #clear-download-cache {min-height:44px;}
   #room-screen .upload-panel:has(#drop-zone[data-compact="true"]) {display:flex;flex-direction:column;align-items:stretch;gap:4px;}
   #room-screen .drop-zone[data-compact="true"] {width:auto;align-self:flex-end;min-height:44px;}
 }
