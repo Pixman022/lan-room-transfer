@@ -2400,6 +2400,7 @@ async function receiveChannel(peer, data) {
     const job = state.active;
     if (job?.peerId === peer.id && job.fileId === msg.fileId) {
       if (job.cancelled) finishJob('已取消');
+      else if (msg.message === '传输停滞超时' && recoverStalledReceive(job, peer, 'sender')) return;
       else failActive(msg.message || '发送方读取失败');
     } else countTransfer(peer, 'error-ignored-mismatch');
   }
@@ -3298,11 +3299,35 @@ async function requestResumedFile(job, peer) {
     if (current()) failActive('文件校验失败');
   }
 }
+// A suspended phone can leave RTC looking connected while ordinary file
+// progress stops. Reuse the bounded, freshly verified recovery path;
+// never request more raw bytes until the old ordered send has drained.
+function recoverStalledReceive(job, peer, origin) {
+  if (state.active !== job || job.cancelled || job.streamMode ||
+      job.status !== '传输中') return false;
+  job.lastStallOrigin = origin;
+  if (!job.resumeEligible || !peer?.ready || !peer.verified ||
+      !peer.localReadySent || !peer.remoteReady || peer.readyAt == null ||
+      peer.receiveDrain || peer.channel?.ordered !== true ||
+      peer.channel.readyState !== 'open' || peer.pc.connectionState !== 'connected' ||
+      !['connected','completed'].includes(peer.pc.iceConnectionState)) return false;
+  job.stallRecoveryCount = (job.stallRecoveryCount || 0) + 1;
+  // Revoke readiness before the new check, even though ICE reports healthy.
+  // The existing recovery code retains only a valid in-page prefix, clears
+  // the old catalog, and keeps queued/complete jobs safe. Its drain ACK and
+  // freshly replayed catalog gate all subsequent requests.
+  peer.ready = false;
+  peer.reason = '正在检查 P2P 连接';
+  suspendReceivesForSignalRecovery(peer);
+  void restorePeerAfterTransientDisconnect(peer);
+  return true;
+}
 function armJobTimer(job, delay, reason) {
   if (job.timer) clearTimeout(job.timer);
   job.timer = setTimeout(() => {
     if (state.active !== job) return;
     const peer = state.peers.get(job.peerId);
+    if (reason === '传输停滞超时' && recoverStalledReceive(job, peer, 'receiver')) return;
     if (peer && !job.streamMode && (!peer.ready || peer.channel?.readyState !== 'open' ||
         ['failed','closed','disconnected'].includes(peer.pc?.connectionState) ||
         peer.pc?.iceConnectionState === 'failed')) {
@@ -3529,6 +3554,8 @@ function retryJob(job) {
   job.fromHandoff = false; // A manual retry is an independent user action.
   job.peerRecoveryCount = 0;
   job.peerRecoveryUntil = null;
+  job.stallRecoveryCount = 0;
+  job.lastStallOrigin = null;
   file.status = 'queued';
   state.queue.push(job); renderRoomFiles(); startNext();
 }
@@ -4004,6 +4031,8 @@ function receiveJobOutcome(job) {
     saveReady: Boolean(job.url),
     autoRetries: job.handoffRetryCount || 0,
     connectionRestarts: job.peerRecoveryCount || 0,
+    stallRecoveries: job.stallRecoveryCount || 0,
+    lastStallOrigin: ['sender','receiver'].includes(job.lastStallOrigin) ? job.lastStallOrigin : null,
     resumedBytes: job.resumedBytes || 0,
     resumeCount: job.resumeCount || 0,
     ...(job.streamMode ? {stream:{
