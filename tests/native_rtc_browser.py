@@ -257,7 +257,7 @@ def stage_gated_receive(a, b, name, payload):
     a.evaluate("(name) => window.__rtcGateSource(name)", name)
     row = b.locator("#incoming-requests .file-row").filter(has_text=name)
     row.get_by_role("button", name="接收", exact=True).click(timeout=8000)
-    a.wait_for_function("window.__rtcSourceHeld()", timeout=8000)
+    a.wait_for_function("() => window.__rtcSourceHeld()", timeout=8000)
     b.wait_for_function("""() => {
         const e=window.__rtcReceiveEvidence();
         return e.receiving && e.received===256*1024 && e.native && e.verified;
@@ -280,12 +280,12 @@ def heartbeat_fault_attempt(a, b):
     # keep the native signaling socket open, then let its confirmation ACK
     # settle the existing active transfer. No test-only shortened deadlines.
     b.evaluate("window.__rtcArmAckFault()")
-    b.wait_for_function("window.__rtcFault().phase==='held'", timeout=30000)
+    b.wait_for_function("() => window.__rtcFault().phase==='held'", timeout=30000)
     name = "native-heartbeat-delay.bin"
     payload = b"H" * (1024 * 1024 + 18) + b"!"
     row, pinned = stage_gated_receive(a, b, name, payload)
     try:
-        b.wait_for_function("window.__rtcFault().phase==='recovered'", timeout=28000)
+        b.wait_for_function("() => window.__rtcFault().phase==='recovered'", timeout=28000)
         evidence = b.evaluate("window.__rtcFault()")
         baseline, before, after = (evidence[key] for key in ("baseline", "before", "after"))
         assert pinned["received"] == 256 * 1024, pinned
