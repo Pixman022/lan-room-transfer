@@ -34,7 +34,7 @@ const RECONNECT_MAX_DELAY_MS = 15000;
 const SIGNAL_KEEPALIVE_MS = 20000;
 let reconnectTimer = null;
 let reconnectAttempts = 0;
-let signalKeepaliveTimer = null;
+let signalKeepaliveTimer = null, signalKeepaliveRecheckTimer = null;
 let signalRecover = null;
 let signalKeepalivePending = null;
 let signalKeepaliveSequence = 0;
@@ -1270,6 +1270,8 @@ function stopReconnect() {
 function stopSignalKeepalive() {
   if (signalKeepaliveTimer !== null) clearInterval(signalKeepaliveTimer);
   signalKeepaliveTimer = null;
+  if (signalKeepaliveRecheckTimer !== null) clearTimeout(signalKeepaliveRecheckTimer);
+  signalKeepaliveRecheckTimer = null;
   signalKeepalivePending = null;
   signalKeepaliveSentAt = null;
   signalKeepaliveSentMono = null;
@@ -1282,12 +1284,16 @@ function stopSignalKeepalive() {
 function startSignalKeepalive(ws, onLost) {
   stopSignalKeepalive();
   signalKeepaliveTickAt = performance.now();
-  signalKeepaliveTimer = setInterval(() => {
+  const tick = (intervalTick = true) => {
     if (state.ws !== ws || state.leaving) return;
+    if (signalKeepaliveRecheckTimer !== null) clearTimeout(signalKeepaliveRecheckTimer);
+    signalKeepaliveRecheckTimer = null;
     const now = performance.now();
-    signalHealth.maxWatchdogDelayMs = Math.max(signalHealth.maxWatchdogDelayMs,
-      Math.round(Math.max(0, now - signalKeepaliveTickAt - SIGNAL_KEEPALIVE_MS)));
-    signalKeepaliveTickAt = now;
+    if (intervalTick) {
+      signalHealth.maxWatchdogDelayMs = Math.max(signalHealth.maxWatchdogDelayMs,
+        Math.round(Math.max(0, now - signalKeepaliveTickAt - SIGNAL_KEEPALIVE_MS)));
+      signalKeepaliveTickAt = now;
+    }
     if (ws.readyState !== WebSocket.OPEN) {
       onLost('socket-close');
       try { ws.close(); } catch { /* Already unusable. */ }
@@ -1297,7 +1303,13 @@ function startSignalKeepalive(ws, onLost) {
     // window. Keep the original connection and all existing P2P gates on
     // the first miss; a second independent probe confirms a silent loss.
     if (signalKeepalivePending !== null) {
-      if (now - signalKeepaliveSentMono < SIGNAL_KEEPALIVE_MS) return;
+      const remaining = SIGNAL_KEEPALIVE_MS - (now - signalKeepaliveSentMono);
+      if (remaining > 0) {
+        // setInterval can fire fractionally before the real send deadline.
+        // Recheck at the deadline instead of adding an entire extra interval.
+        signalKeepaliveRecheckTimer = setTimeout(() => tick(false), Math.ceil(remaining));
+        return;
+      }
       if (signalKeepaliveRetry !== null) {
         signalHealth.timeouts += 1;
         signalHealth.lastDisconnect = 'keepalive-timeout';
@@ -1327,7 +1339,8 @@ function startSignalKeepalive(ws, onLost) {
       onLost('keepalive-send-failed');
       try { ws.close(); } catch { /* Already unusable. */ }
     }
-  }, SIGNAL_KEEPALIVE_MS);
+  };
+  signalKeepaliveTimer = setInterval(tick, SIGNAL_KEEPALIVE_MS);
 }
 function scheduleReconnect(action) {
   if (state.leaving || reconnectTimer !== null || !(state.code || action.code)) return;
