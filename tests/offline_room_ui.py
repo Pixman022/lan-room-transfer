@@ -944,9 +944,11 @@ with sync_playwright() as playwright:
         assert '可保存' in page.locator('#incoming-requests .job-row').first.inner_text()
         save_link = page.locator('#incoming-requests a.download-link[download="Design.pdf"]')
         assert save_link.evaluate("node => getComputedStyle(node).backgroundColor") == page.locator('.primary').first.evaluate("node => getComputedStyle(node).backgroundColor")
-        assert page.get_by_role('button', name='清理缓存', exact=True).evaluate("node => node.classList.contains('quiet-button')")
         clear_button = page.get_by_role('button', name='清理缓存', exact=True)
-        assert abs(save_link.bounding_box()['height'] - clear_button.bounding_box()['height']) <= 1
+        assert clear_button.count() == 1
+        assert clear_button.evaluate("node => node.id === 'clear-download-cache'")
+        assert page.locator('#incoming-requests').get_by_role('button', name='清理缓存', exact=True).count() == 0
+        assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
         assert save_link.bounding_box()['height'] >= (44 if width <= 600 else 36)
         page.keyboard.press('Tab')
         save_link.focus()

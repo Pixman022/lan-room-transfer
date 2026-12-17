@@ -625,6 +625,7 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
     assert incremental['digest'] == hashlib.sha256(expected_large).hexdigest()
     assert incremental['sizes'] == [1024 * 1024] * 8 + [19]
     print('PASS: Chromium same-origin incremental SHA-256 uses bounded slices and matches Python digest')
+    verified_downloads = []
     for name, data in [('save-normal-5B.bin', b'hello'), ('save-empty-0B.bin', b'')]:
         staged = save_page.evaluate(
             '([name, bytes]) => window.__smokeStageVerifiedDownload(name, bytes)',
@@ -650,17 +651,23 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
         assert saved_bytes == data, f'Chromium Save produced incorrect bytes: {name}'
         assert hashlib.sha256(saved_bytes).hexdigest() == staged['sha256']
         blob_url = link.get_attribute('href')
-        row = link.locator('xpath=../..')
-        row.get_by_role('button', name='清理缓存').click()
-        save_page.locator('#action-confirm-cancel').click()
-        assert link.count() == 1, 'dismiss must preserve the download'
-        row.get_by_role('button', name='清理缓存').click()
-        save_page.locator('#action-confirm-accept').click()
+        verified_downloads.append((name, data, download, blob_url))
+    clear_cache = save_page.locator('#clear-download-cache')
+    assert save_page.get_by_role('button', name='清理缓存', exact=True).count() == 1
+    assert save_page.locator('#incoming-requests').get_by_role('button', name='清理缓存', exact=True).count() == 0
+    clear_cache.click()
+    save_page.locator('#action-confirm-cancel').click()
+    assert save_page.locator('#incoming-requests a.download-link').count() == 2, 'dismiss must preserve both downloads'
+    clear_cache.click()
+    save_page.locator('#action-confirm-accept').click()
+    for name, data, download, blob_url in verified_downloads:
+        link = save_page.locator(f'#incoming-requests a.download-link[download="{name}"]')
         link.wait_for(state='detached')
-        assert link.count() == 0, 'released cache must no longer expose a download link'
         assert save_page.evaluate('(name) => !window.__smokeReceiveJobs().some(job => job.name === name)', name)
         assert save_page.evaluate('async url => { try { await fetch(url); return false; } catch { return true; } }', blob_url), 'released object URL must not resolve'
         assert Path(download.path()).read_bytes() == data, 'clearing browser cache must not affect saved file'
+    assert clear_cache.is_hidden()
+    print('PASS: single cache control clears both verified downloads without deleting saved files')
     large_name = 'save-incremental-large.bin'
     large_hash = hashlib.sha256(expected_large).hexdigest()
     large_result = save_page.evaluate('([name, digest]) => window.__smokeReceiveLarge(name, digest)',
@@ -671,8 +678,7 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
         large_link.click()
     assert info.value.suggested_filename == large_name
     assert hashlib.sha256(Path(info.value.path()).read_bytes()).hexdigest() == large_hash
-    large_row = large_link.locator('xpath=../..')
-    large_row.get_by_role('button', name='清理缓存').click()
+    clear_cache.click()
     save_page.locator('#action-confirm-accept').click()
     large_link.wait_for(state='detached')
     assert large_link.count() == 0
