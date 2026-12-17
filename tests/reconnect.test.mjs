@@ -2722,7 +2722,7 @@ test('R05: unsafe current path rejects ready retransmissions without opening tra
 
 test('R06 idle solo room: silent WebSocket is detected and recreated without losing staged files', async () => {
   const t=harness();
-  t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  t.run('window.heartbeatNow=0;performance={now:()=>window.heartbeatNow};connect({type:"enter",code:"5832",name:"Amber Fox"})');
   const first=t.FakeWebSocket.sockets[0];
   await join(t,first);
   assert.equal(t.intervals.size,1,'idle joined room must have a heartbeat watchdog');
@@ -2731,6 +2731,7 @@ test('R06 idle solo room: silent WebSocket is detected and recreated without los
   t.state.outbound.set('offer-1',new Map([['f1',offered]]));
   const beat=[...t.intervals.values()][0];
   assert.equal(beat.ms,20000);
+  t.run('window.heartbeatNow=20000');
   beat.cb();
   const sent=first.sent.at(-1);
   assert.equal(sent.type,'keepalive');
@@ -2738,8 +2739,23 @@ test('R06 idle solo room: silent WebSocket is detected and recreated without los
   assert.equal(t.run('diagnosticsSnapshot().signalKeepalive.pending'),true);
   // A black-holed network can leave native WebSocket OPEN and never emit close.
   first.close=()=>{first.readyState=first.constructor.CLOSING;};
+  t.run('window.heartbeatNow=40000');
+  beat.cb();
+  assert.equal(t.state.ws,first,'one missed ACK alone cannot revoke a healthy RTC session');
+  assert.equal(t.run('diagnosticsSnapshot().signalKeepalive.retryPending'),true);
+  assert.equal(t.run('diagnosticsSnapshot().signalKeepalive.firstMisses'),1);
+  assert.equal(t.run('diagnosticsSnapshot().signalKeepalive.timeouts'),0);
+  const retry=first.sent.at(-1);
+  assert.notEqual(retry.seq,sent.seq);
+  // Timer catch-up must not consume the new probe's response window.
+  t.run('window.heartbeatNow=40001');
+  beat.cb();
+  assert.equal(t.state.ws,first);
+  t.run('window.heartbeatNow=60000');
   beat.cb();
   assert.equal(t.state.ws,null,'watchdog must not depend on native close');
+  assert.equal(t.run('diagnosticsSnapshot().signalKeepalive.lastDisconnectDetail.confirmationPending'),true);
+  assert.equal(t.run('diagnosticsSnapshot().signalKeepalive.lastDisconnectDetail.firstProbeSeconds'),40);
   assert.equal(t.run('diagnosticsSnapshot().signalKeepalive.timeouts'),1);
   assert.equal(t.state.ownOffers.length,1);
   assert.equal(t.state.outbound.get('offer-1').get('f1'),offered);
@@ -2762,6 +2778,92 @@ test('R06 idle solo room: silent WebSocket is detected and recreated without los
   first.emit('message',{data:JSON.stringify({type:'keepalive-ack',seq:sent.seq})});
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(t.run('diagnosticsSnapshot().signalKeepalive.acksReceived'),0,'stale ack ignored');
+});
+
+test('delayed original or confirmation ACK preserves the same verified channel and active receive',async()=>{
+  for(const replyTo of ['original','retry']){
+    const t=harness();
+    t.run('window.heartbeatNow=0;performance={now:()=>window.heartbeatNow};connect({type:"enter",code:"5832",name:"Amber Fox"})');
+    const socket=t.FakeWebSocket.sockets[0];
+    await join(t,socket);
+    await t.run('createPeer("sender","Desktop",true,"sender-generation")');
+    const peer=t.state.peers.get('sender');
+    peer.ready=true;peer.verified=true;peer.channel.readyState='open';
+    peer.pc.connectionState='connected';peer.pc.iceConnectionState='connected';
+    t.state.offers.set('sender:heartbeat-offer',{peerId:'sender',offerId:'heartbeat-offer',files:[{id:'file',name:'live.bin',size:32768,status:'pending'}]});
+    t.run("acceptFile(state.offers.get('sender:heartbeat-offer'),state.offers.get('sender:heartbeat-offer').files[0])");
+    await t.run("receiveChannel(state.peers.get('sender'),JSON.stringify({kind:'file-start',offerId:'heartbeat-offer',fileId:'file',size:32768}))");
+    const job=t.state.active;
+    const tick=[...t.intervals.values()].find(x=>x.ms===20000).cb;
+    t.run('window.heartbeatNow=20000');tick();
+    const original=socket.sent.at(-1).seq;
+    t.run("handleBinary(state.peers.get('sender'),new ArrayBuffer(16384))");
+    assert.equal(job.received,16384);
+    // Simulate a late watchdog callback under load; retry gets a full window.
+    t.run('window.heartbeatNow=45000');tick();
+    const retry=socket.sent.at(-1).seq;
+    assert.notEqual(retry,original);
+    assert.equal(t.state.ws,socket);
+    assert.equal(t.state.peers.get('sender'),peer);
+    assert.equal(t.state.active,job);
+    assert.equal(peer.ready,true);
+    assert.equal(job.received,16384);
+    const pending=t.run('diagnosticsSnapshot().signalKeepalive');
+    assert.equal(pending.retryPending,true);
+    assert.equal(pending.retryProbes,1);
+    assert.equal(pending.maxWatchdogDelayMs,5000);
+    assert.equal(pending.disconnects,0);
+    t.run('window.heartbeatNow=45001');tick();
+    assert.equal(t.state.ws,socket,'early callback cannot close the retry');
+    socket.emit('message',{data:JSON.stringify({type:'keepalive-ack'})});
+    socket.emit('message',{data:JSON.stringify({type:'keepalive-ack',seq:retry+99})});
+    assert.equal(t.run('diagnosticsSnapshot().signalKeepalive.retryPending'),true);
+    t.run('window.heartbeatNow=46000');
+    const seq=replyTo==='original'?original:retry;
+    socket.emit('message',{data:JSON.stringify({type:'keepalive-ack',seq})});
+    socket.emit('message',{data:JSON.stringify({type:'keepalive-ack',seq:replyTo==='original'?retry:original})});
+    const healthy=t.run('diagnosticsSnapshot().signalKeepalive');
+    assert.equal(healthy.pending,false);
+    assert.equal(healthy.retryPending,false);
+    assert.equal(healthy.acksReceived,1,'the redundant response cannot settle another round');
+    assert.equal(healthy.recoveredAfterMiss,1);
+    assert.equal(healthy.lastAckRttMs,replyTo==='original'?26000:1000);
+    assert.equal(healthy.timeouts,0);
+    assert.equal(t.state.signalErrors,0);
+    t.run("handleBinary(state.peers.get('sender'),new ArrayBuffer(16384))");
+    assert.equal(job.received,32768);
+    assert.equal(t.state.active,job);
+    assert.equal(t.state.peers.get('sender'),peer);
+    assert.equal(peer.pc.connectionState,'connected');
+    // Explicit exit must cancel the watchdog and not keep the old transport.
+    t.run('leaveRoomLocally()');
+    assert.equal(t.intervals.size,0);
+    assert.equal(t.state.peers.size,0);
+  }
+});
+
+test('actual socket close still tears down old peers during heartbeat confirmation',async()=>{
+  const t=harness();
+  t.run('window.heartbeatNow=0;performance={now:()=>window.heartbeatNow};connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  const socket=t.FakeWebSocket.sockets[0];
+  await join(t,socket);
+  await t.run('createPeer("sender","Desktop",true,"sender-generation")');
+  const peer=t.state.peers.get('sender');
+  peer.ready=true;
+  const tick=[...t.intervals.values()].find(x=>x.ms===20000).cb;
+  t.run('window.heartbeatNow=20000');tick();
+  t.run('window.heartbeatNow=40000');tick();
+  assert.equal(t.run('diagnosticsSnapshot().signalKeepalive.retryPending'),true);
+  socket.close();
+  assert.equal(t.state.ws,null);
+  assert.equal(t.state.peers.size,0);
+  assert.equal(peer.pc.connectionState,'closed');
+  const health=t.run('diagnosticsSnapshot().signalKeepalive');
+  assert.equal(health.retryPending,false);
+  assert.equal(health.timeouts,0);
+  assert.equal(health.disconnects,1);
+  assert.equal(health.lastDisconnect,'socket-close');
+  assert.equal(health.lastDisconnectDetail.confirmationPending,true);
 });
 
 test('R05: redacted bounded signal history distinguishes consecutive joined and resumed entries', async () => {
@@ -5056,6 +5158,7 @@ test('ordinary binary progress coalesces burst renders and terminal state cancel
   await flushUntil(()=>t.receiver.state.jobs[0].status==='校验通过，点击保存');
   assert.equal(t.receiver.state.jobs[0].received,payload.size);
   assert.ok(t.receiver.run('window.renderCount')<12,'16 frames in one UI interval must not rebuild 16 file lists');
+  assert.equal(t.receiver.run('RECEIVE_PROGRESS_RENDER_MS'),250);
   assert.equal(t.receiver.run('receiveProgressRenderTimer'),null);
   assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(payload));
 });
