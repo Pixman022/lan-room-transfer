@@ -3570,6 +3570,35 @@ test('explicit cache release drops only a completed download and restores receiv
   assert.equal(t.state.queue[0].fileId,'f');
 });
 
+test('one confirmed cache action clears completed files only and preserves active and queued jobs', async () => {
+  const t=harness();
+  const makeJob=(fileId,status,url=null)=>({peerId:'p',offerId:'o',fileId,name:fileId+'.bin',
+    size:5,received:url?5:1,blob:url?new Blob(['hello']):null,url,
+    chunks:url?[]:[new ArrayBuffer(1)],status});
+  const first=makeJob('first','校验通过，点击保存','blob:first');
+  const second=makeJob('second','校验通过，点击保存','blob:second');
+  const active=makeJob('active','传输中');
+  const queued=makeJob('queued','排队中');
+  const recovering=makeJob('recovering','等待连接恢复后继续接收');
+  recovering.recovering=true;
+  const failed=makeJob('failed','失败：连接断开');
+  t.state.jobs.push(first,second,active,queued,recovering,failed);
+  t.state.active=active;
+  t.state.queue.push(queued);
+  t.run("state.code='5832'; confirmAction=async()=>true");
+  await t.run('confirmClearDownloadCaches()');
+  assert.deepEqual(t.revokedUrls,['blob:first','blob:second']);
+  assert.equal(first.blob,null);
+  assert.equal(second.blob,null);
+  assert.equal(t.state.jobs.length,4);
+  assert.equal(t.state.active,active);
+  assert.equal(active.chunks.length,1);
+  assert.equal(t.state.queue[0],queued);
+  assert.equal(recovering.recovering,true);
+  assert.ok(t.state.jobs.includes(failed));
+  assert.equal(t.elements.get('clear-download-cache').hidden,true);
+});
+
 test('mirror release delegates to owner; release handoff is authoritative before takeover snapshot', () => {
   const t=harness();
   t.run(`window.messages=[]; mirroredRoom={

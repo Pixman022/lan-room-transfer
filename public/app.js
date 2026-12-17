@@ -278,7 +278,7 @@ const englishMessages = {
   "等待进度同步": "Waiting for progress synchronization",
   "正在估算速度…": "Estimating speed…",
   "空文件（0 B）可能无法在部分设备保存；校验通过不代表已保存到本地": "Empty files (0 B) may not save on some devices. Verification does not mean the file is saved locally.",
-  "清理此文件的接收缓存？不会删除已保存到设备的文件；未保存的文件需要重新接收。": "Clear this file’s receive cache? Saved files stay on your device. Unsaved files must be received again.",
+  "清理全部接收缓存？不会删除已保存到设备的文件；未保存的文件需要重新接收。": "Clear all received file caches? Saved files stay on your device. Unsaved files must be received again.",
   "写入清理结果未确认，请先检查目标文件。清除记录不会删除设备上的文件。确定清除？": "Cleanup is unconfirmed. Check the destination file first. Clearing the record will not delete saved files. Continue?",
   "清除此接收记录？不会删除设备上的文件；仍在共享的文件可重新接收。": "Clear this receive record? Saved files remain on your device. Files still shared can be received again.",
   "当前有文件正在传输，退出将中断此任务。确定退出？": "A file is being transferred. Exiting will interrupt it. Exit anyway?",
@@ -3478,6 +3478,24 @@ function releaseDownloadCache(job) {
   }
   forgetReceiveRecord(job, '已释放下载缓存');
 }
+// Capture only completed downloads present when confirmation opens.
+// A new completion or changed room must not remove unrelated data.
+async function confirmClearDownloadCaches() {
+  const code = state.code, revision = currentRoomExitRevision, mirror = mirroredRoom;
+  const targets = state.jobs.filter(job => settledReceiveRecord(job) && job.url)
+    .map(job => ({job, key:roomJobKey(job), url:job.url}));
+  if (!targets.length || mirrorActionsUnavailable()) return;
+  if (!await confirmAction(tr('清理缓存','Clear cache'),
+      '清理全部接收缓存？不会删除已保存到设备的文件；未保存的文件需要重新接收。',
+      tr('清理缓存','Clear cache'))) return;
+  if (state.code !== code || currentRoomExitRevision !== revision ||
+      mirroredRoom !== mirror || mirrorActionsUnavailable()) return;
+  for (const target of targets) {
+    const current = mirror ? state.jobs.find(job => roomJobKey(job) === target.key &&
+      job.name === target.job.name && job.size === target.job.size) : target.job;
+    if (current && current.url === target.url) releaseDownloadCache(current);
+  }
+}
 function clearReceiveRecord(job) {
   if (!canClearReceiveRecord(job)) return;
   if (mirroredRoom) {
@@ -4603,12 +4621,6 @@ function renderRoomFiles() {
       link.href = job.url;
       link.download = job.name;
       actions.append(link);
-      const release = addButton(actions, '清理缓存', () => {
-        void confirmReceiveAction(job, tr('清理缓存','Clear cache'),
-          '清理此文件的接收缓存？不会删除已保存到设备的文件；未保存的文件需要重新接收。',
-          tr('清理缓存','Clear cache'), releaseDownloadCache);
-      }, 'quiet-button small-button');
-      release.disabled = mirrorActionsUnavailable();
     } else if (job && (job.recovering || state.active === job || state.queue.includes(job))) {
       if (!job.cancelled && !job.streamSession?.stopStatus) {
         const button = addButton(actions, '取消', () => cancelJob(job), 'secondary small-button');
@@ -4714,6 +4726,9 @@ function renderRoomFiles() {
   // Count currently shared remote files separately from retained history.
   // A job still attached to a share is counted once, not twice.
   $('request-count').textContent = fileCountText(sharedCount) + (olderJobs.length ? tr(` · ${olderJobs.length} 条历史`, ` · ${olderJobs.length} history`) : '');
+  const clearCache = $('clear-download-cache');
+  clearCache.hidden = !state.jobs.some(job => settledReceiveRecord(job) && job.url);
+  clearCache.disabled = mirrorActionsUnavailable();
   $('receive-tab-count').textContent = String(sharedCount + olderJobs.length);
   const ongoing = state.jobs.filter(job => !settledReceiveRecord(job)).length;
   const saving = state.jobs.filter(job => job.url).length;
@@ -4731,6 +4746,7 @@ function renderRoomFiles() {
   qaRender();
 }
 
+$('clear-download-cache').onclick = () => { void confirmClearDownloadCaches(); };
 $('qa-panel').hidden = !QA_MODE;
 $('qa-arm').onclick = qaArmSelected;
 $('qa-start').onclick = qaStartAll;
