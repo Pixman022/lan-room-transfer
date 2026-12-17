@@ -5297,11 +5297,14 @@ test('active receive holds screen lock, finishes and releases without affecting 
   assert.equal(wake.requests.length,0,'no lock while paired without a receive');
   offerBatchedSource(t,source);
   await flushUntil(()=>wake.requests.length===1&&Boolean(releaseRead));
+  assert.equal(t.receiver.elements.get('receive-wake-status').hidden,true,'no warning while permission is pending');
   const lock=wake.grant();
   await flushUntil(()=>t.receiver.run('receiveWakeSnapshot().active'));
-  assert.equal(t.receiver.elements.get('receive-wake-status').textContent,'接收期间保持屏幕常亮');
+  assert.equal(t.receiver.elements.get('receive-wake-status').hidden,true);
+  assert.equal(t.receiver.elements.get('receive-wake-status').textContent,'');
   t.receiver.run('homeEnglish=true;renderRoomFiles()');
-  assert.equal(t.receiver.elements.get('receive-wake-status').textContent,'Keeping screen awake while receiving');
+  assert.equal(t.receiver.elements.get('receive-wake-status').hidden,true);
+  assert.equal(t.receiver.elements.get('receive-wake-status').textContent,'');
   assert.equal(wake.requests.length,1);
   releaseRead(await blob.arrayBuffer());
   await flushUntil(()=>t.receiver.state.jobs[0].url&&lock.released);
@@ -5348,12 +5351,16 @@ test('unsupported, denied and OS-released wake locks do not block transfers or r
   const t=harness();
   t.run("document.visibilityState='visible';state.code='5832';state.active={size:5,received:0,status:'传输中'};syncReceiveWakeLock()");
   assert.equal(t.run('receiveWakeSnapshot().supported'),false);
-  assert.equal(t.elements.get('receive-wake-status').textContent,'接收期间请保持屏幕开启');
+  assert.equal(t.elements.get('receive-wake-status').textContent,'请保持屏幕开启');
   const wake=fakeScreenLock(t);
   t.run('syncReceiveWakeLock()');
   wake.requests[0].reject(Error('NotAllowedError'));
   await flushUntil(()=>!t.run('receiveWakePending'));
-  t.run('syncReceiveWakeLock();syncReceiveWakeLock()');
+  assert.equal(t.elements.get('receive-wake-status').hidden,false);
+  assert.equal(t.elements.get('receive-wake-status').textContent,'请保持屏幕开启');
+  t.run('homeEnglish=true;syncReceiveWakeLock()');
+  assert.equal(t.elements.get('receive-wake-status').textContent,'Keep the screen on');
+  t.run('homeEnglish=false;syncReceiveWakeLock();syncReceiveWakeLock()');
   assert.equal(wake.requests.length,1);
   t.run('document.visibilityState="hidden";document.handlers.visibilitychange();document.visibilityState="visible";document.handlers.visibilitychange()');
   const lock=wake.grant();
@@ -5361,7 +5368,7 @@ test('unsupported, denied and OS-released wake locks do not block transfers or r
   await lock.release();
   t.run('syncReceiveWakeLock()');
   assert.equal(wake.requests.length,2,'do not fight OS power policy');
-  assert.equal(t.elements.get('receive-wake-status').textContent,'接收期间请保持屏幕开启');
+  assert.equal(t.elements.get('receive-wake-status').textContent,'请保持屏幕开启');
 });
 
 test('ordinary binary progress coalesces burst renders and terminal state cancels trailing render', async()=>{
@@ -5515,7 +5522,7 @@ test('clear terminal receive records without deleting saved disk data or active/
   assert.equal(t.state.queue[0],queued);
   assert.equal(cached.url,'blob:keep');
   assert.deepEqual(t.revokedUrls,[]);
-  assert.equal(t.elements.get('request-count').textContent,'6 个文件 · 2 条历史');
+  assert.equal(t.elements.get('request-count').textContent,'8 个文件');
   assert.equal(t.run("window.messages.filter(m=>m.type==='handoff'&&m.releasedJobKey).length"),5);
   assert.equal(t.run("window.messages.filter(m=>m.type==='snapshot').at(-1).view.jobs.length"),5);
 });

@@ -599,6 +599,9 @@ html[data-home-theme="dark"] #room-screen .device-status.ready {color:#9fd5bb;}
 #room-screen .sent-files .quiet-button {background:transparent;border-color:transparent;}
 #room-screen .file-row {align-items:center;}
 #room-screen .request .job-actions:empty {display:none;}
+/* Secondary cleanup belongs below the list, outside its desktop scroll area. */
+#room-screen #clear-download-cache {display:block;align-self:flex-end;margin:6px 0 0 auto;min-height:36px;padding:4px 6px;color:var(--home-muted);}
+#room-screen #receive-wake-status {margin:0 0 8px;line-height:1.45;}
 #room-screen .peer-disclosure {display:flex;align-items:center;gap:8px;padding:2px 0;}
 #room-screen .disclosure-button {display:inline-flex;align-items:center;justify-content:center;gap:4px;min-height:36px;padding:4px 6px;color:var(--muted);white-space:nowrap;}
 #room-screen .disclosure-button svg {flex:none;}
@@ -609,7 +612,6 @@ html[data-home-theme="dark"] #room-screen .device-status.ready {color:#9fd5bb;}
 #room-screen .peer-preview-extra,.peer-summary-status {font-size:11px;color:var(--muted);}
 #room-screen .peer-summary-status.failed {color:var(--danger);}
 #room-screen .device-status {line-height:1.35;}
-#room-screen .history-group[data-collapsed="true"] > .file-row {display:none;}
 #room-screen .drop-add-icon {display:none;}
 #room-screen .drop-zone[data-compact="true"] .drop-symbol svg:not(.drop-add-icon) {display:none;}
 #room-screen .drop-zone[data-compact="true"] .drop-add-icon {display:block;}
@@ -739,9 +741,6 @@ body:has(#room-screen:not([hidden])) .site-header:has(#toast:not([hidden])) {
 @media(max-width:860px) {
   #room-screen .room-right {gap:10px;}
   #room-screen .room-right > .panel .section-heading {display:none;}
-  /* Mobile tabs replace the panel heading, but must retain the one cache action. */
-  #room-screen .room-right > .receive-panel .section-heading:has(#clear-download-cache:not([hidden])) {display:flex;justify-content:flex-end;margin-bottom:4px;}
-  #room-screen .receive-panel #receive-panel-title,#room-screen .receive-panel #request-count {display:none;}
   #room-screen #clear-download-cache {min-height:44px;}
   #room-screen .upload-panel:has(#drop-zone[data-compact="true"]) {display:flex;flex-direction:column;align-items:stretch;gap:4px;}
   #room-screen .drop-zone[data-compact="true"] {width:auto;align-self:flex-end;min-height:44px;}
