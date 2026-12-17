@@ -338,6 +338,133 @@ test('MULTI-03: dropped B catalog after transient A disconnect is recovered on a
   assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(source));
 });
 
+
+for (const arrival of ['before','late-catalog-first','late-timer-first','send-unavailable']) {
+test('recovery diagnostics: asymmetric RTC and matching catalog '+arrival,async()=>{
+  const t=await linkedFilePeers({realRoutePolicy:true});
+  t.a.pc.getStats=async()=>goodPathStats();
+  t.b.pc.getStats=async()=>goodPathStats();
+  t.b.localReadySent=true;
+  t.a.localReadySent=true;
+  t.a.readyAt=Date.now();
+  const original=new Blob(['original matching file']);
+  const other=new Blob(['same display metadata!']);
+  assert.equal(other.size,original.size);
+  for(const [offerId,contents] of [['PRIVATE_OFFER',original],['PRIVATE_DECOY',other]]){
+    t.sender.state.outbound.set(offerId,new Map([['PRIVATE_FILE_ID',contents]]));
+    t.sender.state.ownOffers.push({offerId,files:[{id:'PRIVATE_FILE_ID',name:'PRIVATE_FILE.txt',size:contents.size}]});
+  }
+  // Seed the old zero-byte receive just before full signal recovery clears its
+  // old peer; the linked controller peers model the replacement path.
+  const wall=1700000000000;
+  t.receiver.run('window.now='+wall+';window.elapsed=0;performance={now:()=>635000000+window.elapsed};'+
+    'Date=class extends Date{static now(){return window.now;}}');
+  const tick=ms=>t.receiver.run('window.elapsed='+ms+';window.now='+String(wall+ms));
+  const recovery=()=>t.receiver.run('diagnosticsSnapshot().receive.recent[0].recovery');
+  const job={peerId:'sender',offerId:'PRIVATE_OFFER',fileId:'PRIVATE_FILE_ID',name:'PRIVATE_FILE.txt',
+    size:original.size,received:0,chunks:[],status:'等待发送端',url:null,cancelled:false};
+  t.receiver.state.jobs.push(job);
+  t.receiver.state.active=job;
+  t.receiver.run('suspendReceivesForSignalRecovery()');
+  assert.equal(job.peerRecoveryUntil,wall+90000);
+  assert.equal(job.peerRecoveryCount,1);
+
+  // Delay real file-list packets produced by the sender controller. The
+  // send/receive logic, route policy and digest are not replaced.
+  const transmit=t.a.channel.send;
+  const catalogs=new Map();
+  t.a.channel.send=data=>{
+    const msg=typeof data==='string' ? JSON.parse(data) : null;
+    if(msg?.kind==='file-list') catalogs.set(msg.offerId,data);
+    else transmit(data);
+  };
+  // Some authentic controls arrive before the receiver has local approval.
+  t.b.ready=false;
+  t.sender.run('syncSharedOffers(state.peers.get("receiver"))');
+  const ds=(side)=>side.run('diagnosticsSnapshot().peers[0].transfer');
+  tick(450);
+  transmit(catalogs.get('PRIVATE_OFFER'));
+  await flushUntil(()=>ds(t.receiver).catalogsIgnoredBeforeReady===1);
+  assert.equal(recovery().matchingCatalogMs,null);
+  assert.equal(recovery().lastBlocked.reason,'peer-unready');
+  assert.equal(recovery().lastBlocked.elapsedMs,400);
+  catalogs.clear();
+
+  t.a.pc.connectionState='disconnected'; t.a.pc.iceConnectionState='disconnected';
+  t.a.pc.onconnectionstatechange();
+  assert.equal(t.a.verified,true,'historical verification can remain true');
+  assert.equal(t.a.ready,false);
+  tick(1250);
+  await t.receiver.run('receiveChannel(state.peers.get("sender"),JSON.stringify({kind:"ready",hostHostVerified:true}))');
+  assert.equal(t.b.ready,true,'the receiver did not observe the same RTC event');
+  assert.equal(recovery().readyMs,1200);
+  assert.equal(recovery().matchingCatalogMs,null);
+  await flushUntil(()=>ds(t.sender).ignoredBeforeReady===1);
+  assert.equal(catalogs.size,0,'sender must not serve the request while unready');
+  assert.equal(ds(t.receiver).requestsSent,0);
+
+  t.a.pc.connectionState='connected'; t.a.pc.iceConnectionState='connected';
+  t.a.pc.onconnectionstatechange();
+  await flushUntil(()=>t.a.ready && catalogs.size===2);
+  tick(2450);
+  // An early duplicate with the same name, file id and size, but a different
+  // offer id, can make catalogsReceived=2 and still must not restore intent.
+  transmit(catalogs.get('PRIVATE_DECOY'));
+  transmit(catalogs.get('PRIVATE_DECOY'));
+  await flushUntil(()=>ds(t.receiver).catalogsReceived===3);
+  assert.equal(t.receiver.state.offers.size,1);
+  assert.equal(ds(t.receiver).requestsSent,0);
+  assert.equal(job.recovering,true);
+  assert.equal(recovery().matchingCatalogMs,null);
+  assert.equal(recovery().lastBlocked.reason,'different-offer');
+
+  // Exercise either ordering of expiry vs late catalog, and one real
+  // failed enqueue. A counted catalog is not evidence of a request.
+  const late=arrival.startsWith('late-');
+  if(arrival==='late-timer-first'){
+    tick(90000);
+    const key=job.handoffRetryTimer;
+    const timer=t.receiver.timers.get(key);
+    t.receiver.timers.delete(key);
+    timer.cb();
+    assert.equal(recovery().terminal.reason,'recovery-timeout');
+    assert.equal(recovery().matchingCatalogMs,null);
+  }
+  tick(late ? 90101 : 89999);
+  if(arrival==='send-unavailable') t.b.channel.readyState='closed';
+  transmit(catalogs.get('PRIVATE_OFFER'));
+  transmit(catalogs.get('PRIVATE_OFFER'));
+  await flushUntil(()=>ds(t.receiver).catalogsReceived===5);
+  if(arrival==='before'){
+    await flushUntil(()=>Boolean(job.url));
+    assert.equal(ds(t.receiver).requestsSent,1);
+    assert.equal(ds(t.sender).requestsReceived,1);
+    assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(original));
+    assert.equal(job.resumeCount||0,0,'zero-byte restart, not prefix resume');
+    assert.equal(recovery().requestEnqueuedMs,89900);
+    assert.equal(recovery().terminal.reason,'verified');
+  }else{
+    assert.equal(job.status,late ? '失败：连接恢复超时，请手动重试' : '失败：文件请求发送失败');
+    assert.equal(recovery().requestEnqueuedMs,null);
+    assert.equal(recovery().terminal.reason,late ? 'recovery-timeout' : 'request-failed');
+    assert.equal(ds(t.receiver).requestsSent,0);
+    assert.equal(ds(t.sender).requestsReceived,0);
+    assert.equal(t.receiver.savedBlobs.length,0);
+  }
+  assert.equal(t.receiver.state.jobs.length,1,'duplicate authentic catalogs never queue a second job');
+  assert.equal(job.handoffRetryTimer,null);
+  assert.equal(recovery().matchingCatalogMs,late ? 90100 : 89900);
+  assert.equal(recovery().terminal.elapsedMs,arrival==='late-timer-first' ? 90000 : late ? 90100 : 89900);
+  if(arrival==='late-catalog-first') assert.equal(recovery().lastBlocked.reason,'deadline-passed');
+  const exported=JSON.parse(JSON.stringify(recovery()));
+  assert.deepEqual(Object.keys(exported),['readyMs','matchingCatalogMs','requestEnqueuedMs','lastBlocked','terminal']);
+  const dump=JSON.stringify(exported);
+  for(const secret of ['PRIVATE_','5832','local-token','local-id','sender-generation',
+    '192.168.15.4','170000000','635000000','started','prefixSha256']) assert.ok(!dump.includes(secret));
+  console.log('RTC_RECOVERY_EVIDENCE '+JSON.stringify({arrival,...exported}));
+});
+}
+
 test('MULTI-03: a P2P link returning to connected cannot restore file transport over an unsafe selected path', async () => {
   const t=await linkedFilePeers();
   t.receiver.run('requestSharedOffers(state.peers.get("sender"))');
