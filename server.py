@@ -222,7 +222,7 @@ async def task_context(app):
     await asyncio.gather(task, return_exceptions=True)
 
 
-def log_socket_close(ws, replaced, last_ack_at):
+def log_socket_close(ws, replaced, last_ack_at, *, policy_close=False):
     """One privacy-reduced event per admitted socket that reaches teardown.
 
     A timeout exception is not proof of why the client stopped responding.
@@ -230,7 +230,11 @@ def log_socket_close(ws, replaced, last_ack_at):
     """
     code = ws.close_code
     error = ws.exception()
-    if replaced or code == 4001:
+    # The peer can acknowledge a server policy close with 1000.
+    # Keep closeCode as observed; classify the server's intent separately.
+    if policy_close:
+        cause = "policy-close"
+    elif replaced or code == 4001:
         cause = "session-replaced"
     elif isinstance(error, (asyncio.TimeoutError, TimeoutError)):
         cause = "transport-timeout"
@@ -287,6 +291,7 @@ async def ws_handler(request):
     room = None
     member = None
     last_ack_at = None
+    policy_close = False
     connection_traffic = deque()
 
     async for msg in ws:
@@ -303,6 +308,7 @@ async def ws_handler(request):
         if (len(connection_traffic) >= WS_MESSAGE_RATE_LIMIT or
                 len(traffic) >= IP_MESSAGE_RATE_LIMIT):
             await send(ws, {"type": "error", "message": "请求过于频繁，请稍后重试"})
+            policy_close = True
             await ws.close(code=1008)
             break
         connection_traffic.append(now)
@@ -440,7 +446,7 @@ async def ws_handler(request):
 
     entry_timeout.cancel()
     if room and member:
-        log_socket_close(ws, member.ws is not ws, last_ack_at)
+        log_socket_close(ws, member.ws is not ws, last_ack_at, policy_close=policy_close)
     if room and member and member.ws is ws:
         # An old socket replaced during resume must not announce that the
         # newly resumed incarnation is offline.

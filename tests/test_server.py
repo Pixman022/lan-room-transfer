@@ -22,6 +22,14 @@ class ClosedSocketTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SocketCloseDiagnosticTests(unittest.TestCase):
+    def test_policy_close_preserves_observed_reply_code(self):
+        ws = SimpleNamespace(close_code=1000, exception=lambda: None)
+        with patch("server.print", create=True) as output:
+            log_socket_close(ws, False, None, policy_close=True)
+        event = json.loads(output.call_args.args[0])
+        self.assertEqual(event["cause"], "policy-close")
+        self.assertEqual(event["closeCode"], 1000)
+
     def test_fixed_close_categories_and_no_sensitive_exception_text(self):
         cases = [
             (1006, TimeoutError("private-pairing-token"), False, "transport-timeout"),
@@ -301,7 +309,7 @@ class WebSocketAdmissionTests(AioHTTPTestCase):
         a = await self.client.ws_connect("/ws", headers=origin)
         b = await self.client.ws_connect("/ws", headers=origin)
         try:
-            with patch("server.WS_MESSAGE_RATE_LIMIT", 3):
+            with patch("server.WS_MESSAGE_RATE_LIMIT", 3), patch("server.print", create=True) as output:
                 for ws, name in ((a, "A"), (b, "B")):
                     await ws.send_json({"type": "enter", "code": "NATLIMIT", "name": name})
                     self.assertEqual((await ws.receive_json(timeout=2))["type"], "welcome")
@@ -314,6 +322,8 @@ class WebSocketAdmissionTests(AioHTTPTestCase):
                 self.assertIn((await a.receive(timeout=2)).type, (WSMsgType.CLOSE, WSMsgType.CLOSED))
                 self.assertEqual(a.close_code, 1008)
                 self.assertEqual((await b.receive_json(timeout=2))["type"], "peer-offline")
+                output.assert_called_once()
+                self.assertEqual(json.loads(output.call_args.args[0])["cause"], "policy-close")
                 await b.send_json({"type": "keepalive", "seq": 1})
                 self.assertEqual(await b.receive_json(timeout=2),
                                  {"type": "keepalive-ack", "seq": 1})
