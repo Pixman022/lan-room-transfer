@@ -233,6 +233,13 @@ window.__rtcReleaseSource=()=>{
   release();
 };
 window.__rtcCloseSignal=()=>state.ws.close();
+window.__rtcQueueEvidence=names=>{
+  const jobs=state.jobs.filter(j=>names.includes(j.name));
+  return {total:jobs.length,unique:new Set(jobs.map(j=>j.name)).size,
+    verified:jobs.filter(j=>!!j.url && j.received===j.size).length,
+    remaining:state.queue.filter(j=>names.includes(j.name)).length,
+    active:names.includes(state.active?.name),disconnects:diagnosticsSnapshot().signalKeepalive.disconnects};
+};
 window.__rtcResumeEvidence=name=>{
   const job=state.jobs.find(j=>j.name===name);
   const peer=job && state.peers.get(job.peerId);
@@ -331,7 +338,7 @@ def signal_close_attempt(a, b):
     extra = [(f"native-queued-{i}.bin", bytes([i]) * (32768 * i + 1)) for i in range(1, 5)]
     row, pinned = stage_gated_receive(a, b, name, payload, extra)
     names = [name, *[filename for filename, _ in extra]]
-    assert b.evaluate("""names => state.queue.filter(j => names.includes(j.name)).length""", names) == 4
+    assert b.evaluate("names => window.__rtcQueueEvidence(names).remaining", names) == 4
     try:
         b.evaluate("window.__rtcCloseSignal()")
         b.wait_for_function("""() => window.__rtcReceiveEvidence().disconnects >
@@ -347,13 +354,7 @@ def signal_close_attempt(a, b):
     for filename, data in extra:
         queued_row = b.locator("#incoming-requests .file-row").filter(has_text=filename)
         verify_ordinary_download(b, queued_row, filename, data)
-    queue_result = b.evaluate("""names => {
-        const jobs=state.jobs.filter(j => names.includes(j.name));
-        return {total:jobs.length,unique:new Set(jobs.map(j=>j.name)).size,
-            verified:jobs.filter(j=>!!j.url && j.received===j.size).length,
-            remaining:state.queue.filter(j=>names.includes(j.name)).length,
-            active:names.includes(state.active?.name),disconnects:diagnosticsSnapshot().signalKeepalive.disconnects};
-    }""", names)
+    queue_result = b.evaluate("names => window.__rtcQueueEvidence(names)", names)
     assert queue_result == {"total":5,"unique":5,"verified":5,"remaining":0,
                             "active":False,"disconnects":pinned["disconnects"]+1}, queue_result
     print("PASS: actual WebSocket close rebuilt verified RTC and resumed from hash-verified prefix",
