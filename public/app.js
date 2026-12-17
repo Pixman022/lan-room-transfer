@@ -1367,6 +1367,8 @@ function connect(action) {
       visibility: ['visible','hidden'].includes(document.visibilityState) ? document.visibilityState : 'unknown',
       secondsSinceAck: signalLastAckAt === null ? null : Math.max(0, Math.round((Date.now() - signalLastAckAt) / 1000)),
       pendingSeconds: signalKeepaliveSentAt === null ? null : Math.max(0, Math.round((Date.now() - signalKeepaliveSentAt) / 1000)),
+      confirmationPending: signalKeepaliveRetry !== null,
+      firstProbeSeconds: signalKeepaliveRetry === null ? null : Math.max(0, Math.round((performance.now() - signalKeepaliveRetry.sentMono) / 1000)),
     };
     stopSignalKeepalive();
     signalRecover = null;
@@ -1447,7 +1449,7 @@ async function handleServer(msg) {
   switch (msg.type) {
     case 'keepalive-ack':
       if (signalKeepalivePending !== null && state.ws?.readyState === WebSocket.OPEN &&
-          (msg.seq === signalKeepalivePending || msg.seq === signalKeepaliveRetry?.seq)) {
+          (msg.seq === signalKeepalivePending || (signalKeepaliveRetry !== null && msg.seq === signalKeepaliveRetry.seq))) {
         // Either matching probe on this same socket confirms liveness. A
         // late original ACK must not be discarded just because we retried.
         const sentMono = msg.seq === signalKeepalivePending ? signalKeepaliveSentMono
