@@ -2780,6 +2780,37 @@ test('R06 idle solo room: silent WebSocket is detected and recreated without los
   assert.equal(t.run('diagnosticsSnapshot().signalKeepalive.acksReceived'),0,'stale ack ignored');
 });
 
+test('early heartbeat interval rechecks at the precise deadline without waiting another interval',async()=>{
+  const t=harness();
+  t.run('window.heartbeatNow=0;performance={now:()=>window.heartbeatNow};connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  const socket=t.FakeWebSocket.sockets[0];
+  await join(t,socket);
+  const beat=[...t.intervals.values()].find(x=>x.ms===20000).cb;
+  t.run('window.heartbeatNow=20000');beat();
+  const original=socket.sent.at(-1).seq;
+  t.run('window.heartbeatNow=39999');beat();
+  assert.equal(socket.sent.at(-1).seq,original);
+  assert.equal(t.state.ws,socket);
+  const correction=t.run('signalKeepaliveRecheckTimer');
+  assert.equal(t.timers.get(correction).ms,1,'do not skip an entire 20s interval');
+  t.run('window.heartbeatNow=40000');
+  t.timers.get(correction).cb();
+  const retry=socket.sent.at(-1).seq;
+  assert.notEqual(retry,original);
+  assert.equal(t.run('diagnosticsSnapshot().signalKeepalive.retryPending'),true);
+  assert.equal(t.run('signalKeepaliveRecheckTimer'),null);
+  // A second early tick must again wait the exact remaining window.
+  t.run('window.heartbeatNow=59999');beat();
+  const second=t.run('signalKeepaliveRecheckTimer');
+  assert.equal(t.timers.get(second).ms,1);
+  assert.equal(t.state.ws,socket);
+  // Manual Leave cancels both the periodic watchdog and its short correction.
+  t.run('leaveRoomLocally()');
+  assert.equal(t.intervals.size,0);
+  assert.equal(t.timers.has(second),false);
+  assert.equal(t.run('signalKeepaliveRecheckTimer'),null);
+});
+
 test('delayed original or confirmation ACK preserves the same verified channel and active receive',async()=>{
   for(const replyTo of ['original','retry']){
     const t=harness();
