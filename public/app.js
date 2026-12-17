@@ -68,6 +68,10 @@ function rememberClosedTransfer(peer, cause) {
     pathRechecksFailed: events['route-check-failed'] || 0,
     lastFailedPath: peer.lastFailedPath || null,
     binaryIgnored: events['binary-ignored'] || 0,
+    ...(events['file-drain-ack:received'] ? {
+      drainAcksReceived: events['file-drain-ack:received'],
+      drainAckDisposition: drainAckDispositionSnapshot(peer),
+    } : {}),
   });
   if (closedTransferHistory.length > 6) closedTransferHistory.shift();
 }
@@ -1132,6 +1136,22 @@ function countTransfer(peer, event) {
   peer.transferEvents[event] = (peer.transferEvents[event] || 0) + 1;
   peer.lastTransferEvent = event;
 }
+// Separate classified outcomes from the raw packet counter and lastEvent.
+// Keep only bounded, fixed categories; never retain the ACK nonce here.
+function noteDrainAckDisposition(peer, key) {
+  const counts = peer.drainAckDisposition ??= {};
+  counts[key] = Math.min(65535, (counts[key] || 0) + 1);
+}
+function drainAckDispositionSnapshot(peer) {
+  const counts = peer.drainAckDisposition;
+  return {
+    accepted: counts?.accepted || 0,
+    notReady: counts?.notReady || 0,
+    staleOrMismatched: counts?.staleOrMismatched || 0,
+    deadlineExpired: counts?.deadlineExpired || 0,
+    noActiveDrain: counts?.noActiveDrain || 0,
+  };
+}
 function sendPeer(peer, control) {
   if (!peer?.ready || peer.channel?.readyState !== 'open') {
     if (TRANSFER_CONTROLS.has(control.kind)) countTransfer(peer, 'send-unavailable');
@@ -2156,6 +2176,7 @@ async function receiveChannel(peer, data) {
       countTransfer(peer, 'catalog-ignored-unready');
       noteRecoveryCatalogBlocked(peer, msg, 'peer-unready');
     }
+    if (msg.kind === 'file-drain-ack') noteDrainAckDisposition(peer, 'notReady');
     if (TRANSFER_CONTROLS.has(msg.kind)) countTransfer(peer, 'control-ignored-unready');
     return;
   }
@@ -2202,7 +2223,13 @@ async function receiveChannel(peer, data) {
     finishSendDrain(peer);
   } else if (msg.kind === 'file-drain-ack') {
     const drain = peer.receiveDrain;
-    if (!drain || drain.failed || !drain.nonce || msg.nonce !== drain.nonce) return;
+    if (!drain || drain.failed || !drain.nonce || msg.nonce !== drain.nonce) {
+      noteDrainAckDisposition(peer, !drain ? 'noActiveDrain'
+        : drain.deadlineExpired && drain.nonce && msg.nonce === drain.nonce
+          ? 'deadlineExpired' : 'staleOrMismatched');
+      return;
+    }
+    noteDrainAckDisposition(peer, 'accepted');
     clearTimeout(drain.timer);
     peer.receiveDrain = null;
     requestSharedOffers(peer, true);
@@ -3069,6 +3096,7 @@ function beginReceiveDrain(peer) {
         drain.nonce !== nonce || !peer.ready) return;
     if (drain.tries >= RECEIVE_DRAIN_MAX) {
       drain.failed = true;
+      drain.deadlineExpired = true;
       drain.timer = null;
       for (const job of state.jobs) {
         if (job.peerId !== peer.id || !job.recovering) continue;
@@ -4280,6 +4308,7 @@ function diagnosticsSnapshot() {
         catalogRefreshRequestsReceived: peer.transferEvents?.['catalog-refresh-request:received'] || 0,
         drainRequestsSent: peer.transferEvents?.['file-drain-request:sent'] || 0,
         drainAcksReceived: peer.transferEvents?.['file-drain-ack:received'] || 0,
+        drainAckDisposition: drainAckDispositionSnapshot(peer),
         drainPending: Boolean(peer.receiveDrain && !peer.receiveDrain.failed),
         drainFailed: Boolean(peer.receiveDrain?.failed),
         catalogRequestsSent: peer.transferEvents?.['file-list-request:sent'] || 0,

@@ -4636,13 +4636,17 @@ test('drain replay: all three matching ACKs arriving after the deadline stay cou
   assert.equal(evidence.recovery.terminal.elapsedMs,95000);
   assert.equal(transfer.drainRequestsSent,3);
   assert.equal(transfer.drainAcksReceived,3);
+  assert.deepEqual(JSON.parse(JSON.stringify(transfer.drainAckDisposition)), {
+    accepted:0,notReady:0,staleOrMismatched:0,deadlineExpired:3,noActiveDrain:0,
+  });
   assert.equal(transfer.drainFailed,true);
   assert.equal(transfer.lastEvent,'file-drain-ack:received');
   assert.equal(transfer.endsVerified,0);
   assert.equal(t.receiver.savedBlobs.length,0);
   assert.equal(messagesOf(t.receiverMessages,'request-file').length,1);
   console.log('DRAIN_REPLAY_EVIDENCE '+JSON.stringify({
-    scope:'two-controllers-mocked-ordered-transport',receivedAckAfterDeadline:3,ignoredTailFrames:215,
+    scope:'two-controllers-mocked-ordered-transport',rawAcks:transfer.drainAcksReceived,
+    disposition:transfer.drainAckDisposition,ignoredTailFrames:215,
     resumedBytes:evidence.resumedBytes,resumeCount:evidence.resumeCount,
     requests:messagesOf(t.receiverMessages,'request-file').length,terminal:evidence.recovery.terminal,
   }));
@@ -4709,6 +4713,7 @@ test('sender resends its pending ordered drain ACK as soon as its selected path 
   assert.equal(messagesOf(t.senderMessages,'file-drain-ack').length,1);
   assert.equal(messagesOf(t.senderMessages,'file-drain-ack')[0].nonce,nonce);
   await flushUntil(()=>t.receiver.state.jobs[0].url);
+  assert.equal(t.receiver.run('diagnosticsSnapshot().peers[0].transfer.drainAckDisposition.accepted'),1);
   assert.equal(messagesOf(t.receiverMessages,'request-file').length,2);
   assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(original));
 });
@@ -4844,6 +4849,37 @@ function pendingRtcRecovery() {
     state.peers.get('sender').ready=true;beginReceiveDrain(state.peers.get('sender'));`);
   return t;
 }
+
+test('drain ACK classification preserves the unready, matching, and no-active barriers',async()=>{
+  const t=await linkedFilePeers(), p=t.b, nonce='fixture-current-drain';
+  p.receiveDrain={nonce,failed:false,timer:null};
+  const deliver=value=>t.receiver.run('receiveChannel(state.peers.get("sender"),'+
+    JSON.stringify(JSON.stringify({kind:'file-drain-ack',nonce:value}))+')');
+  p.ready=false;
+  await deliver(nonce);
+  assert.equal(p.receiveDrain.nonce,nonce);
+  p.ready=true;
+  await deliver('previous-drain-nonce');
+  assert.equal(p.receiveDrain.nonce,nonce);
+  await deliver(nonce);
+  assert.equal(p.receiveDrain,null);
+  await deliver(nonce);
+  // A separately failed channel is not evidence of a timer expiry.
+  p.receiveDrain={nonce,failed:true};
+  await deliver(nonce);
+  assert.ok(p.receiveDrain.failed);
+  const snapshot=t.receiver.run('diagnosticsSnapshot().peers[0].transfer');
+  assert.equal(snapshot.drainAcksReceived,5);
+  assert.equal(snapshot.lastEvent,'file-drain-ack:received');
+  const disposition=JSON.parse(JSON.stringify(snapshot.drainAckDisposition));
+  assert.deepEqual(disposition,{
+    accepted:1,notReady:1,staleOrMismatched:2,deadlineExpired:0,noActiveDrain:1,
+  });
+  const evidence=JSON.stringify(disposition);
+  for(const privateValue of [nonce,'previous-drain-nonce','5832']) assert.ok(!evidence.includes(privateValue));
+  assert.equal(messagesOf(t.receiverMessages,'request-file').length,0);
+});
+
 test('RTC drain without ACK is bounded; legacy sender never receives a new raw request',()=>{
   const t=pendingRtcRecovery(),p=t.state.peers.get('sender');
   for(let i=0;i<3;i++){
