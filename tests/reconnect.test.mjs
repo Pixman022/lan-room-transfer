@@ -5522,7 +5522,7 @@ test('clear terminal receive records without deleting saved disk data or active/
   assert.equal(t.state.queue[0],queued);
   assert.equal(cached.url,'blob:keep');
   assert.deepEqual(t.revokedUrls,[]);
-  assert.equal(t.elements.get('request-count').textContent,'6 个文件 · 2 条历史');
+  assert.equal(t.elements.get('request-count').textContent,'8 个文件');
   assert.equal(t.run("window.messages.filter(m=>m.type==='handoff'&&m.releasedJobKey).length"),5);
   assert.equal(t.run("window.messages.filter(m=>m.type==='snapshot').at(-1).view.jobs.length"),5);
 });

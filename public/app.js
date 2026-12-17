@@ -102,7 +102,7 @@ const debugStartedAt = Date.now();
 const debugEvents = [];
 const $ = id => document.getElementById(id);
 let homeEnglish = false;
-let peerListChoice = null, historyExpanded = true, fileTab = 'share';
+let peerListChoice = null, fileTab = 'share';
 let lastFeedbackText = '', lastToastText = '';
 // Presentation only. Keep protocol values and receive-job statuses canonical
 // so language changes never change retry, recovery or mirror behavior.
@@ -166,7 +166,6 @@ const englishMessages = {
   "移除": "Remove",
   "撤回": "Withdraw",
   "可保存": "Ready to save",
-  "接收记录": "Receive history",
   "请选择文件，准备同步接收": "Choose a file to prepare synchronized receiving.",
   "当前没有可准备的文件或设备直连未就绪": "No file available, or the device is not ready.",
   "本机已准备接收。请继续准备另外两台设备，最后只在 A 点击“同步开始”。": "This device is ready. Prepare the other two, then start only on A.",
@@ -1075,7 +1074,7 @@ function showRoom(visible) {
   $('room-screen').hidden = !visible;
   $('home-screen').hidden = visible;
   $(visible ? 'room-toast-slot' : 'home-toast-slot').append($('toast'));
-  if (!visible) { peerListChoice = null; historyExpanded = true; fileTab = 'share'; }
+  if (!visible) { peerListChoice = null; fileTab = 'share'; }
   syncFileTabs();
   if (!visible && $('action-confirmation').open) $('action-confirmation').close('cancel');
   paintFeedback();
@@ -4601,7 +4600,7 @@ function renderRoomFiles() {
   const jobsByFile = new Map(state.jobs.map(job =>
     [`${job.peerId}:${job.offerId}:${job.fileId}`, job]));
   const shownJobs = new Set();
-  let sharedCount = 0, pendingCount = 0;
+  let receiveCount = 0, pendingCount = 0;
 
   function appendFileRow(container, file, offer, job) {
     const row = elem('div', job ? 'file-row job-row' : 'file-row');
@@ -4685,29 +4684,38 @@ function renderRoomFiles() {
     container.append(row);
   }
 
-  // Several batches from one real device are separate offers in the
-  // protocol, but belong under ONE device heading in the room UI.
-  const offersByPeer = new Map();
+  // All current offers and retained local receive jobs use the same
+  // source-device grouping. A withdrawn/offline source must never hide
+  // a completed cache or recovering receive, or create a history list.
+  const entriesByPeer = new Map();
+  const entriesFor = peerId => {
+    if (!entriesByPeer.has(peerId)) entriesByPeer.set(peerId, []);
+    return entriesByPeer.get(peerId);
+  };
   for (const offer of offers) {
-    if (!offersByPeer.has(offer.peerId)) offersByPeer.set(offer.peerId, []);
-    offersByPeer.get(offer.peerId).push(offer);
+    const entries = entriesFor(offer.peerId);
+    for (const file of offer.files) {
+      const job = jobsByFile.get(`${offer.peerId}:${offer.offerId}:${file.id}`);
+      if (job) shownJobs.add(job);
+      entries.push({offer, file, job});
+    }
   }
-  for (const [peerId, peerOffers] of offersByPeer) {
+  for (const job of state.jobs) {
+    if (!shownJobs.has(job)) entriesFor(job.peerId).push({offer:null, file:job, job});
+  }
+  for (const [peerId, entries] of entriesByPeer) {
     const peer = state.peers.get(peerId);
-    const entries = peerOffers.flatMap(offer =>
-      offer.files.map(file => ({ offer, file })));
     const group = elem('div', 'request');
     const top = elem('div', 'request-head');
     top.append(elem('strong', '', peer ? peerDisplayName(peer) : uiText('已离线设备')),
       elem('small', '', fileCountText(entries.length)));
     group.append(top);
-    for (const { offer, file } of entries) {
-      const job = jobsByFile.get(`${offer.peerId}:${offer.offerId}:${file.id}`);
-      if (job) shownJobs.add(job);
+    for (const {offer, file, job} of entries) {
       appendFileRow(group, file, offer, job);
-      sharedCount += 1;
+      receiveCount += 1;
     }
-    const pending = entries.filter(({ file }) => file.status === 'pending');
+    // Retained jobs are not live shares and cannot join Receive all.
+    const pending = entries.filter(({offer, file}) => offer && file.status === 'pending');
     pendingCount += pending.length;
     if (pending.length > 1) {
       const foot = elem('div', 'request-footer');
@@ -4720,44 +4728,11 @@ function renderRoomFiles() {
     root.append(group);
   }
 
-  // Keep locally saved files and terminated jobs available after a sender
-  // withdraws a file or leaves the room; never render the same job twice.
-  const olderJobs = state.jobs.filter(job => !shownJobs.has(job));
-  if (olderJobs.length) {
-    const group = elem('div', 'request history-group');
-    const top = elem('div', 'request-head');
-    const saving = olderJobs.filter(job => job.url).length;
-    const live = olderJobs.some(job => !settledReceiveRecord(job));
-    if (live) historyExpanded = true;
-    top.append(elem('strong', '', uiText('接收记录')),
-      elem('small', '', fileCountText(olderJobs.length) +
-        (saving ? tr(` · ${saving} 可保存`,` · ${saving} ready to save`) : '')));
-    if (!live) {
-      const button = addButton(top, '', () => {
-        historyExpanded = !historyExpanded;
-        paintHistoryDisclosure();
-      }, 'text-button disclosure-button');
-      const label = elem('span');
-      button.replaceChildren(label, lucideIcon('chevron-down',16));
-      function paintHistoryDisclosure() {
-        group.setAttribute('data-collapsed', String(!historyExpanded));
-        button.setAttribute('aria-expanded', String(historyExpanded));
-        label.textContent = historyExpanded ? tr('收起','Collapse') : tr('展开','Expand');
-      }
-      paintHistoryDisclosure();
-    }
-    group.append(top);
-    for (const job of [...olderJobs].reverse()) appendFileRow(group, job, null, job);
-    root.append(group);
-  } else historyExpanded = true;
-
-  // Count currently shared remote files separately from retained history.
-  // A job still attached to a share is counted once, not twice.
-  $('request-count').textContent = fileCountText(sharedCount) + (olderJobs.length ? tr(` · ${olderJobs.length} 条历史`, ` · ${olderJobs.length} history`) : '');
+  $('request-count').textContent = fileCountText(receiveCount);
   const clearCache = $('clear-download-cache');
   clearCache.hidden = !state.jobs.some(canClearReceiveCache);
   clearCache.disabled = mirrorActionsUnavailable();
-  $('receive-tab-count').textContent = String(sharedCount + olderJobs.length);
+  $('receive-tab-count').textContent = String(receiveCount);
   const ongoing = state.jobs.filter(job => !settledReceiveRecord(job)).length;
   const saving = state.jobs.filter(job => job.url).length;
   const parts = [
@@ -4769,7 +4744,7 @@ function renderRoomFiles() {
   const status = parts.join(' · ');
   if (summary.textContent !== status) summary.textContent = status;
   summary.hidden = !status;
-  if (!sharedCount && !olderJobs.length) root.append(elem('p', 'empty', uiText('暂无文件')));
+  if (!receiveCount) root.append(elem('p', 'empty', uiText('暂无文件')));
   syncReceiveRateTicker();
   qaRender();
 }

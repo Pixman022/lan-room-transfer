@@ -1022,32 +1022,46 @@ with sync_playwright() as playwright:
         assert page.evaluate('window.__messages.filter(m => m.packet.kind === "file-withdraw").length') == 3
         if width <= 860:
             page.locator('#receive-tab').click()
-        # Files shared by disconnected uploader disappear, rather than implying cloud storage.
+        # Withdraw just the completed share. Keep the local download in
+        # the same ordinary source group as the other live receive.
+        page.evaluate('withdrawPeerFile("peer-1","received",state.jobs.find(job => job.url).fileId)')
+        incoming = page.locator('#incoming-requests')
+        assert incoming.locator('.request').count() == 1
+        assert incoming.locator('.file-row').count() == 2
+        assert incoming.locator('a.download-link[download="Design.pdf"]').count() == 1
+        assert page.locator('#request-count').inner_text() == '2 个文件'
+        assert incoming.locator('.history-group,.disclosure-button').count() == 0
+        assert '接收记录' not in incoming.inner_text()
+        # Reannounce the same source file. The retained job is attached
+        # to it exactly once, rather than producing a duplicate row.
+        page.evaluate("""() => {
+            const job = state.jobs.find(job => job.url);
+            const offer = state.offers.get('peer-1:received');
+            offer.files.push({id:job.fileId,name:job.name,size:job.size,status:'complete'});
+            renderRoomFiles();
+        }""")
+        assert incoming.locator('.request').count() == 1
+        assert incoming.locator('.file-row').count() == 2
+        assert incoming.locator('a.download-link[download="Design.pdf"]').count() == 1
+        # The offline uploader's unreceived offers disappear, but local
+        # jobs stay in the same ordinary list, without a history section.
         page.evaluate('''async () => {
             const d = window.__demo;
             await d.handleServer({type:'peer-offline', id:'peer-1'});
         }''')
-        assert page.locator('#incoming-requests .request').count() == 1
-        assert '接收记录' in page.locator('#incoming-requests').inner_text()
-        assert page.locator('#incoming-requests .file-row').count() == 2
-        assert page.locator('#incoming-requests a.download-link[download="Design.pdf"]').count() == 1
+        assert incoming.locator('.request').count() == 1
+        assert '已离线设备' in incoming.locator('.request-head').inner_text()
+        assert '接收记录' not in incoming.inner_text()
+        assert incoming.locator('.file-row').count() == 2
+        assert incoming.locator('a.download-link[download="Design.pdf"]').is_visible()
+        assert page.locator('#request-count').inner_text() == '2 个文件'
         page.screenshot(path=str(ROOT / 'docs' / f'room-{label}-queue-static.png'), full_page=True)
-        # The disconnected receive is still recovering. Keep its Cancel action
-        # visible, then verify folding only after the user cancels that task.
-        history_toggle = page.locator('.history-group .disclosure-button')
         assert page.evaluate('state.jobs.some(job => job.recovering)')
-        assert history_toggle.count() == 0
-        page.locator('.history-group').get_by_role('button', name='取消', exact=True).click()
+        incoming.get_by_role('button', name='取消', exact=True).click()
         assert not page.evaluate('state.jobs.some(job => job.recovering)')
-        assert history_toggle.is_visible()
-        history_toggle.click()
-        assert history_toggle.get_attribute('aria-expanded') == 'false'
-        assert page.locator('.history-group a.download-link').is_hidden()
-        assert '可保存' in page.locator('.history-group .request-head').inner_text()
+        assert incoming.locator('.history-group,.disclosure-button').count() == 0
         page.evaluate('renderRoomFiles()')
-        assert history_toggle.get_attribute('aria-expanded') == 'false'
-        history_toggle.click()
-        assert page.locator('.history-group a.download-link').is_visible()
+        assert incoming.locator('a.download-link[download="Design.pdf"]').is_visible()
         # Long device and file names must wrap, rather than create horizontal overflow.
         page.evaluate("""() => {
             state.peers.get('peer-2').name = 'W'.repeat(40);
@@ -1056,7 +1070,7 @@ with sync_playwright() as playwright:
             renderPeers(); renderRoomFiles();
         }""")
         assert page.locator('#peer-list .item-info strong').evaluate_all("nodes => nodes.every(n => n.scrollWidth <= n.clientWidth + 1)")
-        assert page.locator('.history-group .item-info strong').evaluate_all("nodes => nodes.every(n => n.scrollWidth <= n.clientWidth + 1)")
+        assert page.locator('#incoming-requests .item-info strong').evaluate_all("nodes => nodes.every(n => n.scrollWidth <= n.clientWidth + 1)")
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth'), f'{label} horizontal overflow'
         if width > 860:

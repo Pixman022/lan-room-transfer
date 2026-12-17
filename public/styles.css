@@ -612,7 +612,6 @@ html[data-home-theme="dark"] #room-screen .device-status.ready {color:#9fd5bb;}
 #room-screen .peer-preview-extra,.peer-summary-status {font-size:11px;color:var(--muted);}
 #room-screen .peer-summary-status.failed {color:var(--danger);}
 #room-screen .device-status {line-height:1.35;}
-#room-screen .history-group[data-collapsed="true"] > .file-row {display:none;}
 #room-screen .drop-add-icon {display:none;}
 #room-screen .drop-zone[data-compact="true"] .drop-symbol svg:not(.drop-add-icon) {display:none;}
 #room-screen .drop-zone[data-compact="true"] .drop-add-icon {display:block;}
