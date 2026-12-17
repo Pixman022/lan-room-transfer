@@ -949,6 +949,8 @@ test('an unsafe selected candidate immediately stops transfer without retrying o
     'route denial must stop the remaining chunks');
   assert.equal(t.sender.transportTimers.size,1,'no route-check retry timer on unsafe candidate');
   assert.equal(t.receiver.savedBlobs.length,0,'partial received file is never saved');
+  assert.equal(t.receiver.run('diagnosticsSnapshot().receive.recent[0].pathFailure.code'),'non-host');
+  assert.equal(t.receiver.run('diagnosticsSnapshot().receive.recent[0].pathFailure.checkpoint'),'mid-transfer');
   assert.equal(t.sender.run('diagnosticsSnapshot().peers[0].transfer.pathRechecksRetried'),0);
   assert.equal(t.sender.run('diagnosticsSnapshot().peers[0].transfer.pathRechecksFailed'),1);
 });
@@ -973,6 +975,8 @@ test('persistent absent ICE statistics fail closed after a bounded adaptive paus
   assert.equal(diag.pathRechecksRecovered,0);
   assert.equal(diag.pathRechecksFailed,1);
   assert.equal(diag.lastPathRecheckCode,'pair-unavailable');
+  assert.equal(t.receiver.run('diagnosticsSnapshot().receive.recent[0].pathFailure.code'),'pair-unavailable');
+  assert.equal(t.receiver.run('diagnosticsSnapshot().receive.recent[0].pathFailure.checkpoint'),'mid-transfer');
   const retained = diag.lastFailedPath;
   assert.equal(retained.attempt, t.a.attempt);
   assert.equal(retained.code, 'pair-unavailable');
@@ -5518,6 +5522,24 @@ test('ordinary and QA diagnostics use fixed statuses instead of arbitrary error 
   for(const value of ['private-file.bin','private-token','fd12:3456::9','private.local']) {
     assert.ok(!JSON.stringify(await t.run('buildDiagnosticsReport()')).includes(value),value);
   }
+});
+test('receiver diagnostics allowlist exact path failures and omit arbitrary sender text',()=>{
+  const t=harness();
+  t.run(`state.jobs=[
+    {size:1,received:0,status:'失败：文件启动前路径检查失败（stats-error）'},
+    {size:1,received:0,status:'失败：传输途中路径检查失败（private-token）'},
+    {size:1,received:0,status:'失败：传输途中路径检查失败（non-host） private-file.bin 192.168.1.2'}
+  ]`);
+  const report=t.run('diagnosticsSnapshot()');
+  const recent=report.receive.recent;
+  assert.equal(recent[0].pathFailure.checkpoint,'before-start');
+  assert.equal(recent[0].pathFailure.code,'stats-error');
+  assert.equal(recent[1].pathFailure.checkpoint,'mid-transfer');
+  assert.equal(recent[1].pathFailure.code,'unknown');
+  assert.equal(recent[2].pathFailure.checkpoint,'unknown');
+  assert.equal(recent[2].pathFailure.code,'unknown');
+  for(const secret of ['private-token','private-file.bin','192.168.1.2'])
+    assert.ok(!JSON.stringify(report).includes(secret),secret);
 });
 test('normal mirror omits owner QA timing diagnostics',()=>{
   const t=harness();
