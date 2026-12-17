@@ -1956,6 +1956,9 @@ async function restorePeerAfterTransientDisconnect(peer) {
     peer.readyPathRechecks = 0;
     peer.reason = '文件直连就绪';
     clearTimeout(peer.connectTimer);
+    // An authorized drain ACK may have been stranded when the old send
+    // finished while this endpoint was temporarily not ready.
+    finishSendDrain(peer);
     // Metadata is safe to replay on a freshly re-verified P2P connection.
     // Recipients deduplicate by offerId; refresh requests are sequenced.
     peer.syncedOffers.clear();
