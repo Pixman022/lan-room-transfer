@@ -148,10 +148,184 @@ window.__rtcPickerFixture=async()=>{
 };
 """
 
+# Test-only hooks on the application ACK handler and source read timing.
+# Do not replace WebSocket/RTCDataChannel, selected-pair stats, path approval,
+# native heartbeat timing, the file checksum or the download destination.
+FAULT_INSTRUMENT = """
+const nativeHandleServer = handleServer;
+let heldAck = null, fault = null, pinned = null, releaseRead = null;
+function receiveEvidence() {
+  const job = state.active, peer = job && state.peers.get(job.peerId);
+  const health = diagnosticsSnapshot().signalKeepalive;
+  return {
+    received:job?.received ?? 0, receiving:job?.status==='传输中',
+    sameSocket:!!pinned && state.ws===pinned.ws,
+    samePeer:!!pinned && peer===pinned.peer,
+    sameChannel:!!pinned && peer?.channel===pinned.channel,
+    sameJob:!!pinned && job===pinned.job,
+    native:peer?.channel instanceof RTCDataChannel,
+    verified:!!peer?.verified && !!peer?.ready && !!peer?.remoteReady,
+    retryPending:health.retryPending, firstMisses:health.firstMisses,
+    recovered:health.recoveredAfterMiss, timeouts:health.timeouts,
+    disconnects:health.disconnects,
+  };
+}
+window.__rtcArmAckFault=()=>{
+  heldAck=null; pinned=null;
+  fault={phase:'armed',baseline:diagnosticsSnapshot().signalKeepalive};
+};
+handleServer=async msg=>{
+  if (msg.type==='keepalive-ack' && fault?.phase==='armed' &&
+      msg.seq===signalKeepalivePending && signalKeepaliveRetry===null) {
+    heldAck=msg.seq;
+    fault.phase='held';
+    return; // simulate one missing application ACK, not native WS closure
+  }
+  if (msg.type==='keepalive-ack' && fault?.phase==='held' &&
+      signalKeepaliveRetry?.seq===heldAck && msg.seq===signalKeepalivePending) {
+    fault.before=receiveEvidence();
+    await nativeHandleServer(msg);
+    fault.after=receiveEvidence();
+    fault.phase='recovered';
+    return;
+  }
+  return nativeHandleServer(msg);
+};
+window.__rtcFault=()=>fault;
+window.__rtcReceiveEvidence=receiveEvidence;
+window.__rtcPinReceive=()=>{
+  const job=state.active, peer=state.peers.get(job?.peerId);
+  if (!job || !peer || !peer.ready) throw Error('no verified active receive');
+  pinned={job,peer,channel:peer.channel,ws:state.ws};
+  return receiveEvidence();
+};
+// Hold only the second ordinary source batch, allowing actual RTC frames
+// from the first batch to arrive. No fabricated bytes or progress.
+window.__rtcGateSource=name=>{
+  const source=[...state.outbound.values()].flatMap(files=>[...files.values()])
+    .find(file=>file.name===name);
+  if (!source || source.size<=ORDINARY_READ_BATCH_BYTES) throw Error('missing test source');
+  const slice=source.slice.bind(source);
+  let gated=false;
+  source.slice=(...args)=>{
+    const part=slice(...args);
+    if (!gated && args[0]===ORDINARY_READ_BATCH_BYTES) {
+      gated=true;
+      const read=part.arrayBuffer.bind(part);
+      part.arrayBuffer=async()=>{
+        await new Promise(resolve=>{releaseRead=resolve;});
+        return read();
+      };
+    }
+    return part;
+  };
+};
+window.__rtcSourceHeld=()=>releaseRead!==null;
+window.__rtcReleaseSource=()=>{
+  const release=releaseRead;
+  if (!release) throw Error('source not held');
+  releaseRead=null;
+  release();
+};
+window.__rtcCloseSignal=()=>state.ws.close();
+window.__rtcResumeEvidence=name=>{
+  const job=state.jobs.find(j=>j.name===name);
+  const peer=job && state.peers.get(job.peerId);
+  return {
+    sameJob:!!pinned && job===pinned.job,
+    newSocket:!!pinned && !!state.ws && state.ws!==pinned.ws,
+    newPeer:!!pinned && !!peer && peer!==pinned.peer,
+    native:peer?.channel instanceof RTCDataChannel,
+    verified:!!peer?.ready && !!peer?.verified && !!peer?.remoteReady,
+    resumedBytes:job?.resumedBytes||0,resumeCount:job?.resumeCount||0,
+    saved:!!job?.url,disconnects:diagnosticsSnapshot().signalKeepalive.disconnects
+  };
+};
+"""
+
 
 def inject_observation(route):
     response = route.fetch()
-    route.fulfill(response=response, body=response.body().decode("utf-8") + INSTRUMENT)
+    route.fulfill(response=response, body=response.body().decode("utf-8") + INSTRUMENT + FAULT_INSTRUMENT)
+
+
+def stage_gated_receive(a, b, name, payload):
+    a.locator("#send-files").set_input_files([
+        {"name": name, "mimeType": "application/octet-stream", "buffer": payload},
+    ])
+    a.locator("#sent-files").get_by_text(name, exact=True).wait_for(timeout=8000)
+    a.evaluate("(name) => window.__rtcGateSource(name)", name)
+    row = b.locator("#incoming-requests .file-row").filter(has_text=name)
+    row.get_by_role("button", name="接收", exact=True).click(timeout=8000)
+    a.wait_for_function("window.__rtcSourceHeld()", timeout=8000)
+    b.wait_for_function("""() => {
+        const e=window.__rtcReceiveEvidence();
+        return e.receiving && e.received===256*1024 && e.native && e.verified;
+    }""", timeout=8000)
+    return row, b.evaluate("window.__rtcPinReceive()")
+
+
+def verify_ordinary_download(b, row, name, expected):
+    link = row.locator("a.download-link")
+    with b.expect_download(timeout=90000) as info:
+        link.click(timeout=90000)
+    assert info.value.suggested_filename == name
+    saved = Path(info.value.path()).read_bytes()
+    assert saved == expected
+    assert hashlib.sha256(saved).digest() == hashlib.sha256(expected).digest()
+
+
+def heartbeat_fault_attempt(a, b):
+    # Real 20 s watchdog intervals: drop a single received application ACK,
+    # keep the native signaling socket open, then let its confirmation ACK
+    # settle the existing active transfer. No test-only shortened deadlines.
+    b.evaluate("window.__rtcArmAckFault()")
+    b.wait_for_function("window.__rtcFault().phase==='held'", timeout=30000)
+    name = "native-heartbeat-delay.bin"
+    payload = b"H" * (1024 * 1024 + 18) + b"!"
+    row, pinned = stage_gated_receive(a, b, name, payload)
+    try:
+        b.wait_for_function("window.__rtcFault().phase==='recovered'", timeout=28000)
+        evidence = b.evaluate("window.__rtcFault()")
+        baseline, before, after = (evidence[key] for key in ("baseline", "before", "after"))
+        assert pinned["received"] == 256 * 1024, pinned
+        for point in (before, after):
+            assert all(point[k] for k in ("sameSocket", "samePeer", "sameChannel",
+                                        "sameJob", "native", "verified", "receiving")), point
+            assert point["received"] == pinned["received"], point
+            assert point["disconnects"] == baseline["disconnects"], point
+            assert point["timeouts"] == baseline["timeouts"], point
+            assert point["firstMisses"] == baseline["firstMisses"] + 1, point
+        assert before["retryPending"] and not after["retryPending"], evidence
+        assert after["recovered"] == baseline["recoveredAfterMiss"] + 1, evidence
+    finally:
+        a.evaluate("window.__rtcReleaseSource()")
+    verify_ordinary_download(b, row, name, payload)
+    print("PASS: native RTC transfer retained channel and bytes across a missed heartbeat and verified download",
+          json.dumps(evidence, ensure_ascii=False))
+
+
+def signal_close_attempt(a, b):
+    # A real browser WebSocket close is different from one missed heartbeat.
+    # The old authorization must be revoked, then an ordinary receive resumes
+    # only after the same catalog reappears on a newly verified native channel.
+    name = "native-verified-resume.bin"
+    payload = b"R" * (1024 * 1024 + 18) + b"?"
+    row, pinned = stage_gated_receive(a, b, name, payload)
+    try:
+        b.evaluate("window.__rtcCloseSignal()")
+        b.wait_for_function("""() => window.__rtcReceiveEvidence().disconnects >
+            """ + str(pinned["disconnects"]), timeout=8000)
+    finally:
+        a.evaluate("window.__rtcReleaseSource()")
+    verify_ordinary_download(b, row, name, payload)
+    evidence = b.evaluate("(name) => window.__rtcResumeEvidence(name)", name)
+    assert all(evidence[k] for k in ("sameJob", "newSocket", "newPeer", "native",
+                                     "verified", "saved")), evidence
+    assert evidence["resumedBytes"] == pinned["received"] and evidence["resumeCount"] == 1, evidence
+    assert evidence["disconnects"] == pinned["disconnects"] + 1, evidence
+    print("PASS: actual WebSocket close rebuilt verified RTC and resumed from hash-verified prefix",
+          json.dumps(evidence, ensure_ascii=False))
 
 
 def app_attempt(browser):
@@ -219,6 +393,8 @@ def app_attempt(browser):
         with b.expect_download(timeout=30000) as info:
             link.click(timeout=30000)
         assert Path(info.value.path()).read_bytes() == b"native normal"
+        heartbeat_fault_attempt(a, b)
+        signal_close_attempt(a, b)
         assert not errors, errors
         print("PASS: actual app signalling, verified native RTC, streamed OPFS commit and normal download", json.dumps(result))
         return "passed"
