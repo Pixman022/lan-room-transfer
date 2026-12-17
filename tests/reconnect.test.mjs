@@ -4254,6 +4254,67 @@ test('repeated confirmed socket losses before file-start exhaust the existing at
   assert.equal(t.state.jobs.length,1,'reconnects never duplicate the receive job');
 });
 
+test('four peer removals exhaust only the interrupted file; untouched queue still completes',async()=>{
+  const t=harness({realChecksum:true});
+  t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  await join(t,t.FakeWebSocket.sockets[0]);
+  const sourceFiles=['first','second','third'].map((id)=>({id,name:id+'.bin',size:5}));
+  const catalog={kind:'file-list',offerId:'offer-batch',files:sourceFiles};
+  const replay=()=>t.run('receiveChannel(state.peers.get("sender"),'+JSON.stringify(JSON.stringify(catalog))+')');
+  const attach=async n=>{
+    await t.run('createPeer("sender","Desktop",true,"gen-'+n+'")');
+    t.run(`window.sent=[];{
+      const p=state.peers.get('sender');p.ready=true;p.verified=true;
+      p.channel.readyState='open';p.pc.connectionState='connected';
+      p.pc.iceConnectionState='connected';
+      p.channel.send=data=>window.sent.push(JSON.parse(data));
+    }`);
+    await replay();
+  };
+  const requests=()=>t.run('window.sent.filter(m=>m.kind==="request-file").map(m=>m.fileId)');
+  await attach(0);
+  t.run('state.offers.get("sender:offer-batch").files.forEach(file=>acceptFile(state.offers.get("sender:offer-batch"),file))');
+  const [first,second,third]=t.state.jobs;
+  assert.equal(t.state.active,first);
+  for(let n=1;n<=4;n++){
+    t.run('dropPeer("sender","gen-'+(n-1)+'")');
+    assert.equal(first.peerRecoveryCount,n);
+    for(const job of [second,third]){
+      assert.equal(job.recovering,true);
+      assert.equal(job.peerRecoveryCount||0,0);
+      assert.ok(job.peerRecoveryUntil);
+    }
+    await attach(n);
+    assert.equal(t.state.jobs.length,3);
+    if(n<=3){
+      assert.equal(t.state.active,first);
+      assert.deepEqual(Array.from(requests()),['first']);
+      assert.equal(t.state.queue.length,2);
+    }else{
+      assert.equal(first.status,'失败：连接多次中断，请手动重试');
+      assert.equal(t.state.active,second);
+      assert.deepEqual(Array.from(requests()),['second']);
+      assert.equal(t.state.queue.length,1);
+    }
+  }
+  for(const job of [second,third]){
+    assert.equal(t.state.active,job);
+    assert.equal(job.peerRecoveryCount||0,0);
+    assert.equal(job.fromHandoff,false);
+    const control=packet=>t.run('receiveChannel(state.peers.get("sender"),'+JSON.stringify(JSON.stringify(packet))+')');
+    await control({kind:'file-start',offerId:'offer-batch',fileId:job.fileId,size:5});
+    t.run("window.testFrame=new ArrayBuffer(5);new Uint8Array(window.testFrame).set([104,101,108,108,111]);handleBinary(state.peers.get('sender'),window.testFrame)");
+    await control({kind:'file-end',offerId:'offer-batch',fileId:job.fileId,sha256:await realSha256Hex(new Blob(['hello']))});
+    assert.equal(job.status,'校验通过，点击保存');
+  }
+  assert.deepEqual(Array.from(requests()),['second','third']);
+  assert.equal(t.state.active,null);
+  assert.equal(t.state.queue.length,0);
+  assert.equal(t.savedBlobs.length,2);
+  for(const blob of t.savedBlobs)assert.equal(await blob.text(),'hello');
+  assert.equal(t.state.jobs.length,3);
+});
+
 // Same-channel recovery must drain the old ordinary raw-frame send before
 // restarting the authorized job. A catalog replay is not a drain ACK.
 for (const trigger of ['RTC interruption','receiver stall','sender stall','unsafe stall']) {
@@ -4335,7 +4396,8 @@ test(trigger+' retains the verified prefix and queued intent; drains only after 
   assert.equal(requestCount(),3,'one original request and one restart per unfinished file');
   assert.equal(t.b.receiveDrain,null);
   assert.equal(active.peerRecoveryCount,1);
-  assert.equal(queued.peerRecoveryCount,1);
+  assert.equal(queued.peerRecoveryCount||0,0,'waiting file has not spent a transfer attempt');
+  assert.equal(queued.fromHandoff,false,'peer recovery does not enable tab handoff retries');
   assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(original));
   assert.equal(await t.receiver.savedBlobs[1].text(),'queued next file');
   assert.equal(t.receiver.run('diagnosticsSnapshot().receive.recent[0].connectionRestarts'),1);

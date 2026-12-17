@@ -3154,10 +3154,11 @@ function suspendReceivesForSignalRecovery(onlyPeer = null, closing = false) {
     const matchable = typeof job.offerId === 'string' &&
       typeof job.fileId === 'string' && typeof job.name === 'string' &&
       Number.isSafeInteger(job.size) && job.size >= 0;
-    // Count an interrupted active attempt even when a signaling failure
-    // happened before the first resumable byte. An untouched queued job
-    // does not consume a new attempt solely because the socket was lost.
-    if ((onlyPeer || active === job || retain) && !job.recovering)
+    // Charge only the interrupted active attempt, including a zero-byte
+    // attempt. A queued job (even one retaining an earlier prefix) has
+    // not begun another attempt and must not inherit the active file's
+    // failure budget when its peer disconnects or is replaced.
+    if (active === job && !job.recovering)
       job.peerRecoveryCount = (job.peerRecoveryCount || 0) + 1;
     const exhausted = (job.peerRecoveryCount || 0) > PEER_RECEIVE_RECOVERY_MAX;
     job.recovering = matchable && !exhausted;
@@ -3213,10 +3214,11 @@ function restartHandoffReceives(offer) {
     job.recovering = false;
     clearTimeout(job.handoffRetryTimer);
     job.handoffRetryTimer = null;
-    job.peerRecoveryUntil = null;
-    // The new RTC recovery already has its own bounded attempt budget.
+    // A peer-recovery wait is distinct from a replacement-tab handoff,
+    // even when this queued job has not spent an actual attempt yet.
     // Do not inherit generic timeout retries that lack an ordered drain.
-    job.fromHandoff = !job.peerRecoveryCount;
+    job.fromHandoff = job.peerRecoveryUntil == null && !job.peerRecoveryCount;
+    job.peerRecoveryUntil = null;
     job.handoffRetryCount = 0;
     job.status = '排队中';
     file.status = 'queued';
