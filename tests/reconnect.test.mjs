@@ -172,6 +172,14 @@ const fireNextTimer = t => {
   timer.cb();
 };
 
+// Recovery now also owns per-job deadlines; explicitly fire the socket retry.
+const fireReconnectTimer = t => {
+  const id=t.run('reconnectTimer'), timer=t.timers.get(id);
+  assert.ok(timer,'expected scheduled signal reconnect');
+  t.timers.delete(id);
+  timer.cb();
+};
+
 // Link two VM peers through an ordered fake DataChannel. No network, but the
 // actual application controller and WebCrypto checksum code run unmodified.
 async function linkedFilePeers({tamperBinary = () => false, realRoutePolicy = false,
@@ -4075,9 +4083,12 @@ test('T03: keepalive timeout preserves active and queued receive intents for ver
   assert.equal(canceled.status,'已取消');
   assert.equal(priorFailure.status,'失败：文件 SHA-256 校验失败，已丢弃数据',
     'pre-existing terminal failure must never revive');
-  assert.equal(t.transportTimers.size,1,'old file watchdog is cleared; only reconnect timer remains');
+  assert.equal(t.transportTimers.size,3,'reconnect and two bounded receive waits; old file watchdog cleared');
+  assert.equal(active.peerRecoveryCount,1);
+  assert.ok(t.timers.has(active.handoffRetryTimer));
+  assert.ok(t.timers.has(queued.handoffRetryTimer));
 
-  fireNextTimer(t);
+  fireReconnectTimer(t);
   const ws2=t.FakeWebSocket.sockets.at(-1);
   ws2.open();
   await t.run('handleServer({type:"welcome",code:"5832",id:"local-id",token:"local-token",generation:"new-gen",name:"Amber Fox",peers:[],created:false})');
@@ -4099,6 +4110,97 @@ test('T03: keepalive timeout preserves active and queued receive intents for ver
     'queued request must not start until active transfer finishes');
   await t.run("receiveChannel(state.peers.get('sender-new'),JSON.stringify({kind:'file-list',offerId:'offer-e',files:[{id:'file-e',name:'bad.bin',size:5}]}))");
   assert.equal(priorFailure.status,'失败：文件 SHA-256 校验失败，已丢弃数据');
+});
+
+test('signal loss before any bytes: five-file queue keeps a finite original recovery window',async()=>{
+  const t=harness();
+  t.run('window.now=1000;Date=class extends Date{static now(){return window.now;}};connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  await join(t,t.FakeWebSocket.sockets[0]);
+  const jobs=Array.from({length:5},(_,i)=>({peerId:'sender',offerId:'offer-five',
+    fileId:'f'+i,name:'file-'+i+'.bin',size:32768,received:0,chunks:[],
+    status:i?'排队中':'等待发送端',url:null,cancelled:false}));
+  const done={peerId:'sender',offerId:'offer-done',fileId:'done',name:'done.bin',
+    size:5,received:5,status:'校验通过，点击保存',url:'blob:verified',cancelled:false};
+  t.state.jobs.push(...jobs,done);
+  t.state.active=jobs[0];
+  t.state.queue.push(...jobs.slice(1));
+  t.FakeWebSocket.sockets[0].close();
+  assert.equal(t.state.active,null);
+  assert.equal(t.state.queue.length,0);
+  for(const job of jobs){
+    assert.equal(job.recovering,true);
+    assert.equal(job.peerRecoveryUntil,91000);
+    assert.equal(t.timers.get(job.handoffRetryTimer).ms,90000);
+  }
+  assert.equal(jobs[0].peerRecoveryCount,1);
+  assert.equal(jobs[1].peerRecoveryCount||0,0,'queued jobs have not attempted a transfer');
+  // A failed socket reconnect must not refresh the original wait window.
+  t.run('window.now=21000');
+  fireReconnectTimer(t);
+  t.FakeWebSocket.sockets.at(-1).close();
+  for(const job of jobs){
+    assert.equal(job.peerRecoveryUntil,91000);
+    assert.equal(t.timers.get(job.handoffRetryTimer).ms,70000);
+  }
+  assert.equal(jobs[0].peerRecoveryCount,1);
+  t.run('cancelJob(state.jobs[4])');
+  assert.equal(jobs[4].status,'已取消');
+  // Simulate catalog replay first when timers were delayed by suspension.
+  t.run('window.now=91001');
+  fireReconnectTimer(t);
+  await join(t,t.FakeWebSocket.sockets.at(-1),'gen-recovered');
+  t.run(`window.sent=[];state.peers.set('sender',{id:'sender',name:'Phone',
+    ready:true,channel:{readyState:'open',send(data){window.sent.push(JSON.parse(data));}},
+    pc:{connectionState:'connected',iceConnectionState:'connected',close(){}}})`);
+  const files=jobs.map(j=>({id:j.fileId,name:j.name,size:j.size}));
+  await t.run('receiveChannel(state.peers.get("sender"),'+JSON.stringify(JSON.stringify({kind:'file-list',offerId:'offer-five',files}))+')');
+  for(const job of jobs.slice(0,4)){
+    assert.equal(job.recovering,false);
+    assert.equal(job.status,'失败：连接恢复超时，请手动重试');
+    assert.equal(job.handoffRetryTimer,null);
+  }
+  assert.equal(jobs[4].status,'已取消');
+  assert.equal(done.url,'blob:verified');
+  assert.equal(t.state.active,null);
+  assert.equal(t.run('window.sent.filter(m=>m.kind==="request-file").length'),0);
+  assert.ok(t.state.offers.get('sender:offer-five').files.every(f=>f.status==='failed'));
+  t.run('retryJob(state.jobs[0])');
+  assert.equal(t.state.active,jobs[0]);
+  assert.equal(jobs[0].peerRecoveryCount,0);
+  assert.equal(jobs[0].peerRecoveryUntil,null);
+  assert.equal(t.run('window.sent.filter(m=>m.kind==="request-file").length'),1);
+});
+
+test('repeated confirmed socket losses before file-start exhaust the existing attempt budget',async()=>{
+  const t=harness();
+  t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  await join(t,t.FakeWebSocket.sockets[0]);
+  const job={peerId:'sender',offerId:'offer-zero',fileId:'f1',name:'zero-prefix.bin',
+    size:32768,received:0,chunks:[],status:'等待发送端',url:null,cancelled:false};
+  t.state.jobs.push(job);t.state.active=job;
+  for(let n=1;n<=4;n++){
+    t.FakeWebSocket.sockets.at(-1).close();
+    assert.equal(job.peerRecoveryCount,n);
+    assert.equal(job.recovering,n<=3);
+    fireReconnectTimer(t);
+    await join(t,t.FakeWebSocket.sockets.at(-1),'gen-'+n);
+    t.run(`window.sent=[];state.peers.set('sender',{id:'sender',name:'Phone',
+      ready:true,channel:{readyState:'open',send(data){window.sent.push(JSON.parse(data));}},
+      pc:{connectionState:'connected',iceConnectionState:'connected',close(){}}})`);
+    await t.run('receiveChannel(state.peers.get("sender"),JSON.stringify({kind:"file-list",offerId:"offer-zero",files:[{id:"f1",name:"zero-prefix.bin",size:32768}]}))');
+    if(n<=3){
+      assert.equal(t.state.active,job);
+      assert.equal(job.status,'等待发送端');
+      assert.equal(job.received,0);
+      assert.equal(t.run('window.sent.filter(m=>m.kind==="request-file").length'),1);
+    }else{
+      assert.equal(t.state.active,null);
+      assert.equal(job.status,'失败：连接多次中断，请手动重试');
+      assert.equal(t.run('window.sent.filter(m=>m.kind==="request-file").length'),0);
+      assert.equal(job.handoffRetryTimer,null);
+    }
+  }
+  assert.equal(t.state.jobs.length,1,'reconnects never duplicate the receive job');
 });
 
 // Same-channel recovery must drain the old ordinary raw-frame send before
@@ -4354,7 +4456,7 @@ test('T03: unexpected WebSocket close re-requests and verifies the whole file af
   t.receiver.FakeWebSocket.sockets[0].close();
   assert.equal(job.recovering,true);
   assert.equal(job.received,0);
-  fireNextTimer(t.receiver);
+  fireReconnectTimer(t.receiver);
   const ws2=t.receiver.FakeWebSocket.sockets.at(-1);
   ws2.open();
   await t.receiver.run('handleServer({type:"welcome",code:"5832",id:"local-id",token:"local-token",generation:"new-gen",name:"Amber Fox",peers:[],created:false})');
@@ -4388,7 +4490,7 @@ test('T03: a newly created same-code room does not revive an absent remote sende
   t.state.active=job;
   t.FakeWebSocket.sockets[0].close();
   assert.equal(job.recovering,true);
-  fireNextTimer(t);
+  fireReconnectTimer(t);
   t.FakeWebSocket.sockets.at(-1).open();
   await t.run('handleServer({type:"welcome",code:"5832",id:"new-id",token:"new-token",generation:"new-gen",name:"Amber Fox",peers:[],created:true})');
   assert.equal(job.recovering,false);
