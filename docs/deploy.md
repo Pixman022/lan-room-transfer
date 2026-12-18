@@ -1,9 +1,9 @@
-# Deploy and verify LAN Room (research POC)
+# Deploy and verify Samewave
 
 ## Architecture
 
 - Repository: `Pixman022/lan-room-transfer` (independent of Fresnica)
-- Hosting: a single HTTPS Render web service (`render.yaml`)
+- Hosting: one HTTPS Render web-service instance per entry point (`render.yaml`)
 - Public URL: assigned by Render during deployment, **not** GitHub Pages
 - `server.py`: serves `/`, `/static/*`, `/api/suggest-code`, `/health`, `/ws`
 - File bytes: WebRTC DataChannel between browsers. The signalling process never intentionally relays file payloads.
@@ -26,9 +26,17 @@ GitHub Pages serves static assets only and cannot execute `server.py`; it is **n
 - `RENDER_EXTERNAL_URL`: injected by Render; used for exact WebSocket Origin enforcement and to enable trusted Render ingress IP extraction for request rate limits. With this environment variable present, only `CF-Connecting-IP` (single validated IPv4/IPv6 address) is accepted as the visitor IP, otherwise the socket IP is used. Never enable this trust mode on an endpoint directly reachable without Render/Cloudflare ingress; `X-Forwarded-For` is deliberately not trusted. Validate actual production header provenance separately.
 - `PUBLIC_ORIGIN` (optional): override only if using a verified custom domain; the value must be the `https://` origin
 
-## Current service configuration follow-up (2026-12-10)
+## Samewave entry points (verified 2026-12-18 UTC)
 
-The Render API reported the existing free single-instance `lan-room-transfer` service Live at `a53e39b7`, auto-deploy on `main`, but `serviceDetails.healthCheckPath` was empty while `render.yaml` declares `/health`. The repository already implements `/health`; set the existing service's Health Check Path to `/health` in its Render Settings when supported, and verify a successful response plus matching Live SHA. The available Render connector has no direct service-setting update action; do not create or replace the service or claim the setting was changed. Independent HTTP access from this audit was unavailable. The local automated endpoint test is not a production probe.
+| Role | Public origin | Render branch | Live commit | Auto-deploy |
+| --- | --- | --- | --- | --- |
+| Current official sharing entry | [samewave-fxde.onrender.com](https://samewave-fxde.onrender.com/) | `release/samewave-free-entry` | `109631f6977b47109f6a665852adb49fe70e7239` | Off |
+| Legacy entry, retained for existing invitations | [lan-room-transfer.onrender.com](https://lan-room-transfer.onrender.com/) | `main` | `3595a57a1ffc1ab8313e4401cff889f70fcbee54` | On |
+| Isolated test entry | [samewave-recovery-test.onrender.com](https://samewave-recovery-test.onrender.com/) | `qa/receive-recovery-field-preview` | `109631f6977b47109f6a665852adb49fe70e7239` | Off |
+
+All three service settings were verified to use `/health`. Use the current official origin for new invitations. Both devices must open the same origin: rooms are held in the corresponding service's memory, not shared between services. Existing legacy invitations still point to the legacy site; keeping that site does not restore an expired room. Do not merge to `main` to publish only to the new host; that can deploy to the legacy site.
+
+**Official-entry release receipt:** Render deploy `dep-dcia4hm1egvs73b2hs90` went Live at 03:03:11 UTC. [Exact-commit CI #1056](https://github.com/Pixman022/lan-room-transfer/actions/runs/50207957834) passed 4/4. At rollout, homepage and health returned HTTP 200, served HTML/CSS/JS matched the target, and TLS WebSocket upgrade returned 101. App Git blob: `6e4541805adbd82f668ba89da3df84743b81ae49`. A phone saved one small file on this origin **before** the interface update; the post-update release check did not transfer or save a file. Render's Live SHA and health-check configuration were reconfirmed after rollout.
 
 ## WebSocket admission limits
 
