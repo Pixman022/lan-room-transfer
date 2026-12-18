@@ -3553,7 +3553,7 @@ test('pairing hides duplicate loading text; transient errors use toasts', () => 
   assert.match(html, /id="feedback"[^>]*role="status"/);
   assert.doesNotMatch(html, /class="prototype-note"|class="prototype-chip"|技术原型|实验性大文件传输/);
   assert.match(html, /连接同一局域网<\/strong>/);
-  assert.match(html, /文件通过设备间的加密连接直接传输，不经服务器中转/);
+  assert.match(html, /文件通过设备间的加密连接直传，不经服务器中转/);
   assert.match(html, /id="safety-footer"[^>]*>为保护隐私，请仅向可信设备分享配对码。/);
   assert.match(html, /id="peer-list"/);
   assert.doesNotMatch(html, /id="(?:connected|waiting)-peer-(?:list|title|group)"/);

@@ -155,6 +155,15 @@ window.__rtcPickerFixture=async()=>{
 # native heartbeat timing, the file checksum or the download destination.
 FAULT_INSTRUMENT = """
 const nativeHandleServer = handleServer;
+const nativeStartSendingFile = startSendingFile;
+const freezeRequestOffsets = [];
+startSendingFile=async (peer, request)=>{
+  if (request.kind==='request-file' && Number.isSafeInteger(request.offset ?? 0))
+    freezeRequestOffsets.push(request.offset ?? 0);
+  return nativeStartSendingFile(peer, request);
+};
+window.__rtcFreezeClearRequests=()=>{ freezeRequestOffsets.length=0; };
+window.__rtcFreezeRequests=()=>freezeRequestOffsets.slice();
 let heldAck = null, fault = null, pinned = null, releaseRead = null;
 function receiveEvidence() {
   const job = state.active, peer = job && state.peers.get(job.peerId);
@@ -580,6 +589,67 @@ def ordinary_buffer_benchmark(a, b):
     # Restore the production limits after the test.
     a.evaluate("window.__rtcBenchConfigure([512,384]); window.__rtcBenchResult()")
 
+def receive_page_freeze_attempt(a, b):
+    # CI-only: real Chromium page suspension. This is not phone OS lock.
+    for gap in (0, 3, 34):
+        name = f"receive-page-freeze-{gap}.bin"
+        payload = bytes(range(256)) * 16384 + b"!"
+        a.evaluate("window.__rtcFreezeClearRequests()")
+        row, pinned = stage_gated_receive(a, b, name, payload)
+        assert pinned["received"] == 256 * 1024, pinned
+        b.evaluate("""() => {
+          const p=window.__rtcFreezeProbe={ticks:0, frozen:null, resumed:null};
+          p.timer=setInterval(()=>p.ticks++,10);
+          document.addEventListener('freeze',()=>{p.frozen={ticks:p.ticks,ms:performance.now()};},{once:true});
+          document.addEventListener('resume',()=>{p.resumed={ticks:p.ticks,ms:performance.now()};},{once:true});
+        }""")
+        # Sample the existing interval from the test driver without evaluating a
+        # string through Playwright's in-page wait helper. Keep app CSP intact.
+        deadline = time.monotonic() + 5
+        while b.evaluate("() => window.__rtcFreezeProbe.ticks") < 3:
+            assert time.monotonic() < deadline, "receive page timer did not start"
+            time.sleep(0.02)
+        if gap:
+            cdp = b.context.new_cdp_session(b)
+            cdp.send("Page.setWebLifecycleState", {"state": "frozen"})
+            try:
+                # The gate only pins a partial receive; the sender resumes at once.
+                a.evaluate("window.__rtcReleaseSource()")
+                time.sleep(gap)
+            finally:
+                cdp.send("Page.setWebLifecycleState", {"state": "active"})
+                cdp.detach()
+        else:
+            a.evaluate("window.__rtcReleaseSource()")
+        probe = b.evaluate("""() => {
+          const {timer,...probe}=window.__rtcFreezeProbe;
+          clearInterval(timer);
+          return probe;
+        }""")
+        if gap:
+            assert probe["frozen"] and probe["resumed"], probe
+            assert probe["frozen"]["ticks"] == probe["resumed"]["ticks"], probe
+            assert probe["resumed"]["ms"] - probe["frozen"]["ms"] >= gap * 1000 - 100, probe
+        else:
+            assert probe["frozen"] is None and probe["resumed"] is None, probe
+        print("PAGE_FREEZE_LIFECYCLE", json.dumps({"seconds": gap, "probe": probe}), flush=True)
+        verify_ordinary_download(b, row, name, payload)
+        evidence = b.evaluate("name => window.__rtcStallResult(name)", name)
+        offsets = a.evaluate("window.__rtcFreezeRequests()")
+        assert evidence["saved"] and offsets and offsets[0] == 0, (evidence, offsets)
+        if offsets == [0] and evidence["sameJob"] and evidence["sameChannel"]:
+            mode = "continued-original"
+        elif offsets[-1] > 0 and evidence["resumedBytes"] == offsets[-1]:
+            mode = "resumed-nonzero"
+        elif len(offsets) > 1 and offsets[-1] == 0:
+            mode = "restarted-from-zero"
+        else:
+            mode = "unclassified"
+        print("PAGE_FREEZE_SAVE", json.dumps({"seconds": gap, "mode": mode, "offsets": offsets,
+              "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest(), "rtc": evidence}), flush=True)
+        assert mode != "unclassified" and (gap or mode == "continued-original"), (mode, offsets, evidence)
+
+
 def app_attempt(browser):
     contexts = [browser.new_context(accept_downloads=True) for _ in range(2)]
     pages = []
@@ -645,6 +715,7 @@ def app_attempt(browser):
         with b.expect_download(timeout=30000) as info:
             link.click(timeout=30000)
         assert Path(info.value.path()).read_bytes() == b"native normal"
+        receive_page_freeze_attempt(a, b)
         heartbeat_fault_attempt(a, b)
         signal_close_attempt(a, b)
         receive_stall_attempt(a, b)
