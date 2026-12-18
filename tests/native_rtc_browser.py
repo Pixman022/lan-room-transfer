@@ -603,7 +603,12 @@ def receive_page_freeze_attempt(a, b):
           document.addEventListener('freeze',()=>{p.frozen={ticks:p.ticks,ms:performance.now()};},{once:true});
           document.addEventListener('resume',()=>{p.resumed={ticks:p.ticks,ms:performance.now()};},{once:true});
         }""")
-        b.wait_for_function("window.__rtcFreezeProbe.ticks>=3")
+        # Sample the existing interval from the test driver without evaluating a
+        # string through Playwright's in-page wait helper. Keep app CSP intact.
+        deadline = time.monotonic() + 5
+        while b.evaluate("() => window.__rtcFreezeProbe.ticks") < 3:
+            assert time.monotonic() < deadline, "receive page timer did not start"
+            time.sleep(0.02)
         if gap:
             cdp = b.context.new_cdp_session(b)
             cdp.send("Page.setWebLifecycleState", {"state": "frozen"})
