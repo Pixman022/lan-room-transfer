@@ -4592,7 +4592,7 @@ function syncFileTabs() {
   // above the list on desktop and beside the file tabs on mobile.
   if (summary.parentElement) {
     if (narrow && summary.parentElement !== tabs) tabs.append(summary);
-    else if (!narrow && summary.parentElement === tabs) $('receive-wake-status').before(summary);
+    else if (!narrow && summary.parentElement === tabs) $('incoming-requests').before(summary);
   }
   for (const name of ['share', 'receive']) {
     const tab = $(name + '-tab'), panel = $(name + '-panel');
@@ -4667,19 +4667,6 @@ function receiveWakeSnapshot() {
     active: Boolean(receiveWakeSentinel && !receiveWakeSentinel.released),
   };
 }
-function paintReceiveWakeStatus() {
-  const label = $('receive-wake-status');
-  if (!label) return; // Older cached markup may not have the optional hint.
-  const wake = receiveWakeSnapshot();
-  // Do not announce successful automatic wake lock or flash a warning
-  // during a pending request. Warn only when the active receive needs
-  // manual screen-on help (unsupported, denied, or OS-released lock).
-  const needsHelp = receiveWakeWanted && !wake.active &&
-    (!wake.supported || (receiveWakeAttempted && !receiveWakePending));
-  label.hidden = !needsHelp;
-  const text = needsHelp ? tr('请保持屏幕开启', 'Keep the screen on') : '';
-  if (label.textContent !== text) label.textContent = text;
-}
 function syncReceiveWakeLock() {
   const wanted = !receiveWakePageHidden && document.visibilityState === 'visible' &&
     Boolean(state.code && !state.leaving && state.active &&
@@ -4696,7 +4683,6 @@ function syncReceiveWakeLock() {
     receiveWakeSentinel = null;
     void old.release().catch(() => {});
   }
-  paintReceiveWakeStatus();
   if (!wanted || receiveWakeSentinel || receiveWakePending ||
       receiveWakeAttempted || !navigator.wakeLock?.request) return;
   receiveWakeAttempted = true;
@@ -4715,12 +4701,10 @@ function syncReceiveWakeLock() {
       lock.addEventListener('release', () => {
         if (receiveWakeSentinel !== lock) return;
         receiveWakeSentinel = null;
-        paintReceiveWakeStatus();
       });
     } catch { /* Unsupported, denied or low battery: file receive still works. */ }
     finally {
       receiveWakePending = false;
-      paintReceiveWakeStatus();
       if (epoch !== receiveWakeEpoch) syncReceiveWakeLock();
     }
   })();

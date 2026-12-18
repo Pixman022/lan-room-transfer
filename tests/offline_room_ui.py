@@ -99,6 +99,12 @@ def assert_receive_review(browser, width, height, label):
     assert summary.inner_text() == '2 待接收 · 1 等待发送方 · 2 排队中'
     page.evaluate('window.reviewStart()')
     assert summary.inner_text() == '2 待接收 · 1 正在接收 · 2 排队中'
+    assert page.locator('#receive-wake-status').count() == 0
+    assert page.get_by_text('请保持屏幕开启', exact=True).count() == 0
+    page.locator('#room-language').click()
+    assert summary.inner_text() == '2 to receive · 1 receiving · 2 queued'
+    assert page.get_by_text('Keep the screen on', exact=True).count() == 0
+    page.locator('#room-language').click()
     first_progress = incoming.get_by_role('progressbar').first
     first_cancel = incoming.get_by_role('button', name='取消', exact=True).first
     page.evaluate("handleBinary(state.peers.get('first'), new ArrayBuffer(16384))")

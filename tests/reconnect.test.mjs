@@ -5694,19 +5694,15 @@ test('active receive holds screen lock, finishes and releases without affecting 
   assert.equal(wake.requests.length,0,'no lock while paired without a receive');
   offerBatchedSource(t,source);
   await flushUntil(()=>wake.requests.length===1&&Boolean(releaseRead));
-  assert.equal(t.receiver.elements.get('receive-wake-status').hidden,true,'no warning while permission is pending');
+  assert.equal(t.receiver.run('receiveWakeSnapshot().requested'),true);
+  assert.equal(t.receiver.run('receiveWakeSnapshot().active'),false,'request is still pending');
   const lock=wake.grant();
   await flushUntil(()=>t.receiver.run('receiveWakeSnapshot().active'));
-  assert.equal(t.receiver.elements.get('receive-wake-status').hidden,true);
-  assert.equal(t.receiver.elements.get('receive-wake-status').textContent,'');
   t.receiver.run('homeEnglish=true;renderRoomFiles()');
-  assert.equal(t.receiver.elements.get('receive-wake-status').hidden,true);
-  assert.equal(t.receiver.elements.get('receive-wake-status').textContent,'');
   assert.equal(wake.requests.length,1);
   releaseRead(await blob.arrayBuffer());
   await flushUntil(()=>t.receiver.state.jobs[0].url&&lock.released);
   assert.equal(lock.releases,1);
-  assert.equal(t.receiver.elements.get('receive-wake-status').hidden,true);
   assert.equal(await t.receiver.savedBlobs[0].text(),'hello');
   assert.equal(t.receiver.run('diagnosticsSnapshot().receiveWakeLock.active'),false);
 });
@@ -5729,7 +5725,8 @@ test('screen lock releases on hidden and pagehide and reacquires once on visible
   await flushUntil(()=>t.run('receiveWakeSnapshot().active'));
   t.run('state.active.cancelled=true;syncReceiveWakeLock()');
   assert.equal(third.released,true);
-  assert.equal(t.elements.get('receive-wake-status').hidden,true);
+  assert.equal(t.run('receiveWakeSnapshot().requested'),false);
+  assert.equal(t.run('receiveWakeSnapshot().active'),false);
 });
 test('late screen-lock grant after leave is released; a new receive can acquire its own',async()=>{
   const t=harness(),wake=fakeScreenLock(t);
@@ -5748,16 +5745,15 @@ test('unsupported, denied and OS-released wake locks do not block transfers or r
   const t=harness();
   t.run("document.visibilityState='visible';state.code='5832';state.active={size:5,received:0,status:'传输中'};syncReceiveWakeLock()");
   assert.equal(t.run('receiveWakeSnapshot().supported'),false);
-  assert.equal(t.elements.get('receive-wake-status').textContent,'请保持屏幕开启');
+  assert.equal(t.run('receiveWakeSnapshot().active'),false);
   const wake=fakeScreenLock(t);
   t.run('syncReceiveWakeLock()');
   wake.requests[0].reject(Error('NotAllowedError'));
   await flushUntil(()=>!t.run('receiveWakePending'));
-  assert.equal(t.elements.get('receive-wake-status').hidden,false);
-  assert.equal(t.elements.get('receive-wake-status').textContent,'请保持屏幕开启');
-  t.run('homeEnglish=true;syncReceiveWakeLock()');
-  assert.equal(t.elements.get('receive-wake-status').textContent,'Keep the screen on');
-  t.run('homeEnglish=false;syncReceiveWakeLock();syncReceiveWakeLock()');
+  assert.equal(t.run('receiveWakeSnapshot().requested'),true);
+  assert.equal(t.run('receiveWakeSnapshot().supported'),true);
+  assert.equal(t.run('receiveWakeSnapshot().active'),false);
+  t.run('syncReceiveWakeLock();syncReceiveWakeLock()');
   assert.equal(wake.requests.length,1);
   t.run('document.visibilityState="hidden";document.handlers.visibilitychange();document.visibilityState="visible";document.handlers.visibilitychange()');
   const lock=wake.grant();
@@ -5765,7 +5761,7 @@ test('unsupported, denied and OS-released wake locks do not block transfers or r
   await lock.release();
   t.run('syncReceiveWakeLock()');
   assert.equal(wake.requests.length,2,'do not fight OS power policy');
-  assert.equal(t.elements.get('receive-wake-status').textContent,'请保持屏幕开启');
+  assert.equal(t.run('receiveWakeSnapshot().active'),false);
 });
 
 test('ordinary binary progress coalesces burst renders and terminal state cancels trailing render', async()=>{

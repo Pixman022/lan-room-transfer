@@ -601,7 +601,6 @@ html[data-home-theme="dark"] #room-screen .device-status.ready {color:#9fd5bb;}
 #room-screen .request .job-actions:empty {display:none;}
 /* Secondary cleanup belongs below the list, outside its desktop scroll area. */
 #room-screen #clear-download-cache {display:block;align-self:flex-end;margin:6px 0 0 auto;min-height:36px;padding:4px 6px;color:var(--home-muted);}
-#room-screen #receive-wake-status {margin:0 0 8px;line-height:1.45;}
 #room-screen .peer-disclosure {display:flex;align-items:center;gap:8px;padding:2px 0;}
 #room-screen .disclosure-button {display:inline-flex;align-items:center;justify-content:center;gap:4px;min-height:36px;padding:4px 6px;color:var(--muted);white-space:nowrap;}
 #room-screen .disclosure-button svg {flex:none;}
