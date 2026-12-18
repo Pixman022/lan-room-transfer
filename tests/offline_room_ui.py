@@ -322,7 +322,7 @@ with sync_playwright() as playwright:
         assert page.locator('#home-guide li strong').first.inner_text() == '连接同一局域网'
         assert page.locator('#guide-safety-title').inner_text() == '安全与隐私'
         assert page.locator('.orbit-guide-note p').count() == 1
-        assert page.locator('.orbit-guide-note p').inner_text() == '文件通过设备间的加密连接直接传输，不经服务器中转。为保护文件安全与个人隐私，请使用可信的局域网，并仅向信任的对象分享配对码。'
+        assert page.locator('.orbit-guide-note p').inner_text() == '文件通过设备间的加密连接直传，不经服务器中转。请使用可信的局域网，只向你信任的人分享配对码。'
         assert page.locator('.guide-warning-icon').is_visible()
         assert page.locator('.orbit-guide-note').evaluate("el => getComputedStyle(el).backgroundColor") == 'rgb(250, 241, 223)'
         page.keyboard.press('Escape')
@@ -339,7 +339,7 @@ with sync_playwright() as playwright:
         assert page.locator('#home-guide li strong').first.inner_text() == 'Connect to the same local network'
         assert page.locator('#guide-safety-title').inner_text() == 'Security and privacy'
         assert 'over an encrypted connection, without a server relay.' in page.locator('.orbit-guide-note').inner_text()
-        assert 'To protect your files and privacy' in page.locator('.orbit-guide-note').inner_text()
+        assert page.locator('.orbit-guide-note p').inner_text() == 'Files are transferred directly between devices over an encrypted connection, without a server relay. Use a trusted local network and share pairing codes only with people you trust.'
         page.locator('#home-guide-close').click()
         page.locator('#home-language').click()
         light_core = page.locator('.orbit-core').evaluate('node => getComputedStyle(node).backgroundImage')
