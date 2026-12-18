@@ -42,12 +42,194 @@ html = html.replace('</body>', '<script>\n' +
                     'window.__messages = [];\n' +
                     'if (!crypto.randomUUID) crypto.randomUUID = () => "test-" + Math.random();\n' + code + '\n</script></body>')
 
+def assert_receive_review(browser, width, height, label):
+    page = browser.new_page(viewport={'width': width, 'height': height}, accept_downloads=True)
+    errors = []
+    page.on('pageerror', lambda exc: errors.append(str(exc)))
+    page.route('https://samewave.test/', lambda route: route.fulfill(status=200, content_type='text/html', body=html))
+    page.route('https://samewave.test/api/**', lambda route: route.abort())
+    page.route('https://samewave.test/static/lucide.svg', serve_icons)
+    page.goto('https://samewave.test/')
+    page.evaluate("""() => {
+        const d = window.__demo;
+        d.state.code = 'REVIEW';
+        setRoomCodeDisplay(d.state.code);
+        d.state.generation = 'fixture';
+        d.state.ws = {readyState:WebSocket.OPEN,send(){}};
+        window.reviewPeer = (id, name) => {
+            const peer = {id,name,ready:true,verified:true,attemptHistory:[],pc:{},
+                channel:{readyState:'open',send(data){window.__messages.push({id,packet:JSON.parse(data)})}}};
+            d.state.peers.set(id,peer);
+            return peer;
+        };
+        window.reviewOffer = (id, offerId, files) => {
+            const rows = files.map(([id,name,size]) => ({id,name,size,status:'pending'}));
+            d.state.offers.set(id+':'+offerId,{peerId:id,offerId,files:rows});
+            d.renderRoomFiles();
+        };
+        window.reviewStart = () => {
+            const job = d.state.active, peer = d.state.peers.get(job.peerId);
+            return d.receiveChannel(peer, JSON.stringify({kind:'file-start',
+                fileId:job.fileId,offerId:job.offerId,size:job.size}));
+        };
+        window.reviewFinish = async value => {
+            const job = d.state.active, peer = d.state.peers.get(job.peerId);
+            const bytes = new TextEncoder().encode(value);
+            await window.reviewStart();
+            handleBinary(peer,bytes.buffer);
+            const sha256 = await sha256Hex(new Blob([bytes]));
+            await d.receiveChannel(peer, JSON.stringify({kind:'file-end',
+                fileId:job.fileId,offerId:job.offerId,sha256}));
+        };
+        d.showRoom(true);
+        window.reviewPeer('first','Blue Finch');
+        window.reviewPeer('second','Red Fox');
+        renderPeers();
+        window.reviewOffer('first','first-offer', [['a1','video.bin',65536],['a2','archive.zip',32768],['a3','image.webp',16384]]);
+        window.reviewOffer('second','second-offer', [['b1','a.txt',3],['b2','a.txt',3]]);
+    }""")
+    if width <= 860:
+        page.locator('#receive-tab').click()
+    incoming = page.locator('#incoming-requests')
+    summary = page.locator('#receive-tab-status')
+    assert summary.is_visible()
+    assert summary.evaluate("node => node.parentElement.id") == ('file-tabs' if width <= 860 else 'receive-panel')
+    assert summary.get_attribute('role') == 'status'
+    incoming.get_by_role('button', name='接收全部 (3)', exact=True).click()
+    assert summary.inner_text() == '2 待接收 · 1 等待发送方 · 2 排队中'
+    page.evaluate('window.reviewStart()')
+    assert summary.inner_text() == '2 待接收 · 1 正在接收 · 2 排队中'
+    first_progress = incoming.get_by_role('progressbar').first
+    first_cancel = incoming.get_by_role('button', name='取消', exact=True).first
+    page.evaluate("handleBinary(state.peers.get('first'), new ArrayBuffer(16384))")
+    page.wait_for_function("document.querySelector('#incoming-requests [role=progressbar]').getAttribute('aria-valuenow') === '25'")
+    first_cancel.focus()
+    page.evaluate("window.focusedReceiveAction = document.activeElement; handleBinary(state.peers.get('first'), new ArrayBuffer(16384))")
+    page.wait_for_function("document.querySelector('#incoming-requests [role=progressbar]').getAttribute('aria-valuenow') === '50'")
+    assert first_progress.get_attribute('aria-valuenow') == '50'
+    assert page.evaluate("document.activeElement===window.focusedReceiveAction && window.focusedReceiveAction.isConnected")
+
+    page.evaluate("""() => {
+        const peer=state.peers.get('first');
+        peer.ready=false;
+        suspendReceivesForSignalRecovery(peer);
+        renderPeers();
+    }""")
+    assert summary.inner_text() == '2 待接收 · 3 等待重连'
+    incoming.get_by_role('button', name='接收全部 (2)', exact=True).click()
+    assert summary.inner_text() == '1 等待发送方 · 1 排队中 · 3 等待重连'
+    page.evaluate("window.reviewFinish('one')")
+    page.evaluate("window.reviewFinish('two')")
+    assert summary.inner_text() == '3 等待重连 · 2 可保存'
+    saves = incoming.get_by_role('link', name='保存', exact=True)
+    assert saves.count() == 2
+    assert all(saves.nth(i).get_attribute('download') == 'a.txt' for i in (0, 1))
+    saves.nth(1).focus()
+    page.evaluate("""() => {
+        window.focusedReceiveAction = document.activeElement;
+        // Reconciliation can replace every job object, as a follower tab does.
+        state.jobs = state.jobs.map(job => ({...job}));
+        const offer = state.offers.get('second:second-offer');
+        offer.files.reverse();
+        renderRoomFiles();
+    }""")
+    assert page.evaluate("document.activeElement===window.focusedReceiveAction && window.focusedReceiveAction.isConnected")
+    with page.expect_download() as downloaded:
+        page.keyboard.press('Enter')
+    assert downloaded.value.suggested_filename == 'a.txt'
+    assert Path(downloaded.value.path()).read_bytes() == b'two'
+    assert incoming.get_by_role('link', name='保存', exact=True).count() == 2
+    page.evaluate("""() => {
+        const old = state.jobs.find(job => job.fileId==='b2');
+        forgetReceiveRecord(old, '已释放下载缓存');
+    }""")
+    assert page.evaluate("!window.focusedReceiveAction.isConnected && document.activeElement===document.body")
+    assert incoming.get_by_role('link', name='保存', exact=True).count() == 1
+
+    # A real Enter after re-render invokes the current job's Cancel, once.
+    page.evaluate("""() => {
+        window.reviewPeer('third','Green Bear');
+        renderPeers();
+        window.reviewOffer('third','third-offer',[['c1','poster.png',65536]]);
+    }""")
+    third = incoming.get_by_text('poster.png', exact=True).locator('../..')
+    third.get_by_role('button',name='接收',exact=True).click()
+    page.evaluate('window.reviewStart()')
+    screenshots = os.getenv('SAMEWAVE_RECEIVE_SCREENSHOTS')
+    if screenshots and label in ('mobile','desktop'):
+        page.evaluate("""() => {
+            if (toastTimer !== null) {clearTimeout(toastTimer); toastTimer=null;}
+            document.getElementById('toast').hidden=true;
+            handleBinary(state.peers.get('third'),new ArrayBuffer(16384));
+            window.scrollTo(0,0);
+        }""")
+        page.wait_for_function("document.querySelector('#incoming-requests [role=progressbar]').getAttribute('aria-valuenow') === '25'")
+        Path(screenshots).mkdir(parents=True,exist_ok=True)
+        page.screenshot(path=str(Path(screenshots) / f'receive-{label}.png'), full_page=True)
+    third.get_by_role('button',name='取消',exact=True).focus()
+    page.evaluate("""() => {
+        window.focusedReceiveAction = document.activeElement;
+        const previous = state.active;
+        state.active = {...previous};
+        state.jobs = state.jobs.map(job => job===previous ? state.active : job);
+        renderRoomFiles();
+    }""")
+    assert page.evaluate("document.activeElement===window.focusedReceiveAction && window.focusedReceiveAction.isConnected")
+    page.keyboard.press('Enter')
+    assert page.evaluate("""window.__messages.filter(m => m.packet.kind==='cancel-file' && m.packet.fileId==='c1').length === 1"""), (
+        page.evaluate("""() => ({messages:window.__messages,
+            focus:document.activeElement.outerHTML.slice(0,300),
+            status:state.active?.status,
+            active:state.active?.fileId})"""),errors)
+    assert not page.evaluate("window.focusedReceiveAction.isConnected")
+
+    clear = page.locator('#clear-download-cache')
+    message = page.locator('#action-confirm-message')
+    clear.click()
+    assert '清理后，不能再从本页下载这些副本。若对方已撤回文件，需请对方重新分享。' in message.inner_text()
+    assert '已保存到设备的文件和正在接收的任务不受影响。' in message.inner_text()
+    page.locator('#action-confirm-cancel').click()
+    page.locator('#room-language').click()
+    assert '3 waiting to reconnect' in summary.inner_text()
+    assert '1 ready to save' in summary.inner_text()
+    page.evaluate("""() => {
+        state.jobs.push({peerId:'third',offerId:'retry',fileId:'retry',name:'retry.txt',size:3,
+            recovering:true,cancelled:false,url:null,status:'恢复传输受阻，1 秒后自动重试（1/3）'});
+        renderRoomFiles();
+    }""")
+    assert '3 waiting to reconnect · 1 waiting to retry' in summary.inner_text()
+    clear.click()
+    assert 'you can no longer download these copies' in message.inner_text()
+    assert 'ask them to share it again' in message.inner_text()
+    page.locator('#action-confirm-cancel').click()
+    page.evaluate("""() => {
+        forgetReceiveRecord(state.jobs.find(job => job.fileId==='b1'),'已释放下载缓存');
+        state.jobs.push({peerId:'third',offerId:'old',fileId:'uncertain',name:'fixture.log',size:3,
+            cancelled:false,url:null,status:'失败：未确认写入清理，请检查目标文件'});
+        renderRoomFiles();
+    }""")
+    clear.click()
+    assert 'Some write cleanup results are unconfirmed' in message.inner_text()
+    assert 'Clear finished receive records?' in message.inner_text()
+    assert 'download these copies' not in message.inner_text()
+    page.locator('#action-confirm-cancel').click()
+    assert page.evaluate('document.documentElement.scrollWidth === innerWidth')
+    assert not errors, errors
+    page.close()
+    print(f'PASS receive review {label}: zh/en summary, focus, same-name download, cleanup', flush=True)
+
+
 with sync_playwright() as playwright:
     binary = os.getenv('CHROMIUM_BINARY')
     options = {'headless': True}
     if binary:
         options['executable_path'] = binary
     browser = playwright.chromium.launch(**options)
+    for width, height, label in [(1300, 900, 'desktop'), (390, 844, 'mobile'), (320, 720, 'narrow-mobile')]:
+        assert_receive_review(browser, width, height, label)
+    if os.getenv('SAMEWAVE_RECEIVE_REVIEW_ONLY'):
+        browser.close()
+        raise SystemExit(0)
     for width, height, label in [(1300, 900, 'desktop'), (390, 844, 'mobile'), (320, 720, 'narrow-mobile')]:
         page = browser.new_page(viewport={'width': width, 'height': height}, device_scale_factor=1)
         errors = []
@@ -895,7 +1077,7 @@ with sync_playwright() as playwright:
             job_snapshot = page.evaluate("JSON.stringify(state.jobs.map(j=>[j.fileId,j.status,j.received]))")
             page.locator('#share-tab').click()
             assert page.locator('#receive-panel').is_hidden()
-            assert '2 进行中' in page.locator('#receive-tab-status').inner_text()
+            assert page.locator('#receive-tab-status').inner_text() == '1 正在接收 · 1 排队中'
             assert page.evaluate("JSON.stringify(state.jobs.map(j=>[j.fileId,j.status,j.received]))") == job_snapshot
             page.locator('#receive-tab').click()
             assert page.locator('#incoming-requests [role=progressbar]').first.get_attribute('aria-valuenow') == '50'

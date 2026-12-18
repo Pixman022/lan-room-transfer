@@ -280,8 +280,6 @@ const englishMessages = {
   "等待进度同步": "Waiting for progress synchronization",
   "正在估算速度…": "Estimating speed…",
   "空文件（0 B）可能无法在部分设备保存；校验通过不代表已保存到本地": "Empty files (0 B) may not save on some devices. Verification does not mean the file is saved locally.",
-  "清理全部接收缓存及已结束的记录？不会删除已保存到设备的文件，也不会中断正在接收的任务；未保存的文件需要重新接收。": "Clear all receive caches and finished records? Saved files stay on your device, and ongoing receives will not be interrupted. Unsaved files must be received again.",
-  "部分写入清理结果未确认，请先检查目标文件。确定清理全部接收缓存及已结束的记录？不会删除已保存到设备的文件，也不会中断正在接收的任务；未保存的文件需要重新接收。": "Some write cleanup results are unconfirmed. Check the destination files first. Clear all receive caches and finished records? Saved files stay on your device, and ongoing receives will not be interrupted. Unsaved files must be received again.",
   "当前有文件正在传输，退出将中断此任务。确定退出？": "A file is being transferred. Exiting will interrupt it. Exit anyway?",
   "完整调试报告含配对凭据、网络地址及文件名。请勿公开分享。确定复制或下载？": "The full debug report includes pairing credentials, network addresses and file names. Do not share publicly. Copy or download it?",
   "已发送流式能力检测，请确认发送端也开启验收模式": "Streaming support check sent. Enable QA mode on the sender as well.",
@@ -3647,9 +3645,18 @@ async function confirmClearDownloadCaches() {
   const targets = state.jobs.filter(canClearReceiveCache)
     .map(job => ({job, key:roomJobKey(job), status:job.status, url:job.url}));
   if (!targets.length || mirrorActionsUnavailable()) return;
-  const warning = targets.some(({status}) => status.includes('未确认写入清理'))
-    ? '部分写入清理结果未确认，请先检查目标文件。确定清理全部接收缓存及已结束的记录？不会删除已保存到设备的文件，也不会中断正在接收的任务；未保存的文件需要重新接收。'
-    : '清理全部接收缓存及已结束的记录？不会删除已保存到设备的文件，也不会中断正在接收的任务；未保存的文件需要重新接收。';
+  const hasCopies = targets.some(({url}) => !!url);
+  const warning = [
+    targets.some(({status}) => status.includes('未确认写入清理'))
+      ? tr('部分写入清理结果未确认，请先检查目标文件。',
+        'Some write cleanup results are unconfirmed. Check the destination files first.') : '',
+    hasCopies ? tr('清理接收缓存及已结束的记录？', 'Clear receive caches and finished records?')
+      : tr('清理已结束的记录？', 'Clear finished receive records?'),
+    hasCopies ? tr('清理后，不能再从本页下载这些副本。若对方已撤回文件，需请对方重新分享。',
+      'After clearing, you can no longer download these copies from this page. If the sender withdrew a file, ask them to share it again.') : '',
+    tr('已保存到设备的文件和正在接收的任务不受影响。',
+      'Files saved to your device and ongoing receives are not affected.'),
+  ].filter(Boolean).join(homeEnglish ? ' ' : '');
   if (!await confirmAction(tr('清理缓存','Clear cache'), warning,
       tr('清理缓存','Clear cache'))) return;
   if (state.code !== code || currentRoomExitRevision !== revision ||
@@ -4579,7 +4586,14 @@ function fileDirectionIcon(direction) {
 // only change visibility; receiving, wake locks and mirrored views continue.
 function syncFileTabs() {
   const narrow = Boolean(window.matchMedia?.('(max-width: 860px)')?.matches);
-  $('file-tabs').hidden = !narrow;
+  const tabs = $('file-tabs'), summary = $('receive-tab-status');
+  tabs.hidden = !narrow;
+  // Move the existing status, not a second live region. Keep it accessible
+  // above the list on desktop and beside the file tabs on mobile.
+  if (summary.parentElement) {
+    if (narrow && summary.parentElement !== tabs) tabs.append(summary);
+    else if (!narrow && summary.parentElement === tabs) $('receive-wake-status').before(summary);
+  }
   for (const name of ['share', 'receive']) {
     const tab = $(name + '-tab'), panel = $(name + '-panel');
     const selected = fileTab === name;
@@ -4729,6 +4743,35 @@ async function confirmAction(title, message, actionLabel) {
     dialog.showModal();
   });
 }
+const receiveActionKeys = new WeakMap();
+function replaceReceiveRows(root, rows, focused, next) {
+  if (!focused || !next || next.disabled) {
+    root.replaceChildren(...rows);
+    return;
+  }
+  // Keep the focused action and its ancestors connected. Replacing and
+  // refocusing a control would still announce it on every progress paint.
+  const scrollTop = root.scrollTop;
+  if (focused.tagName === 'A') {
+    if (focused.href !== next.href) focused.href = next.href;
+    if (focused.download !== next.download) focused.download = next.download;
+  } else {
+    // A follower tab's next snapshot may contain a new object for the same job.
+    focused.onclick = next.onclick;
+  }
+  if (focused.textContent !== next.textContent) focused.textContent = next.textContent;
+  for (let current = focused; current !== root;) {
+    const parent = current.parentNode, nextParent = next.parentNode;
+    const siblings = nextParent ? [...nextParent.childNodes] : rows;
+    const index = siblings.indexOf(next);
+    for (const sibling of [...parent.childNodes]) if (sibling !== current) sibling.remove();
+    current.before(...siblings.slice(0, index));
+    current.after(...siblings.slice(index + 1));
+    current = parent;
+    next = nextParent;
+  }
+  root.scrollTop = scrollTop;
+}
 function renderRoomFiles() {
   syncReceiveWakeLock();
   if (receiveProgressRenderTimer !== null) clearTimeout(receiveProgressRenderTimer);
@@ -4737,7 +4780,16 @@ function renderRoomFiles() {
   scheduleRoomView();
   receiveRateLabel = null;
   const root = $('incoming-requests');
-  root.replaceChildren();
+  const activeElement = document.activeElement;
+  const focusedKey = activeElement && receiveActionKeys.get(activeElement);
+  const focused = focusedKey && root.contains(activeElement) ? activeElement : null;
+  let nextFocused = null;
+  const rows = [];
+  function trackReceiveAction(node, job, action) {
+    const key = JSON.stringify([state.code, job.peerId, job.offerId, job.fileId, action]);
+    receiveActionKeys.set(node, key);
+    if (focused && key === focusedKey) nextFocused = node;
+  }
   const offers = [...state.offers.values()];
   const jobsByFile = new Map(state.jobs.map(job =>
     [`${job.peerId}:${job.offerId}:${job.fileId}`, job]));
@@ -4799,11 +4851,16 @@ function renderRoomFiles() {
       const link = elem('a', 'download-link', uiText('保存'));
       link.href = job.url;
       link.download = job.name;
+      trackReceiveAction(link, job, 'save');
       actions.append(link);
     } else if (job && (job.recovering || state.active === job || state.queue.includes(job))) {
       if (!job.cancelled && !job.streamSession?.stopStatus) {
-        const button = addButton(actions, '取消', () => cancelJob(job), 'secondary small-button');
+        const button = elem('button', 'secondary small-button', uiText('取消'));
+        button.type = 'button';
+        button.onclick = () => cancelJob(job);
         button.disabled = mirrorActionsUnavailable();
+        trackReceiveAction(button, job, 'cancel');
+        actions.append(button);
       }
     } else if (job && offer && (job.status.startsWith('失败') || job.status === '已取消')) {
       if (job.streamMode) {
@@ -4867,7 +4924,7 @@ function renderRoomFiles() {
       button.disabled = mirrorActionsUnavailable() || !peer?.ready;
       group.append(foot);
     }
-    root.append(group);
+    rows.push(group);
   }
 
   $('request-count').textContent = fileCountText(receiveCount);
@@ -4875,18 +4932,38 @@ function renderRoomFiles() {
   clearCache.hidden = !state.jobs.some(canClearReceiveCache);
   clearCache.disabled = mirrorActionsUnavailable();
   $('receive-tab-count').textContent = String(receiveCount);
-  const ongoing = state.jobs.filter(job => !settledReceiveRecord(job)).length;
-  const saving = state.jobs.filter(job => job.url).length;
+  const counts = {receiving:0, waiting:0, queued:0, reconnecting:0, retrying:0, verifying:0, saving:0};
+  const queued = new Set(state.queue);
+  for (const job of state.jobs) {
+    if (job.url) counts.saving += 1;
+    else if (job.cancelled) continue;
+    else if (job.recovering) {
+      if (job.status.startsWith('恢复传输受阻，')) counts.retrying += 1;
+      else counts.reconnecting += 1;
+    } else if (queued.has(job)) counts.queued += 1;
+    else if (state.active === job) {
+      if (job.status === '传输中') counts.receiving += 1;
+      else if (['等待发送端','发送端已响应，等待文件启动'].includes(job.status)) counts.waiting += 1;
+      else if (['校验中','正在验证已接收的数据'].includes(job.status)) counts.verifying += 1;
+    }
+  }
+  const {receiving, waiting, queued:queuedCount, reconnecting, retrying, verifying, saving} = counts;
   const parts = [
     pendingCount ? tr(`${pendingCount} 待接收`, `${pendingCount} to receive`) : '',
-    ongoing ? tr(`${ongoing} 进行中`, `${ongoing} in progress`) : '',
+    receiving ? tr(`${receiving} 正在接收`, `${receiving} receiving`) : '',
+    waiting ? tr(`${waiting} 等待发送方`, `${waiting} waiting for sender`) : '',
+    queuedCount ? tr(`${queuedCount} 排队中`, `${queuedCount} queued`) : '',
+    reconnecting ? tr(`${reconnecting} 等待重连`, `${reconnecting} waiting to reconnect`) : '',
+    retrying ? tr(`${retrying} 等待重试`, `${retrying} waiting to retry`) : '',
+    verifying ? tr(`${verifying} 校验中`, `${verifying} verifying`) : '',
     saving ? tr(`${saving} 可保存`, `${saving} ready to save`) : '',
   ].filter(Boolean);
   const summary = $('receive-tab-status');
   const status = parts.join(' · ');
   if (summary.textContent !== status) summary.textContent = status;
   summary.hidden = !status;
-  if (!receiveCount) root.append(elem('p', 'empty', uiText('暂无文件')));
+  if (!receiveCount) rows.push(elem('p', 'empty', uiText('暂无文件')));
+  replaceReceiveRows(root, rows, focused, nextFocused);
   syncReceiveRateTicker();
   qaRender();
 }
