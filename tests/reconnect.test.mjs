@@ -1263,6 +1263,168 @@ for (const outcome of ['persistent', 'unsafe', 'cancelled']) {
   });
 }
 
+// Reproduce the field-shaped masked pair on either offerer role. The
+// transport is simulated here, but the actual room/recovery state machine,
+// route gate, resume protocol and checksum code run unmodified.
+for (const senderInitiates of [true, false]) {
+test(`mid-transfer settling closes the old channel and resumes on a verified replacement (sender initiates: ${senderInitiates})`, async () => {
+  const t=await linkedFilePeers({realRoutePolicy:true});
+  const senderSocket=t.sender.FakeWebSocket.sockets[0];
+  const receiverSocket=t.receiver.FakeWebSocket.sockets[0];
+  t.a.initiator=senderInitiates;
+  t.b.initiator=!senderInitiates;
+  for (const peer of [t.a,t.b]) { peer.readyAt=Date.now(); peer.localReadySent=true; }
+  t.a.remoteHostPairVerified=true;
+  let checks=0, closed=0;
+  t.a.pc.getStats=async()=>attestedReflexiveStats(++checks<=2 ? 'succeeded' : 'in-progress');
+  t.b.pc.getStats=async()=>goodPathStats();
+  t.a.channel.ordered=true;
+  t.a.channel.close=()=>{
+    closed++;
+    t.a.channel.readyState=t.b.channel.readyState='closing';
+    setImmediate(()=>{
+      t.a.channel.readyState=t.b.channel.readyState='closed';
+      t.a.channel.onclose();
+      t.b.channel.onclose();
+    });
+  };
+  const prefix=256*1024, extra=17;
+  const original=new Blob([new Uint8Array(prefix).fill(31),new Uint8Array(extra).fill(83)]);
+  t.sender.state.outbound.set('offer-midpath',new Map([['f',original]]));
+  t.sender.state.ownOffers.push({offerId:'offer-midpath',files:[{id:'f',name:'f.bin',size:original.size}]});
+  t.sender.run('syncSharedOffers(state.peers.get("receiver"))');
+  await flushUntil(()=>t.receiver.state.offers.has('sender:offer-midpath'));
+  t.receiver.run('acceptFile(state.offers.get("sender:offer-midpath"),state.offers.get("sender:offer-midpath").files[0])');
+  for (let turn=0;turn<8;turn++) {
+    await flushUntil(()=>[...t.sender.transportTimers.values()].some(timer=>timer.ms===250));
+    assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).length,16);
+    routeTimer(t);
+  }
+  await flushUntil(()=>t.receiver.state.jobs[0]?.recovering && !t.a.ready);
+  const job=t.receiver.state.jobs[0];
+  assert.equal(closed,1);
+  assert.equal(job.received,prefix);
+  assert.equal(t.receiver.savedBlobs.length,0);
+  assert.equal(t.receiverMessages.filter(x=>typeof x==='string'&&JSON.parse(x).kind==='request-file').length,1);
+  assert.equal(t.senderMessages.filter(x=>typeof x==='string'&&JSON.parse(x).kind==='file-error').length,0);
+
+  // Execute the current initiator's timer and relay the application's
+  // actual offer/answer over the two mocked signaling sockets.
+  const offerer=senderInitiates?t.sender:t.receiver;
+  const responder=senderInitiates?t.receiver:t.sender;
+  const oldOffererPeer=senderInitiates?t.a:t.b;
+  const offererSocket=senderInitiates?senderSocket:receiverSocket;
+  const responderSocket=senderInitiates?receiverSocket:senderSocket;
+  const timer=offerer.timers.get(oldOffererPeer.connectTimer);
+  assert.equal(timer.ms,5000);
+  offerer.timers.delete(oldOffererPeer.connectTimer);
+  timer.cb();
+  const readSignal=(ws,type)=>ws.sent.find(m=>m.type==='signal'&&m.signal.type===type&&m.signal.attempt===4)?.signal;
+  await flushUntil(()=>readSignal(offererSocket,'offer'));
+  await responder.run(`handleSignal("${senderInitiates?'sender':'receiver'}","${senderInitiates?'sender':'receiver'}-generation",${JSON.stringify(readSignal(offererSocket,'offer'))})`);
+  await flushUntil(()=>readSignal(responderSocket,'answer'));
+  await offerer.run(`handleSignal("${senderInitiates?'receiver':'sender'}","${senderInitiates?'receiver':'sender'}-generation",${JSON.stringify(readSignal(responderSocket,'answer'))})`);
+  const a=t.sender.state.peers.get('receiver'), b=t.receiver.state.peers.get('sender');
+  assert.notEqual(a,t.a);
+  assert.notEqual(b,t.b);
+  for (const peer of [a,b]) {
+    assert.equal(peer.ready,false);
+    assert.equal(peer.verified,false);
+    peer.pc.getStats=async()=>goodPathStats();
+    peer.pc.connectionState='connected';
+    peer.pc.iceConnectionState='connected';
+  }
+  // A late frame on the old channel cannot enter the new job.
+  t.b.channel.onmessage({data:new ArrayBuffer(16384)});
+  assert.equal(job.received,prefix);
+  const outgoing=senderInitiates?a:b, incoming=senderInitiates?b:a;
+  incoming.pc.ondatachannel({channel:{label:'room-files',ordered:true,readyState:'open',bufferedAmount:0,send(){}}});
+  outgoing.channel.ordered=true;
+  outgoing.channel.readyState='open';
+  const freshPayload=[],freshRequests=[];
+  a.channel.send=data=>{
+    if(data instanceof ArrayBuffer) freshPayload.push(data.byteLength);
+    setImmediate(()=>b.channel.onmessage({data}));
+  };
+  b.channel.send=data=>{
+    if(typeof data==='string'&&JSON.parse(data).kind==='request-file') freshRequests.push(JSON.parse(data));
+    setImmediate(()=>a.channel.onmessage({data}));
+  };
+  await Promise.all([a.channel.onopen(),b.channel.onopen()]);
+  await flushUntil(()=>job.status==='校验通过，点击保存');
+  assert.equal(t.receiver.state.jobs[0],job);
+  assert.equal(freshRequests.length,1);
+  assert.equal(freshRequests[0].offset,prefix);
+  assert.equal(freshRequests[0].prefixSha256,await realSha256Hex(original.slice(0,prefix)));
+  assert.deepEqual(freshPayload,[extra]);
+  assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(original));
+});
+}
+
+for (const scenario of ['unsafe-route','before-payload','no-attempt-left']) {
+test(`path recovery does not replace the channel for ${scenario}`, async () => {
+  const t=await linkedFilePeers({realRoutePolicy:true});
+  let checks=0, closes=0;
+  t.a.localReadySent=true;
+  t.a.readyAt=Date.now();
+  t.a.remoteHostPairVerified=true;
+  t.a.channel.ordered=true;
+  t.a.channel.close=()=>{closes++;};
+  if (scenario==='no-attempt-left') t.a.attempt=4;
+  t.a.pc.getStats=async()=>{
+    checks++;
+    if (scenario==='unsafe-route' && checks>=3) return goodPathStats('relay');
+    return attestedReflexiveStats(checks<=(scenario==='before-payload'?1:2) ? 'succeeded' : 'in-progress');
+  };
+  offerLargeFile(t);
+  if (scenario!=='unsafe-route') for (let turn=0;turn<8;turn++) {
+    await flushUntil(()=>[...t.sender.transportTimers.values()].some(timer=>timer.ms===250));
+    routeTimer(t);
+  }
+  await flushUntil(()=>t.receiver.state.jobs[0]?.status.startsWith('失败：'));
+  assert.equal(closes,0);
+  assert.equal(t.receiver.savedBlobs.length,0);
+  const received=t.senderMessages.filter(x=>x instanceof ArrayBuffer);
+  assert.equal(received.length,scenario==='before-payload'?0:16);
+  assert.equal(t.senderMessages.filter(x=>typeof x==='string'&&JSON.parse(x).kind==='file-error').length,1);
+});
+}
+
+test('ordinary Retry snapshot describes the owner drain gate and stale commands never reset queued state', async () => {
+  const t=harness();
+  t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  await join(t,t.FakeWebSocket.sockets[0]);
+  await t.run('createPeer("sender","Desktop",true,"gen-sender")');
+  const peer=t.state.peers.get('sender');
+  peer.ready=true; peer.channel.readyState='open';
+  const sent=[];
+  peer.channel.send=data=>sent.push(JSON.parse(data));
+  const file={id:'f',name:'f.bin',size:5,status:'failed'};
+  const job={peerId:'sender',offerId:'offer-a',fileId:'f',name:'f.bin',size:5,
+    status:'失败：传输停滞超时',received:0,chunks:[],url:null,cancelled:false};
+  t.state.jobs.push(job);
+  t.state.offers.set('sender:offer-a',{peerId:'sender',offerId:'offer-a',files:[file]});
+  const gate=()=>t.run('roomViewSnapshot().peers[0].receiveRetryGate');
+  const retry=()=>t.run('retryJob(state.jobs[0])');
+  assert.equal(gate(),'ready');
+  peer.receiveDrain={failed:false,nonce:'local-test'};
+  assert.equal(gate(),'waiting');
+  retry();
+  peer.receiveDrain.failed=true;
+  assert.equal(gate(),'pair-again');
+  assert.equal(t.run('roomViewSnapshot().peers[0].receiveDrain'),undefined);
+  retry();
+  assert.equal(job.status,'失败：传输停滞超时');
+  assert.equal(file.status,'failed');
+  assert.equal(t.state.queue.length,0);
+  assert.equal(sent.length,0);
+  delete peer.receiveDrain;
+  retry();
+  retry();
+  assert.equal(sent.filter(x=>x.kind==='request-file').length,1);
+  assert.equal(t.state.active,job);
+});
+
 test('cancel active file waits for the sender acknowledgement before starting the next queued file', async () => {
   const t=await linkedFilePeers();
   let releaseSlice;
@@ -3553,7 +3715,7 @@ test('pairing hides duplicate loading text; transient errors use toasts', () => 
   assert.match(html, /id="feedback"[^>]*role="status"/);
   assert.doesNotMatch(html, /class="prototype-note"|class="prototype-chip"|技术原型|实验性大文件传输/);
   assert.match(html, /连接同一局域网<\/strong>/);
-  assert.match(html, /文件通过设备间的加密连接直接传输，不经服务器中转/);
+  assert.match(html, /文件通过设备间的加密连接直传，不经服务器中转/);
   assert.match(html, /id="safety-footer"[^>]*>为保护隐私，请仅向可信设备分享配对码。/);
   assert.match(html, /id="peer-list"/);
   assert.doesNotMatch(html, /id="(?:connected|waiting)-peer-(?:list|title|group)"/);
