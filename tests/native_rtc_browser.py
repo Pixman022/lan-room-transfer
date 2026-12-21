@@ -4,7 +4,9 @@ The isolated data-plane test uses real RTCPeerConnection/RTCDataChannel,
 production framing/credit/checksum/writer modules, and a disposable OPFS
 file. It deliberately does NOT represent a product-authorized network path.
 The separate full-app attempt never replaces stats, readiness or route
-checks in its ordinary tests. The targeted recovery case downgrades only the\nold native sender’s observed pair state; replacement approval is unmodified. A\npolicy-blocked same-host run remains BLOCKED, not a LAN pass.
+checks in its ordinary tests. The targeted recovery case downgrades only the
+old native sender's observed pair state; replacement approval is unmodified.
+A policy-blocked same-host run remains BLOCKED, not a LAN pass.
 """
 import hashlib
 import json
@@ -14,9 +16,16 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
 
 BASE = os.getenv("LAN_ROOM_TEST_URL", "http://127.0.0.1:8765")
+base_url = urlsplit(BASE)
+if (base_url.scheme not in {"http", "https"} or base_url.hostname not in {"127.0.0.1", "::1", "localhost"}
+        or base_url.username is not None or base_url.password is not None
+        or base_url.path not in {"", "/"} or base_url.query or base_url.fragment):
+    raise SystemExit("Native RTC QA requires a loopback origin")
+BASE = BASE.rstrip("/")
 SIZE = 33 * 1024 * 1024 + 19
 EXPECTED = hashlib.sha256(b"S" * (SIZE - 1) + b"{").hexdigest()
 
@@ -282,31 +291,77 @@ window.__rtcResumeEvidence=name=>{
 # candidate pair. Downgrade its observed state; never supply an approval,
 # substitute an address/type, or modify stats on the replacement connection.
 MIDPATH_INSTRUMENT = """
-let oldMidPathPeer=null, midPathSamples=0, midPathUnsafeShape=false;
-window.__rtcArmMidPath=()=>{
-  oldMidPathPeer=[...state.peers.values()][0];
-  const peer=oldMidPathPeer, original=peer.pc.getStats.bind(peer.pc);
+let oldMidPathPeer=null, midPathSamples=0, otherMidPathSamples=0, lastMidPathAlternative=null;
+const selectedMidPath=(stats)=>{
+  const transport=[...stats.values()].find(s=>s.type==='transport' && s.selectedCandidatePairId);
+  const pair=transport ? stats.get(transport.selectedCandidatePairId)
+    : [...stats.values()].find(s=>s.type==='candidate-pair' && s.selected===true && s.state==='succeeded');
+  return {pair, selectedBy:transport ? 'transport' : pair ? 'pair-flag' : 'none'};
+};
+const candidateShape=(stats)=>{
+  const {pair,selectedBy}=selectedMidPath(stats);
+  const type=id=>{
+    const value=stats.get(id)?.candidateType;
+    return ['host','prflx','srflx','relay'].includes(value) ? value : 'unavailable';
+  };
+  return {selectedBy,
+    pairState:['frozen','waiting','in-progress','failed','succeeded'].includes(pair?.state)
+      ? pair.state : 'unavailable',
+    nominated:pair?.nominated===true ? 'yes' : pair?.nominated===false ? 'no' : 'missing',
+    localType:type(pair?.localCandidateId), remoteType:type(pair?.remoteCandidateId)};
+};
+async function midPathSnapshot(peer, stats) {
+  if (!peer) return {eligible:false, reason:'no-peer'};
+  const snapshot={attempt:peer.attempt, cachedRoute:peer.routeInfo?.code||'unavailable',
+    ready:!!peer.ready, remoteReady:!!peer.remoteReady, provenHostPair:!!peer.remoteHostPairVerified,
+    channel:peer.channel?.readyState||'none'};
+  let verdict;
+  try {
+    stats ??= await peer.pc.getStats();
+    // A read-only copy of one native report for comparison; the app's
+    // normal path approvals still use its own native peer and checks.
+    verdict=await inspectSelectedPath({
+      getStats:async()=>stats, connectionState:peer.pc.connectionState, iceConnectionState:peer.pc.iceConnectionState
+    },{remoteReady:peer.remoteReady,remoteHostPairVerified:peer.remoteHostPairVerified,
+       channelOpen:peer.channel?.readyState==='open'});
+  } catch { return {...snapshot,eligible:false,reason:'stats-error'}; }
+  const shape=candidateShape(stats);
+  return {...snapshot,...shape,activeRoute:verdict.code, localKind:verdict.localAddressKind,
+    remoteKind:verdict.remoteAddressKind,
+    eligible:peer.ready && peer.attempt>0 && peer.attempt<4 && verdict.allowed &&
+      verdict.code==='masked-host-prflx-reciprocal-p2p' &&
+      shape.selectedBy==='transport' && shape.nominated==='yes'};
+}
+window.__rtcCurrentMidPath=()=>midPathSnapshot([...state.peers.values()][0]);
+window.__rtcArmMidPath=async()=>{
+  const peer=[...state.peers.values()][0];
+  const original=peer.pc.getStats.bind(peer.pc);
+  const snapshot=await midPathSnapshot(peer);
+  if (!snapshot.eligible) return snapshot;
+  oldMidPathPeer=peer;
   peer.pc.getStats=async (...args)=>{
     const stats=await original(...args);
-    const selected=[...stats.values()].find(x=>x.type==='transport' && x.selectedCandidatePairId);
-    const pair=selected && stats.get(selected.selectedCandidatePairId);
-    if (!pair || pair.state!=='succeeded' || !pair.nominated ||
+    if (!peer.ready || peer.channel.readyState!=='open') return stats;
+    const {pair,selectedBy}=selectedMidPath(stats);
+    if (selectedBy!=='transport' || pair?.state!=='succeeded' || pair.nominated!==true ||
         stats.get(pair.localCandidateId)?.candidateType!=='host' ||
         stats.get(pair.remoteCandidateId)?.candidateType!=='prflx') {
-      midPathUnsafeShape=true;
+      otherMidPathSamples=Math.min(255,otherMidPathSamples+1);
+      lastMidPathAlternative=candidateShape(stats);
       return stats;
     }
-    midPathSamples++;
+    midPathSamples=Math.min(255,midPathSamples+1);
     const downgraded=new Map(stats);
     downgraded.set(pair.id,{...pair,state:'in-progress'});
     return downgraded;
   };
+  return snapshot;
 };
-window.__rtcMidPathEvidence=()=>({samples:midPathSamples, unexpectedShape:midPathUnsafeShape,
-  reconnects:oldMidPathPeer?.transferEvents?.['route-check-reconnect']||0,
-  wasClosed:oldMidPathPeer?.channel?.readyState==='closed'});
+window.__rtcMidPathEvidence=()=>({samples:midPathSamples, otherNativeSamples:otherMidPathSamples,
+  lastAlternative:lastMidPathAlternative,lastRouteCheck:oldMidPathPeer?.lastRouteCheckCode||null,
+  oldChannel:oldMidPathPeer?.channel?.readyState||'none',
+  reconnects:oldMidPathPeer?.transferEvents?.['route-check-reconnect']||0});
 """
-
 
 # Only the isolated CI browser receives these experimental send-buffer values.
 # The public app module, wire frame size, route checks and checksum are unchanged.
@@ -539,33 +594,58 @@ def receive_stall_attempt(a, b):
 
 
 def midpath_recovery_attempt(a, b):
-    for sender, receiver in [(a, b), (b, a)]:
-        e = sender.evaluate("window.__rtcEvidence().peers[0]")
-        if e["route"] == "masked-host-prflx-reciprocal-p2p" and e["attempt"] < 4:
+    endpoints = [(a, b), (b, a)]
+    initial = [page.evaluate("() => window.__rtcCurrentMidPath()") for page, _ in endpoints]
+    print("MIDPATH_RTC_STAGE", json.dumps({"stage": "active-preflight", "endpoints": initial}), flush=True)
+    for (sender, receiver), sample in zip(endpoints, initial):
+        if sample["eligible"]:
             break
     else:
-        print("MIDPATH_RTC_BLOCKED: eligible native masked selected pair unavailable", flush=True)
+        print("MIDPATH_RTC_BLOCKED: eligible active selected pair unavailable", flush=True)
         return "blocked"
     name = "native-midpath-recovery.bin"
     payload = b"A" * (256 * 1024) + b"B" * (256 * 1024) + b"C" * 19
     row, pinned = stage_gated_receive(sender, receiver, name, payload)
+
+    def stage(label):
+        after = {"stage": label, "sender": sender.evaluate("() => window.__rtcMidPathEvidence()"),
+                 "receiver": receiver.evaluate("name => window.__rtcStallResult(name)", name)}
+        print("MIDPATH_RTC_STAGE", json.dumps(after), flush=True)
+        return after["sender"], after["receiver"]
+
     try:
-        sender.evaluate("window.__rtcArmMidPath()")
+        armed = sender.evaluate("() => window.__rtcArmMidPath()")
+        print("MIDPATH_RTC_STAGE", json.dumps({"stage": "source-held", "bytes": pinned["received"],
+                                              "activeSender": armed}), flush=True)
     finally:
         sender.evaluate("window.__rtcReleaseSource()")
-    sender.wait_for_function("() => window.__rtcMidPathEvidence().reconnects === 1", timeout=15000)
-    verify_ordinary_download(receiver, row, name, payload)
-    result = receiver.evaluate("name => window.__rtcStallResult(name)", name)
-    observed = sender.evaluate("window.__rtcMidPathEvidence()")
+    if not armed["eligible"]:
+        verify_ordinary_download(receiver, row, name, payload)
+        print("MIDPATH_RTC_BLOCKED: selected pair changed before fault; baseline file saved", flush=True)
+        return "blocked"
+    try:
+        sender.wait_for_function("() => window.__rtcMidPathEvidence().reconnects === 1", timeout=15000)
+    except PlaywrightTimeout:
+        observed, result = stage("wait-reconnect-timeout")
+        if not observed["samples"] and observed["otherNativeSamples"] and result["saved"] and result["samePeer"]:
+            verify_ordinary_download(receiver, row, name, payload)
+            print("MIDPATH_RTC_BLOCKED: no eligible fault sample; unchanged channel file saved", flush=True)
+            return "blocked"
+        raise
+    stage("old-channel-reconnect-requested")
+    try:
+        verify_ordinary_download(receiver, row, name, payload)
+    except PlaywrightTimeout:
+        stage("download-timeout")
+        raise
+    observed, result = stage("download-verified")
     assert all(result[k] for k in ("sameSocket","sameJob","verified","native","saved")), result
     assert not result["samePeer"] and not result["sameChannel"], result
     assert result["disconnects"] == pinned["disconnects"], result
     assert result["resumedBytes"] == 512 * 1024 and result["resumeCount"] == 1, result
-    assert observed["samples"] >= 9 and observed["wasClosed"], observed
-    print("PASS: native RTC replaced the rejected path and stored exact resumed bytes",
-          json.dumps({"sender": observed, "receiver": result}), flush=True)
+    assert observed["samples"] >= 9 and observed["oldChannel"] == "closed", observed
+    print("PASS: native RTC replaced the rejected path and stored exact resumed bytes", flush=True)
     return "passed"
-
 
 def ordinary_buffer_benchmark(a, b):
     """Measure 33/64/100 MiB, interleaved repeats, on one verified native channel."""
@@ -674,6 +754,9 @@ def app_attempt(browser, *, midpath_only=False):
                 assert all(row["signal"] and not row["jobs"] for row in evidence), evidence
                 assert not errors, errors
                 print("APP_RTC_BLOCKED", json.dumps(evidence, ensure_ascii=False))
+                if midpath_only:
+                    print("MIDPATH_RTC_STAGE", json.dumps({"stage": "peers-not-ready", "endpoints": [
+                        page.evaluate("() => window.__rtcCurrentMidPath()") for page in pages]}), flush=True)
                 print("BLOCKED: actual same-host application path did not become ready; no production policy override and no payload claim")
                 return "blocked"
             a.wait_for_timeout(200)
