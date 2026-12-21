@@ -6,6 +6,8 @@ file. It deliberately does NOT represent a product-authorized network path.
 The separate full-app attempt never replaces stats, readiness or route
 checks in its ordinary tests. The targeted recovery case downgrades only the
 old native sender's observed pair state; replacement approval is unmodified.
+A separate native integration injects a negative controller result (no ICE
+change) after a verified path check, to test replacement when Chrome uses host/host.
 A policy-blocked same-host run remains BLOCKED, not a LAN pass.
 """
 import hashlib
@@ -326,7 +328,7 @@ async function midPathSnapshot(peer, stats) {
        channelOpen:peer.channel?.readyState==='open'});
   } catch { return {...snapshot,eligible:false,reason:'stats-error'}; }
   const shape=candidateShape(stats);
-  return {...snapshot,...shape,activeRoute:verdict.code, localKind:verdict.localAddressKind,
+  return {...snapshot,...shape,pathAllowed:verdict.allowed,activeRoute:verdict.code, localKind:verdict.localAddressKind,
     remoteKind:verdict.remoteAddressKind,
     eligible:peer.ready && peer.attempt>0 && peer.attempt<4 && verdict.allowed &&
       verdict.code==='masked-host-prflx-reciprocal-p2p' &&
@@ -362,6 +364,49 @@ window.__rtcMidPathEvidence=()=>({samples:midPathSamples, otherNativeSamples:oth
   oldChannel:oldMidPathPeer?.channel?.readyState||'none',
   reconnects:oldMidPathPeer?.transferEvents?.['route-check-reconnect']||0});
 """
+
+# Deterministic fork of the native scenario: test the response to an exhausted
+# route check, not the browser's detection/classification of that condition.
+# Real normal path checks still run; only one allowed old-send checkpoint
+# becomes a negative result. No candidate/stats/socket/channel API is replaced.
+MIDPATH_BOUNDARY_INSTRUMENT = """
+const nativeTransferPath=requireTransferPath;
+let midPathBoundary=null;
+requireTransferPath=async (peer,token,phase)=>{
+  const allowed=await nativeTransferPath(peer,token,phase);
+  const fault=midPathBoundary;
+  if (allowed && fault && !fault.fired && fault.peer===peer && fault.token===token &&
+      fault.channel===peer.channel && state.peers.get(peer.id)===peer &&
+      phase==='传输途中' && token.sentPayload && !token.cancelled) {
+    fault.fired=true;
+    throw new TransferPathCheckError(phase,'prflx-unverified',true);
+  }
+  return allowed;
+};
+window.__rtcArmMidPathBoundary=async()=>{
+  const peer=[...state.peers.values()][0],channel=peer?.channel;
+  const tokens=peer ? [...peer.sending.values()] : [];
+  const token=tokens[0], snapshot=await midPathSnapshot(peer);
+  if (!snapshot.pathAllowed || !peer.verified || !peer.remoteReady || peer.attempt>=4 ||
+      !(peer.pc instanceof RTCPeerConnection) || !(channel instanceof RTCDataChannel) ||
+      channel.readyState!=='open' || channel.ordered!==true || token?.channel!==channel ||
+      tokens.length!==1 || !token.sentPayload || token.stream || token.cancelled)
+    throw Error('expected one verified native ordinary send before the injected rejection');
+  midPathBoundary={peer,channel,token,ws:state.ws,fired:false};
+  return snapshot;
+};
+window.__rtcMidPathBoundaryEvidence=()=>{
+  const fault=midPathBoundary;
+  const replacement=fault && state.peers.get(fault.peer.id);
+  return {fired:!!fault?.fired,reconnects:fault?.peer.transferEvents?.['route-check-reconnect']||0,
+    sameSocket:state.ws===fault?.ws,newPeer:!!replacement && replacement!==fault.peer,
+    newChannel:!!replacement?.channel && replacement.channel!==fault.channel,
+    oldClosed:fault?.channel.readyState==='closed',
+    native:replacement?.pc instanceof RTCPeerConnection &&
+      replacement.channel instanceof RTCDataChannel};
+};
+"""
+
 
 # Only the isolated CI browser receives these experimental send-buffer values.
 # The public app module, wire frame size, route checks and checksum are unchanged.
@@ -408,7 +453,7 @@ window.__rtcBenchRelease=name=>{
 """
 
 
-def inject_observation(route):
+def inject_observation(route, *, boundary=False):
     response = route.fetch()
     source = response.body().decode("utf-8")
 
@@ -460,7 +505,8 @@ def inject_observation(route):
     for original, replacement in substitutions:
         assert source.count(original) == 1, original
         source = source.replace(original, replacement)
-    route.fulfill(response=response, body=source + INSTRUMENT + FAULT_INSTRUMENT + BENCH_INSTRUMENT + MIDPATH_INSTRUMENT)
+    route.fulfill(response=response, body=source + INSTRUMENT + FAULT_INSTRUMENT + BENCH_INSTRUMENT + MIDPATH_INSTRUMENT +
+                  (MIDPATH_BOUNDARY_INSTRUMENT if boundary else ""))
 
 
 def stage_gated_receive(a, b, name, payload, extra_files=()):
@@ -647,6 +693,44 @@ def midpath_recovery_attempt(a, b):
     print("PASS: native RTC replaced the rejected path and stored exact resumed bytes", flush=True)
     return "passed"
 
+def midpath_boundary_attempt(a, b):
+    initial = [page.evaluate("() => window.__rtcCurrentMidPath()") for page in (a, b)]
+    print("MIDPATH_BOUNDARY_RTC_STAGE", json.dumps({"stage": "initial-native", "endpoints": initial}), flush=True)
+    if not all(row["pathAllowed"] and row["attempt"] < 4 for row in initial):
+        print("MIDPATH_BOUNDARY_RTC_BLOCKED: approved native path or retry budget unavailable", flush=True)
+        return "blocked"
+    name = "native-midpath-boundary.bin"
+    payload = b"A" * (256 * 1024) + b"B" * (256 * 1024) + b"C" * 19
+    row, pinned = stage_gated_receive(a, b, name, payload)
+    try:
+        a.evaluate("() => window.__rtcArmMidPathBoundary()")
+    finally:
+        a.evaluate("window.__rtcReleaseSource()")
+    try:
+        a.wait_for_function("() => window.__rtcMidPathBoundaryEvidence().reconnects === 1", timeout=15000)
+        verify_ordinary_download(b, row, name, payload)
+    finally:
+        sender = a.evaluate("() => window.__rtcMidPathBoundaryEvidence()")
+        receiver = b.evaluate("name => window.__rtcStallResult(name)", name)
+        print("MIDPATH_BOUNDARY_RTC_STAGE", json.dumps({"stage": "download-check", "sender": sender,
+                                                       "receiver": receiver}), flush=True)
+    for key in ("fired","sameSocket","newPeer","newChannel","oldClosed","native"):
+        assert sender[key], sender
+    assert sender["reconnects"] == 1, sender
+    assert all(receiver[k] for k in ("sameSocket","sameJob","verified","native","saved")), receiver
+    assert not receiver["samePeer"] and not receiver["sameChannel"], receiver
+    assert receiver["disconnects"] == pinned["disconnects"], receiver
+    assert pinned["received"] == 256 * 1024, pinned
+    assert receiver["resumedBytes"] == 512 * 1024 and receiver["resumeCount"] == 1, receiver
+    replacement = [page.evaluate("() => window.__rtcCurrentMidPath()") for page in (a, b)]
+    assert all(s["pathAllowed"] and s["ready"] and s["attempt"] > start["attempt"]
+               for s, start in zip(replacement, initial)), replacement
+    print("MIDPATH_BOUNDARY_NATIVE_SAVE", json.dumps({"resumeOffset": receiver["resumedBytes"],
+          "bytes": len(payload), "sha256Verified": True, "replacementRoutes": [s["activeRoute"] for s in replacement],
+          "scope": "injected negative controller result, not natural ICE reclassification"}), flush=True)
+    return "passed"
+
+
 def ordinary_buffer_benchmark(a, b):
     """Measure 33/64/100 MiB, interleaved repeats, on one verified native channel."""
     configs = [(512, 384), (1024, 768), (2048, 1536)]
@@ -717,13 +801,14 @@ def ordinary_buffer_benchmark(a, b):
     # Restore the production limits after the test.
     a.evaluate("window.__rtcBenchConfigure([512,384]); window.__rtcBenchResult()")
 
-def app_attempt(browser, *, midpath_only=False):
+def app_attempt(browser, *, midpath=None):
     contexts = [browser.new_context(accept_downloads=True) for _ in range(2)]
     pages = []
     errors = []
     try:
         for context in contexts:
-            context.route("**/static/app.js", inject_observation)
+            context.route("**/static/app.js", lambda route: inject_observation(
+                route, boundary=midpath is midpath_boundary_attempt))
             page = context.new_page()
             page.on("pageerror", lambda err: errors.append(str(err)))
             page.goto(BASE + "/?qa=1")
@@ -754,8 +839,9 @@ def app_attempt(browser, *, midpath_only=False):
                 assert all(row["signal"] and not row["jobs"] for row in evidence), evidence
                 assert not errors, errors
                 print("APP_RTC_BLOCKED", json.dumps(evidence, ensure_ascii=False))
-                if midpath_only:
-                    print("MIDPATH_RTC_STAGE", json.dumps({"stage": "peers-not-ready", "endpoints": [
+                if midpath:
+                    marker = "MIDPATH_BOUNDARY_RTC_STAGE" if midpath == midpath_boundary_attempt else "MIDPATH_RTC_STAGE"
+                    print(marker, json.dumps({"stage": "peers-not-ready", "endpoints": [
                         page.evaluate("() => window.__rtcCurrentMidPath()") for page in pages]}), flush=True)
                 print("BLOCKED: actual same-host application path did not become ready; no production policy override and no payload claim")
                 return "blocked"
@@ -763,8 +849,8 @@ def app_attempt(browser, *, midpath_only=False):
         assert all(row["peers"][0]["native"] and row["peers"][0]["verified"] and
                    row["peers"][0]["remoteReady"] for row in evidence), evidence
         print("APP_RTC_READY", json.dumps(evidence, ensure_ascii=False))
-        if midpath_only:
-            outcome = midpath_recovery_attempt(a, b)
+        if midpath:
+            outcome = midpath(a, b)
             assert not errors, errors
             return outcome
         payload = b"S" * (8 * 1024 * 1024 + 18) + b"{"
@@ -804,8 +890,12 @@ def app_attempt(browser, *, midpath_only=False):
 with sync_playwright() as p:
     binary = os.getenv("CHROMIUM_BINARY")
     browser = p.chromium.launch(headless=True, **({"executable_path": binary} if binary else {}))
+    if os.getenv("SAMEWAVE_MIDPATH_BOUNDARY_ONLY"):
+        print("MIDPATH_BOUNDARY_RTC_RESULT", app_attempt(browser, midpath=midpath_boundary_attempt), flush=True)
+        browser.close()
+        raise SystemExit(0)
     if os.getenv("SAMEWAVE_MIDPATH_ONLY"):
-        print("MIDPATH_RTC_RESULT", app_attempt(browser, midpath_only=True), flush=True)
+        print("MIDPATH_RTC_RESULT", app_attempt(browser, midpath=midpath_recovery_attempt), flush=True)
         browser.close()
         raise SystemExit(0)
     context = browser.new_context()
@@ -818,6 +908,7 @@ with sync_playwright() as p:
     print("NATIVE_RTC_BASELINE", json.dumps(result))
     print("PASS: native Chromium RTCDataChannel transfers actual framed bytes to verified OPFS file")
     context.close()
-    print("MIDPATH_RTC_RESULT", app_attempt(browser, midpath_only=True), flush=True)
+    print("MIDPATH_BOUNDARY_RTC_RESULT", app_attempt(browser, midpath=midpath_boundary_attempt), flush=True)
+    print("MIDPATH_RTC_RESULT", app_attempt(browser, midpath=midpath_recovery_attempt), flush=True)
     print("APP_RTC_RESULT", app_attempt(browser))
     browser.close()
