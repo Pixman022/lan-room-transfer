@@ -95,6 +95,59 @@ def assert_receive_review(browser, width, height, label):
     assert summary.is_visible()
     assert summary.evaluate("node => node.parentElement.id") == ('file-tabs' if width <= 860 else 'receive-panel')
     assert summary.get_attribute('role') == 'status'
+
+    # A canceled row's Retry follows readiness even when the catalog is kept
+    # across a transient disconnect and its duplicate replay is ignored.
+    page.evaluate("""() => {
+        window.reviewPeer('cancelled-peer','Yellow Finch');
+        state.jobs.push({peerId:'cancelled-peer',offerId:'cancelled-offer',fileId:'cancelled-a',
+            name:'cancelled.bin',size:19,received:0,cancelled:true,url:null,status:'已取消'});
+        window.reviewOffer('cancelled-peer','cancelled-offer',[['cancelled-a','cancelled.bin',19]]);
+        window.cancelledCatalog=state.offers.get('cancelled-peer:cancelled-offer');
+        renderPeers();
+    }""")
+    cancelled_row = incoming.locator('.file-row').filter(has_text='cancelled.bin')
+    cancelled_retry = cancelled_row.get_by_role('button', name='重试', exact=True)
+    assert cancelled_retry.is_enabled()
+    cancelled_retry.focus()
+    page.evaluate("""() => {
+        window.cancelledRetryFocus=document.activeElement;
+        const peer=state.peers.get('cancelled-peer');
+        peer.ready=false;
+        suspendReceivesForSignalRecovery(peer);
+        renderPeers();
+    }""")
+    assert cancelled_retry.count() == 0
+    assert page.evaluate("!window.cancelledRetryFocus.isConnected && document.activeElement===document.body")
+    page.keyboard.press('Enter')
+    assert page.evaluate("!window.__messages.some(m => m.packet.fileId==='cancelled-a')")
+    page.evaluate("""async () => {
+        const peer=state.peers.get('cancelled-peer');
+        peer.ready=true;
+        renderPeers();
+        await receiveChannel(peer,JSON.stringify({kind:'file-list',offerId:'cancelled-offer',
+            files:[{id:'cancelled-a',name:'cancelled.bin',size:19}]}));
+    }""")
+    assert page.evaluate("state.offers.get('cancelled-peer:cancelled-offer')===window.cancelledCatalog")
+    assert cancelled_retry.is_enabled()
+    assert page.evaluate("document.activeElement===document.body")
+    cancelled_retry.focus()
+    page.evaluate("window.cancelledRetryFocus=document.activeElement; renderRoomFiles()")
+    assert page.evaluate("window.cancelledRetryFocus===document.activeElement && window.cancelledRetryFocus.isConnected")
+    page.keyboard.press('Enter')
+    assert page.evaluate("""window.__messages.filter(m => m.id==='cancelled-peer'
+        && m.packet.kind==='request-file' && m.packet.offerId==='cancelled-offer'
+        && m.packet.fileId==='cancelled-a').length===1""")
+    page.evaluate("""() => {
+        clearTimeout(state.active.timer);
+        state.active=null;
+        state.jobs=[];
+        state.offers.delete('cancelled-peer:cancelled-offer');
+        state.peers.delete('cancelled-peer');
+        window.__messages=window.__messages.filter(m => m.id!=='cancelled-peer');
+        renderPeers(); renderRoomFiles();
+    }""")
+
     incoming.get_by_role('button', name='接收全部 (3)', exact=True).click()
     assert summary.inner_text() == '2 待接收 · 1 等待发送方 · 2 排队中'
     page.evaluate('window.reviewStart()')

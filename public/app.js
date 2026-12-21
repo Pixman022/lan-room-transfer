@@ -4139,7 +4139,8 @@ function renderPeers() {
   const gates = JSON.stringify([...state.peers].map(([id, peer]) => [id, receiveRetryGate(peer)]));
   if (gates !== renderedReceiveRetryGates) {
     renderedReceiveRetryGates = gates;
-    if (state.jobs.some(job => !job.streamMode && job.status.startsWith('失败'))) renderRoomFiles();
+    if (state.jobs.some(job => !job.streamMode &&
+        (job.status.startsWith('失败') || job.status === '已取消'))) renderRoomFiles();
   }
   const list = $('peer-list');
   list.replaceChildren();
