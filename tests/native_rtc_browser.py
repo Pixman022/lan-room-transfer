@@ -278,6 +278,36 @@ window.__rtcResumeEvidence=name=>{
 """
 
 
+# Affect only the old sender's existing native, previously verified selected
+# candidate pair. Downgrade its observed state; never supply an approval,
+# substitute an address/type, or modify stats on the replacement connection.
+MIDPATH_INSTRUMENT = """
+let oldMidPathPeer=null, midPathSamples=0, midPathUnsafeShape=false;
+window.__rtcArmMidPath=()=>{
+  oldMidPathPeer=[...state.peers.values()][0];
+  const peer=oldMidPathPeer, original=peer.pc.getStats.bind(peer.pc);
+  peer.pc.getStats=async (...args)=>{
+    const stats=await original(...args);
+    const selected=[...stats.values()].find(x=>x.type==='transport' && x.selectedCandidatePairId);
+    const pair=selected && stats.get(selected.selectedCandidatePairId);
+    if (!pair || pair.state!=='succeeded' || !pair.nominated ||
+        stats.get(pair.localCandidateId)?.candidateType!=='host' ||
+        stats.get(pair.remoteCandidateId)?.candidateType!=='prflx') {
+      midPathUnsafeShape=true;
+      return stats;
+    }
+    midPathSamples++;
+    const downgraded=new Map(stats);
+    downgraded.set(pair.id,{...pair,state:'in-progress'});
+    return downgraded;
+  };
+};
+window.__rtcMidPathEvidence=()=>({samples:midPathSamples, unexpectedShape:midPathUnsafeShape,
+  reconnects:oldMidPathPeer?.transferEvents?.['route-check-reconnect']||0,
+  wasClosed:oldMidPathPeer?.channel?.readyState==='closed'});
+"""
+
+
 # Only the isolated CI browser receives these experimental send-buffer values.
 # The public app module, wire frame size, route checks and checksum are unchanged.
 BENCH_INSTRUMENT = """
@@ -364,20 +394,18 @@ def inject_observation(route):
         rtcBenchWaitMs+=performance.now()-rtcBenchWaitStart;
       }
       if (chunk.byteLength !== Math.min(CHUNK_SIZE, file.size - offset)) throw new Error('文件数据块大小不匹配');"""),
-        ("} else peer.channel.send(chunk);",
-         """} else {
-           peer.channel.send(chunk);
-           if (rtcBenchActive) {
-             rtcBenchPeak=Math.max(rtcBenchPeak,peer.channel.bufferedAmount);
-             rtcBenchBytes+=chunk.byteLength;
-             rtcBenchFrames+=1;
-           }
-         }"""),
+        ("        token.sentPayload = true;",
+         """        token.sentPayload = true;
+        if (rtcBenchActive) {
+          rtcBenchPeak=Math.max(rtcBenchPeak,peer.channel.bufferedAmount);
+          rtcBenchBytes+=chunk.byteLength;
+          rtcBenchFrames+=1;
+        }"""),
     )
     for original, replacement in substitutions:
         assert source.count(original) == 1, original
         source = source.replace(original, replacement)
-    route.fulfill(response=response, body=source + INSTRUMENT + FAULT_INSTRUMENT + BENCH_INSTRUMENT)
+    route.fulfill(response=response, body=source + INSTRUMENT + FAULT_INSTRUMENT + BENCH_INSTRUMENT + MIDPATH_INSTRUMENT)
 
 
 def stage_gated_receive(a, b, name, payload, extra_files=()):
@@ -510,6 +538,35 @@ def receive_stall_attempt(a, b):
           json.dumps(evidence, ensure_ascii=False), flush=True)
 
 
+def midpath_recovery_attempt(a, b):
+    for sender, receiver in [(a, b), (b, a)]:
+        e = sender.evaluate("window.__rtcEvidence().peers[0]")
+        if e["route"] == "masked-host-prflx-reciprocal-p2p" and e["attempt"] < 4:
+            break
+    else:
+        print("MIDPATH_RTC_BLOCKED: eligible native masked selected pair unavailable", flush=True)
+        return "blocked"
+    name = "native-midpath-recovery.bin"
+    payload = b"A" * (256 * 1024) + b"B" * (256 * 1024) + b"C" * 19
+    row, pinned = stage_gated_receive(sender, receiver, name, payload)
+    try:
+        sender.evaluate("window.__rtcArmMidPath()")
+    finally:
+        sender.evaluate("window.__rtcReleaseSource()")
+    sender.wait_for_function("() => window.__rtcMidPathEvidence().reconnects === 1", timeout=15000)
+    verify_ordinary_download(receiver, row, name, payload)
+    result = receiver.evaluate("name => window.__rtcStallResult(name)", name)
+    observed = sender.evaluate("window.__rtcMidPathEvidence()")
+    assert all(result[k] for k in ("sameSocket","sameJob","verified","native","saved")), result
+    assert not result["samePeer"] and not result["sameChannel"], result
+    assert result["disconnects"] == pinned["disconnects"], result
+    assert result["resumedBytes"] == 512 * 1024 and result["resumeCount"] == 1, result
+    assert observed["samples"] >= 9 and observed["wasClosed"], observed
+    print("PASS: native RTC replaced the rejected path and stored exact resumed bytes",
+          json.dumps({"sender": observed, "receiver": result}), flush=True)
+    return "passed"
+
+
 def ordinary_buffer_benchmark(a, b):
     """Measure 33/64/100 MiB, interleaved repeats, on one verified native channel."""
     configs = [(512, 384), (1024, 768), (2048, 1536)]
@@ -580,7 +637,7 @@ def ordinary_buffer_benchmark(a, b):
     # Restore the production limits after the test.
     a.evaluate("window.__rtcBenchConfigure([512,384]); window.__rtcBenchResult()")
 
-def app_attempt(browser):
+def app_attempt(browser, *, midpath_only=False):
     contexts = [browser.new_context(accept_downloads=True) for _ in range(2)]
     pages = []
     errors = []
@@ -623,6 +680,8 @@ def app_attempt(browser):
         assert all(row["peers"][0]["native"] and row["peers"][0]["verified"] and
                    row["peers"][0]["remoteReady"] for row in evidence), evidence
         print("APP_RTC_READY", json.dumps(evidence, ensure_ascii=False))
+        if midpath_only:
+            return midpath_recovery_attempt(a, b)
         payload = b"S" * (8 * 1024 * 1024 + 18) + b"{"
         expected = hashlib.sha256(payload).hexdigest()
         a.locator("#send-files").set_input_files([
@@ -658,7 +717,12 @@ def app_attempt(browser):
 
 
 with sync_playwright() as p:
-    browser = p.chromium.launch(headless=True)
+    binary = os.getenv("CHROMIUM_BINARY")
+    browser = p.chromium.launch(headless=True, **({"executable_path": binary} if binary else {}))
+    if os.getenv("SAMEWAVE_MIDPATH_ONLY"):
+        print("MIDPATH_RTC_RESULT", app_attempt(browser, midpath_only=True), flush=True)
+        browser.close()
+        raise SystemExit(0)
     context = browser.new_context()
     page = context.new_page()
     page.goto(BASE)
@@ -669,5 +733,6 @@ with sync_playwright() as p:
     print("NATIVE_RTC_BASELINE", json.dumps(result))
     print("PASS: native Chromium RTCDataChannel transfers actual framed bytes to verified OPFS file")
     context.close()
+    print("MIDPATH_RTC_RESULT", app_attempt(browser, midpath_only=True), flush=True)
     print("APP_RTC_RESULT", app_attempt(browser))
     browser.close()
