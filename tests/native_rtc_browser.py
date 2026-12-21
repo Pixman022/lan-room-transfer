@@ -378,12 +378,16 @@ requireTransferPath=async (peer,token,phase)=>{
   if (allowed && fault && !fault.fired && fault.peer===peer && fault.token===token &&
       fault.channel===peer.channel && state.peers.get(peer.id)===peer &&
       phase==='传输途中' && token.sentPayload && !token.cancelled) {
+    if (fault.hold) {
+      await new Promise(resolve=>{fault.release=resolve;});
+      fault.release=null;
+    }
     fault.fired=true;
     throw new TransferPathCheckError(phase,'prflx-unverified',true);
   }
   return allowed;
 };
-window.__rtcArmMidPathBoundary=async()=>{
+window.__rtcArmMidPathBoundary=async(hold=false)=>{
   const peer=[...state.peers.values()][0],channel=peer?.channel;
   const tokens=peer ? [...peer.sending.values()] : [];
   const token=tokens[0], snapshot=await midPathSnapshot(peer);
@@ -392,8 +396,16 @@ window.__rtcArmMidPathBoundary=async()=>{
       channel.readyState!=='open' || channel.ordered!==true || token?.channel!==channel ||
       tokens.length!==1 || !token.sentPayload || token.stream || token.cancelled)
     throw Error('expected one verified native ordinary send before the injected rejection');
-  midPathBoundary={peer,channel,token,ws:state.ws,fired:false};
+  midPathBoundary={peer,channel,token,ws:state.ws,hold,release:null,fired:false};
   return snapshot;
+};
+window.__rtcMidPathBoundaryHeld=()=>typeof midPathBoundary?.release==='function';
+window.__rtcReleaseMidPathBoundary=()=>midPathBoundary?.release?.();
+window.__rtcMidPathRetainedReceive=()=>{
+  const job=pinned?.job;
+  return {sameSocket:!!pinned && state.ws===pinned.ws,
+    sameJob:!!job && state.jobs.includes(job),oldClosed:pinned?.channel?.readyState==='closed',
+    recovering:!!job?.recovering,prefix:job?.received??0,saved:!!job?.url};
 };
 window.__rtcMidPathBoundaryEvidence=()=>{
   const fault=midPathBoundary;
@@ -731,6 +743,81 @@ def midpath_boundary_attempt(a, b):
     return "passed"
 
 
+def midpath_bidirectional_attempt(a, b):
+    marker = "MIDPATH_BIDIRECTIONAL_RTC_STAGE"
+    initial = [page.evaluate("() => window.__rtcCurrentMidPath()") for page in (a, b)]
+    print(marker, json.dumps({"stage": "initial-native", "endpoints": initial}), flush=True)
+    if not all(row["pathAllowed"] and row["attempt"] < 4 for row in initial):
+        print("MIDPATH_BIDIRECTIONAL_RTC_BLOCKED: approved native path or retry budget unavailable", flush=True)
+        return "blocked"
+    batch = 256 * 1024
+    a_name, b_name = "native-bidirectional-a.bin", "native-bidirectional-b.bin"
+    a_payload = b"A" * batch + b"B" * batch + b"C" * 19
+    b_payload = b"X" * batch + b"Y" * batch + b"Z" * 23
+    try:
+        a_row, pinned_b = stage_gated_receive(a, b, a_name, a_payload)
+        b_row, pinned_a = stage_gated_receive(b, a, b_name, b_payload)
+        assert all(pinned["received"] == batch and pinned["sameSocket"] and pinned["sameJob"]
+                   for pinned in (pinned_a, pinned_b)), (pinned_a, pinned_b)
+        assert not a_row.locator("a.download-link").count() and not b_row.locator("a.download-link").count()
+        a.evaluate("() => window.__rtcArmMidPathBoundary(true)")
+        a.evaluate("() => window.__rtcReleaseSource()")
+        # The second A batch was verified before its read was held. Stop at
+        # the next checkpoint and wait for B's accepted bytes, not A's sends.
+        a.wait_for_function("() => window.__rtcMidPathBoundaryHeld()", timeout=10000)
+        b.wait_for_function("""() => {
+            const e=window.__rtcReceiveEvidence();
+            return e.sameSocket && e.samePeer && e.sameChannel && e.sameJob &&
+                   e.receiving && e.received===512*1024;
+        }""", timeout=10000)
+        a.evaluate("() => window.__rtcReleaseMidPathBoundary()")
+        a.wait_for_function("() => window.__rtcMidPathBoundaryEvidence().reconnects===1", timeout=10000)
+        retained = []
+        for page, prefix in ((a, batch), (b, 2 * batch)):
+            page.wait_for_function("""() => {
+                const e=window.__rtcMidPathRetainedReceive();
+                return e.oldClosed && e.recovering;
+            }""", timeout=5000)
+            actual = page.evaluate("() => window.__rtcMidPathRetainedReceive()")
+            assert actual == {"sameSocket": True, "sameJob": True, "oldClosed": True,
+                              "recovering": True, "prefix": prefix, "saved": False}, actual
+            retained.append(actual)
+        # The reverse sender cannot release its remaining old bytes until the
+        # old shared channel closed and both receive jobs retained their prefixes.
+        assert b.evaluate("() => window.__rtcSourceHeld()")
+        b.evaluate("() => window.__rtcReleaseSource()")
+        verify_ordinary_download(b, a_row, a_name, a_payload)
+        verify_ordinary_download(a, b_row, b_name, b_payload)
+        trigger = a.evaluate("() => window.__rtcMidPathBoundaryEvidence()")
+        assert all(trigger[k] for k in ("fired", "sameSocket", "newPeer", "newChannel", "oldClosed", "native")), trigger
+        assert trigger["reconnects"] == 1, trigger
+        final = []
+        for page, name, prefix, pinned in ((a, b_name, batch, pinned_a), (b, a_name, 2 * batch, pinned_b)):
+            outcome = page.evaluate("name => window.__rtcStallResult(name)", name)
+            assert all(outcome[k] for k in ("sameSocket", "sameJob", "verified", "native", "saved")), outcome
+            assert not outcome["samePeer"] and not outcome["sameChannel"], outcome
+            assert outcome["disconnects"] == pinned["disconnects"], outcome
+            assert outcome["resumedBytes"] == prefix and outcome["resumeCount"] == 1, outcome
+            queue = page.evaluate("name => window.__rtcQueueEvidence([name])", name)
+            assert queue["total"] == queue["verified"] == queue["unique"] == 1 and queue["remaining"] == 0, queue
+            final.append(outcome)
+        replacements = [page.evaluate("() => window.__rtcCurrentMidPath()") for page in (a, b)]
+        assert all(after["pathAllowed"] and after["ready"] and after["attempt"] > before["attempt"]
+                   for after, before in zip(replacements, initial)), replacements
+        print("MIDPATH_BIDIRECTIONAL_NATIVE_SAVE", json.dumps({
+            "resumeOffsetsByReceiver": [row["resumedBytes"] for row in final],
+            "bothDownloadsByteAndSha256Verified": True, "retained": retained, "replacementRoutes": [
+                row["activeRoute"] for row in replacements],
+            "scope": "same-peer native RTC, injected negative boundary, not natural ICE reclassification",
+        }), flush=True)
+        return "passed"
+    finally:
+        # Ensure no harness hold survives an assertion/timeout.
+        a.evaluate("() => window.__rtcReleaseMidPathBoundary()")
+        for page in (a, b):
+            page.evaluate("() => { if (window.__rtcSourceHeld()) window.__rtcReleaseSource(); }")
+
+
 def ordinary_buffer_benchmark(a, b):
     """Measure 33/64/100 MiB, interleaved repeats, on one verified native channel."""
     configs = [(512, 384), (1024, 768), (2048, 1536)]
@@ -808,7 +895,7 @@ def app_attempt(browser, *, midpath=None):
     try:
         for context in contexts:
             context.route("**/static/app.js", lambda route: inject_observation(
-                route, boundary=midpath is midpath_boundary_attempt))
+                route, boundary=midpath in (midpath_boundary_attempt, midpath_bidirectional_attempt)))
             page = context.new_page()
             page.on("pageerror", lambda err: errors.append(str(err)))
             page.goto(BASE + "/?qa=1")
@@ -840,7 +927,10 @@ def app_attempt(browser, *, midpath=None):
                 assert not errors, errors
                 print("APP_RTC_BLOCKED", json.dumps(evidence, ensure_ascii=False))
                 if midpath:
-                    marker = "MIDPATH_BOUNDARY_RTC_STAGE" if midpath == midpath_boundary_attempt else "MIDPATH_RTC_STAGE"
+                    marker = {
+                        midpath_boundary_attempt: "MIDPATH_BOUNDARY_RTC_STAGE",
+                        midpath_bidirectional_attempt: "MIDPATH_BIDIRECTIONAL_RTC_STAGE",
+                    }.get(midpath, "MIDPATH_RTC_STAGE")
                     print(marker, json.dumps({"stage": "peers-not-ready", "endpoints": [
                         page.evaluate("() => window.__rtcCurrentMidPath()") for page in pages]}), flush=True)
                 print("BLOCKED: actual same-host application path did not become ready; no production policy override and no payload claim")
@@ -890,6 +980,10 @@ def app_attempt(browser, *, midpath=None):
 with sync_playwright() as p:
     binary = os.getenv("CHROMIUM_BINARY")
     browser = p.chromium.launch(headless=True, **({"executable_path": binary} if binary else {}))
+    if os.getenv("SAMEWAVE_MIDPATH_BIDIRECTIONAL_ONLY"):
+        print("MIDPATH_BIDIRECTIONAL_RTC_RESULT", app_attempt(browser, midpath=midpath_bidirectional_attempt), flush=True)
+        browser.close()
+        raise SystemExit(0)
     if os.getenv("SAMEWAVE_MIDPATH_BOUNDARY_ONLY"):
         print("MIDPATH_BOUNDARY_RTC_RESULT", app_attempt(browser, midpath=midpath_boundary_attempt), flush=True)
         browser.close()
@@ -909,6 +1003,7 @@ with sync_playwright() as p:
     print("PASS: native Chromium RTCDataChannel transfers actual framed bytes to verified OPFS file")
     context.close()
     print("MIDPATH_BOUNDARY_RTC_RESULT", app_attempt(browser, midpath=midpath_boundary_attempt), flush=True)
+    print("MIDPATH_BIDIRECTIONAL_RTC_RESULT", app_attempt(browser, midpath=midpath_bidirectional_attempt), flush=True)
     print("MIDPATH_RTC_RESULT", app_attempt(browser, midpath=midpath_recovery_attempt), flush=True)
     print("APP_RTC_RESULT", app_attempt(browser))
     browser.close()
