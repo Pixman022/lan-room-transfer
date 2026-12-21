@@ -4,7 +4,7 @@ The isolated data-plane test uses real RTCPeerConnection/RTCDataChannel,
 production framing/credit/checksum/writer modules, and a disposable OPFS
 file. It deliberately does NOT represent a product-authorized network path.
 The separate full-app attempt never replaces stats, readiness or route
-checks. A policy-blocked same-host run remains BLOCKED, not a LAN pass.
+checks in its ordinary tests. The targeted recovery case downgrades only the\nold native sender’s observed pair state; replacement approval is unmodified. A\npolicy-blocked same-host run remains BLOCKED, not a LAN pass.
 """
 import hashlib
 import json
@@ -681,7 +681,9 @@ def app_attempt(browser, *, midpath_only=False):
                    row["peers"][0]["remoteReady"] for row in evidence), evidence
         print("APP_RTC_READY", json.dumps(evidence, ensure_ascii=False))
         if midpath_only:
-            return midpath_recovery_attempt(a, b)
+            outcome = midpath_recovery_attempt(a, b)
+            assert not errors, errors
+            return outcome
         payload = b"S" * (8 * 1024 * 1024 + 18) + b"{"
         expected = hashlib.sha256(payload).hexdigest()
         a.locator("#send-files").set_input_files([
