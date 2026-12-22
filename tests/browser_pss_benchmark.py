@@ -30,6 +30,23 @@ window.__pssPinConnection = () => {
     [...state.peers.values()][0] === peer && peer.channel === channel &&
     channel.readyState === 'open' && peer.verified && peer.ready && peer.remoteReady;
 };
+window.__pssBatchObserve=(names)=>{
+  const milestones=[];
+  const snapshot=()=>{
+    const items=state.jobs.filter(job=>names.includes(job.name));
+    const verified=items.filter(job=>job.url && job.status==='校验通过，点击保存');
+    return {at:performance.now(), completed:verified.length,
+      completedBytes:verified.reduce((n,job)=>n+job.received,0),
+      inProgressBytes:items.filter(job=>!job.url).reduce((n,job)=>n+job.received,0),
+      jobs:items.map(job=>({name:job.name,received:job.received,verified:!!job.url,status:job.status}))};
+  };
+  const observer=new MutationObserver(()=>{
+    const sample=snapshot();
+    if(sample.completed>milestones.length) milestones.push(sample);
+  });
+  observer.observe(document.getElementById('incoming-requests'),{childList:true,subtree:true});
+  window.__pssBatchSnapshot=()=>({milestones,snapshot:snapshot()});
+};
 window.__pssSynthetic=([name,size,digest])=>{
   if (location.origin !== 'http://127.0.0.1:18765') throw Error('fixture requires loopback');
   const peer={id:'bench-source',name:'Fixture',verified:true,ready:true,remoteReady:true,generation:'fixture',
@@ -98,7 +115,7 @@ def sha(p):
     with p.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
-def run(pw, root, fixture, binary, sample_dir, synthetic, retention=None):
+def run(pw, root, fixture, binary, sample_dir, synthetic, retention=None, batch=None):
     size = fixture.stat().st_size
     download_timeout = 180000 if size > 100 * MIB + 19 else 90000
     env = {**os.environ, "HOST": "127.0.0.1", "PORT": str(PORT)}
@@ -175,6 +192,62 @@ def run(pw, root, fixture, binary, sample_dir, synthetic, retention=None):
                     event.value.delete()
                     assert target.stat().st_size == file.stat().st_size and sha(target) == sha(file)
                     return target
+                if batch:
+                    names = [x.name for x in batch]
+                    sizes = [x.stat().st_size for x in batch]
+                    for page in pages:
+                        page.evaluate("window.__pssPinConnection()")
+                    a.locator("#send-files").set_input_files([str(x) for x in batch])
+                    for file in batch:
+                        incoming(file).get_by_role("button", name="接收", exact=True).wait_for(timeout=15000)
+                    control = b.locator("#incoming-requests").get_by_role("button", name="接收全部 (3)", exact=True)
+                    control.wait_for(timeout=15000)
+                    b.evaluate("names=>window.__pssBatchObserve(names)", names)
+                    def connection_intact():
+                        return all(page.locator("#room-screen").is_visible() and
+                                   page.evaluate("window.__pssSameConnection()") for page in pages)
+                    def take_pss():
+                        for _ in range(7):
+                            value = sample_pss(proc)
+                            if value["read"] and value["read"] == value["processes"]:
+                                return {**value,"pssMiB":round(value["pssKiB"]/1024,2)}
+                            time.sleep(.015)
+                        raise RuntimeError("No complete process-tree PSS observation")
+                    before_batch = take_pss()
+                    control.click(timeout=15000)
+                    measurements = []
+                    for index in range(1, 4):
+                        b.wait_for_function("n=>window.__pssBatchSnapshot().milestones.length>=n",
+                                            arg=index, timeout=download_timeout)
+                        before_pss = b.evaluate("window.__pssBatchSnapshot()")
+                        value = take_pss()
+                        after_pss = b.evaluate("window.__pssBatchSnapshot()")
+                        milestone = before_pss["milestones"][index-1]
+                        assert milestone["completed"] == index
+                        assert milestone["completedBytes"] == sum(sizes[:index])
+                        assert [x["name"] for x in milestone["jobs"] if x["verified"]] == names[:index]
+                        # Measurement is taken just after the rendered event, never claimed to be an atomic OS snapshot.
+                        assert before_pss["snapshot"]["completed"] == index == after_pss["snapshot"]["completed"]
+                        assert connection_intact() and not errors
+                        measurements.append({"completed":index,"completedBytes":milestone["completedBytes"],
+                            "milestoneInProgressBytes":milestone["inProgressBytes"],
+                            "inProgressBytesAroundPss":[before_pss["snapshot"]["inProgressBytes"],
+                                                       after_pss["snapshot"]["inProgressBytes"]],
+                            "eventToPssWindowMs":[round(before_pss["snapshot"]["at"]-milestone["at"],1),
+                                                  round(after_pss["snapshot"]["at"]-milestone["at"],1)],**value})
+                    ending = b.evaluate("window.__pssBatchSnapshot().snapshot")
+                    assert len(ending["jobs"]) == 3 and ending["completedBytes"] == sum(sizes)
+                    assert all(incoming(x).locator("a.download-link").is_visible() for x in batch)
+                    assert not errors and connection_intact()
+                    # No Save or Clear action was used during the batch. Only now download the three actual files.
+                    downloaded = []
+                    for file in batch:
+                        saved = save_actual(file)
+                        downloaded.append({"name":file.name,"bytes":saved.stat().st_size,"sha256":sha(saved)})
+                    assert connection_intact() and not errors
+                    return {"result":"passed","browser":browser.version,"routeVerdicts":[x["peers"][0]["route"] for x in before],
+                            "sameOriginalVerifiedChannelAndRoom":True,"receiveAllClicks":1,
+                            "postBatchVerifiedDownloads":downloaded,"preBatch":before_batch,"milestones":measurements}
                 if retention:
                     arm, first = retention
                     for page in pages:
@@ -338,16 +411,51 @@ def retention_benchmark(args):
                     return 2
     return 0
 
+def batch_benchmark(args):
+    pin = "12c34dc14fbea8d5271711358997d54e6ccf7969"
+    root = args.baseline.resolve()
+    assert subprocess.check_output(["git","rev-parse","HEAD"],cwd=root,text=True).strip() == pin
+    assert not subprocess.check_output(["git","status","--porcelain","--untracked-files=no"],cwd=root,text=True)
+    if not preflight("batch-before-fixtures"):
+        return 2
+    with tempfile.TemporaryDirectory(prefix="samewave-batch-") as folder, sync_playwright() as p:
+        files=[]
+        for value in [b"A",b"B",b"C"]:
+            path=Path(folder)/f"receive-all-{value.decode().lower()}.bin"
+            with path.open("wb") as out:
+                block = value * MIB
+                for _ in range(100):
+                    out.write(block)
+                out.write(value * 19)
+            assert path.stat().st_size == 100 * MIB + 19
+            files.append(path)
+        assert len({sha(path) for path in files}) == 3
+        for i in range(args.repeats):
+            if not preflight(f"batch-trial-{i+1}"):
+                return 2
+            result=run(p,root,files[-1],args.browser_binary,folder,False,batch=files)
+            print("SAMEWAVE_RECEIVE_ALL_PSS",json.dumps({"sha":pin,"trial":i+1,**result}),flush=True)
+            if result["result"] == "blocked":
+                return 2
+    return 0
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--browser-binary", default=os.environ.get("CHROMIUM_BINARY"))
     parser.add_argument("--synthetic", action="store_true", help="loopback receive-and-save fixture; no native transport")
+    parser.add_argument("--batch", action="store_true", help="one native Receive All, three 100 MiB files, milestone PSS")
     parser.add_argument("--retention", action="store_true", help="same native runtime: retain saved A versus footer Clear before B")
     parser.add_argument("--size-mib", type=int, choices=(100, 500), default=100)
     parser.add_argument("--repeats", type=int, default=3, choices=(1,2,3))
     parser.add_argument("baseline",type=Path)
     parser.add_argument("candidate",type=Path)
     args=parser.parse_args()
+    if args.batch:
+        if args.synthetic or args.retention or args.size_mib != 100:
+            parser.error("batch requires native 100 MiB files")
+        if args.baseline.resolve() != args.candidate.resolve():
+            parser.error("batch uses a single exact checkout")
+        return batch_benchmark(args)
     if args.retention:
         if args.synthetic or args.size_mib != 100:
             parser.error("retention compares two 100 MiB native receives only")
