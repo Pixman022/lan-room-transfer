@@ -5925,6 +5925,74 @@ function fakeScreenLock(t) {
   t.run('navigator').wakeLock=api;
   return {requests,locks,grant};
 }
+
+// A controller visibility change can leave the original transport usable,
+// or coincide with an RTC interruption. Neither is a physical OS lock test.
+for (const interrupted of [false, true]) {
+test('R09 controller: six files across hidden/visible with '+(interrupted?'RTC recovery':'a healthy channel'), async()=>{
+  const t=await linkedFilePeers({realRoutePolicy:true});
+  t.a.pc.getStats=async()=>goodPathStats();
+  t.b.pc.getStats=async()=>goodPathStats();
+  t.b.readyAt=Date.now();t.b.localReadySent=true;
+  const wake=fakeScreenLock(t.receiver);
+  const prefix=256*1024;
+  const originals=[prefix+37,16385,127,15,1,0].map((n,i)=>new Blob([new Uint8Array(n).fill(i+1)]));
+  const files=originals.map((file,i)=>({id:'item'+i,name:'hidden-'+i+'.bin',size:file.size}));
+  let releaseRead;
+  const first=originals[0];
+  const gated={size:first.size,arrayBuffer:()=>first.arrayBuffer(),slice(start,end){
+    const part=first.slice(start,end);
+    if(start===prefix && !releaseRead)
+      return {arrayBuffer:()=>new Promise(resolve=>{releaseRead=()=>resolve(part.arrayBuffer());})};
+    return part;
+  }};
+  t.sender.state.outbound.set('hidden',new Map(files.map((f,i)=>[f.id,i?originals[i]:gated])));
+  t.sender.state.ownOffers.push({offerId:'hidden',files});
+  t.sender.run('syncSharedOffers(state.peers.get("receiver"))');
+  await flushUntil(()=>t.receiver.state.offers.has('sender:hidden'));
+  t.receiver.run('state.offers.get("sender:hidden").files.forEach(f=>acceptFile(state.offers.get("sender:hidden"),f))');
+  await flushUntil(()=>releaseRead && t.receiver.state.active?.received===prefix);
+  const active=t.receiver.state.active;
+  const lock=wake.grant();
+  await flushUntil(()=>t.receiver.run('receiveWakeSnapshot().active'));
+  t.receiver.run('document.visibilityState="hidden";document.handlers.visibilitychange()');
+  assert.equal(lock.released,true);
+  if(interrupted){
+    t.b.pc.connectionState='disconnected';t.b.pc.onconnectionstatechange();
+    assert.ok(t.receiver.state.jobs.every(j=>j.recovering));
+  }
+  t.receiver.run('document.visibilityState="visible";document.handlers.visibilitychange()');
+  if(interrupted){
+    assert.equal(wake.requests.length,1,'no wake lock until revalidated');
+    t.b.pc.connectionState='connected';t.b.pc.onconnectionstatechange();
+    await flushUntil(()=>t.b.receiveDrain?.nonce && t.a.sending.get('item0')?.cancelled);
+  }else{
+    assert.equal(t.receiver.state.active,active);
+    assert.equal(wake.requests.length,2);
+  }
+  assert.equal(active.received,prefix);
+  releaseRead();
+  await flushUntil(()=>t.receiver.savedBlobs.length===6 && !t.receiver.state.active,6000);
+  assert.equal(t.receiver.state.jobs[0],active);
+  assert.equal(t.receiver.state.queue.length,0);
+  const requests=t.receiverMessages.filter(m=>typeof m==='string').map(JSON.parse)
+    .filter(m=>m.kind==='request-file').map(m=>[m.fileId,m.offset??0]);
+  const expected=files.map(f=>[f.id,0]);
+  if(interrupted)expected.splice(1,0,['item0',prefix]);
+  assert.deepEqual(requests,expected);
+  for(let i=0;i<6;i++)assert.equal(await realSha256Hex(t.receiver.savedBlobs[i]),await realSha256Hex(originals[i]));
+  const result=t.receiver.run('diagnosticsSnapshot().receive');
+  assert.equal(result.omittedJobs,0);
+  assert.equal(result.recent.length,6);
+  assert.ok(result.recent.every(j=>j.phase==='verified' && j.saveReady));
+  assert.deepEqual(Array.from(result.recent,j=>j.resumedBytes),[interrupted?prefix:0,0,0,0,0,0]);
+  assert.equal(wake.requests.length,2);
+  const late=wake.grant();
+  await flushUntil(()=>late.released);
+  assert.equal(t.receiver.run('receiveWakeSnapshot().active'),false);
+});
+}
+
 test('active receive holds screen lock, finishes and releases without affecting file integrity',async()=>{
   const t=await linkedFilePeers();
   const wake=fakeScreenLock(t.receiver);
