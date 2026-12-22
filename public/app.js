@@ -478,6 +478,7 @@ function roomViewSnapshot() {
     } : {}),
     peers: [...state.peers.values()].map(peer => ({
       id: peer.id, name: peer.name, ready: peer.ready, reason: peer.reason,
+      receiveRetryGate: ownerReceiveRetryGate(peer),
       ...(QA_MODE && ownerRoomChannel?.saveChannel && peer.ready && peer.verified &&
           peer.channel?.ordered === true && peer.channel.readyState === 'open' && peer.streamChannelId ?
         {streamChannelId:peer.streamChannelId, streamReceiveVersion:peer.streamReceiveVersion || 0} : {}),
@@ -2490,10 +2491,17 @@ function handleBinary(peer, data) {
 // During a transfer, a browser can briefly omit its selected ICE pair from
 // getStats(). Pause all file bytes and re-check, but NEVER retry an explicit
 // unsafe-route verdict or use a previous approval as permission to continue.
+class TransferPathCheckError extends Error {
+  constructor(phase, code, settling) {
+    super(`${phase}路径检查失败（${code}）`);
+    this.settling = settling;
+  }
+}
 async function requireTransferPath(peer, token, phase) {
   const transient = new Set(['pair-unavailable', 'stats-unavailable', 'stats-error']);
   const safeKinds = new Set(['mdns', 'hidden', 'redacted', 'private-ipv4']);
   let code = 'stats-error';
+  let settling = false;
   let proofRequested = false;
   // Sample missing selection records and nominated host/host pairs still
   // settling sooner. Allow at most 2 s of scheduled waits per checkpoint;
@@ -2539,6 +2547,7 @@ async function requireTransferPath(peer, token, phase) {
       evidence.remoteReady && evidence.remoteHostPairVerified && evidence.channelOpen &&
       ['mdns', 'hidden', 'redacted'].includes(evidence.localAddressKind) &&
       ['mdns', 'hidden', 'redacted'].includes(evidence.remoteAddressKind);
+    settling = settlingAttestedPair;
     const missingSelection = code === 'pair-unavailable' &&
       ['selected-record-missing', 'selection-not-reported', 'selected-record-incomplete'].includes(verdict.pairEvidence?.kind);
     // Field report: a connected, previously verified channel's actual
@@ -2565,7 +2574,7 @@ async function requireTransferPath(peer, token, phase) {
   countTransfer(peer, 'route-check-failed');
   peer.lastFailedPath = { attempt: peer.attempt, code,
     evidence: peer.lastRouteCheckEvidence || null };
-  throw new Error(`${phase}路径检查失败（${code}）`);
+  throw new TransferPathCheckError(phase, code, settling);
 }
 
 async function startSendingFile(peer, request) {
@@ -2608,7 +2617,7 @@ async function startSendingFile(peer, request) {
       message: '上一笔传输尚未结束，请稍后重试' });
     return;
   }
-  const token = { cancelled: false, cancel() { this.cancelled = true; }, channel, resumeAttempt,
+  const token = { cancelled: false, sentPayload: false, cancel() { this.cancelled = true; }, channel, resumeAttempt,
     stream: stream ? { ...scope, window: createStreamSendWindow(file.size) } : null };
   peer.sending.set(request.fileId, token);
   const isCurrentSend = () => !token.cancelled && state.peers.get(peer.id) === peer &&
@@ -2729,7 +2738,10 @@ async function startSendingFile(peer, request) {
         const frame = encodeStreamFrame(request.attempt, chunk);
         token.stream.window.recordSent(chunk.byteLength);
         channel.send(frame);
-      } else peer.channel.send(chunk);
+      } else {
+        peer.channel.send(chunk);
+        token.sentPayload = true;
+      }
     }
     if (token.cancelled) {
       sendControl('file-canceled', { fileId: request.fileId });
@@ -2745,7 +2757,8 @@ async function startSendingFile(peer, request) {
   } catch (err) {
     if (state.peers.get(peer.id) !== peer) return;
     if (token.cancelled) sendControl('file-canceled', { fileId: request.fileId });
-    else {
+    else if (!(err instanceof TransferPathCheckError && err.settling &&
+      token.sentPayload && recoverSendAfterPathSettling(peer, channel, token))) {
       countTransfer(peer, 'sender-failed');
       sendControl('file-error', { fileId: request.fileId, message: String(err.message).slice(0, 160) });
     }
@@ -2753,6 +2766,31 @@ async function startSendingFile(peer, request) {
     peer.sending.delete(request.fileId);
     finishSendDrain(peer);
   }
+}
+
+// An attested, selected, masked pair may stay in-progress beyond the
+// short recheck window. Never treat that verdict as allowed. Give this
+// peer's ordinary transfers the existing bounded, freshly verified
+// reconnection path instead of issuing a terminal file error over the old
+// channel. Raw binary frames have no attempt ID; don't reuse that channel.
+function recoverSendAfterPathSettling(peer, channel, token) {
+  if (token.stream || token.cancelled || state.peers.get(peer.id) !== peer ||
+      state.leaving || !peer.ready || !peer.verified || !peer.localReadySent ||
+      !peer.remoteReady || peer.readyAt == null || peer.channel !== channel ||
+      channel?.ordered !== true || channel.readyState !== 'open' ||
+      state.ws?.readyState !== WebSocket.OPEN ||
+      !Number.isInteger(peer.attempt) || peer.attempt < 1 || peer.attempt >= PEER_MAX_ATTEMPTS ||
+      (state.active?.peerId === peer.id && state.active.streamMode)) return false;
+  try { channel.close(); } catch { return false; }
+  countTransfer(peer, 'route-check-reconnect');
+  // onclose runs asynchronously. Stop immediately so no send or new job
+  // enters the closing channel; the peer's onclose also retains its prefix.
+  peer.ready = false;
+  peer.reason = '正在恢复直连';
+  suspendReceivesForSignalRecovery(peer);
+  schedulePeerTimeout(peer, 5000);
+  renderPeers();
+  return true;
 }
 
 function finishSendDrain(peer) {
@@ -3679,18 +3717,37 @@ function clearReceiveRecord(job) {
   }
   forgetReceiveRecord(job, '已清除接收记录');
 }
+function ownerReceiveRetryGate(peer) {
+  if (peer.receiveDrain?.failed) return 'pair-again';
+  if (peer.ready && !peer.receiveDrain) return 'ready';
+  if (peer.exhaustedAt || /^拒绝传输|^直连多次尝试未成功/.test(peer.reason || '')) return 'unavailable';
+  return 'waiting';
+}
+function receiveRetryGate(peer) {
+  if (!peer) return 'offline';
+  if (!mirroredRoom) return ownerReceiveRetryGate(peer);
+  return mirrorActionsUnavailable() ? 'waiting' : peer.receiveRetryGate ?? 'waiting';
+}
+function originalRetryFile(job) {
+  return state.offers.get(`${job.peerId}:${job.offerId}`)?.files.find(f =>
+    f.id === job.fileId && f.name === job.name && f.size === job.size);
+}
 function retryJob(job) {
   if (job.streamMode) { notify('请重新选择流式保存位置', 'error'); return; }
-  if (mirroredRoom) {
-    sendMirrorAction({ kind: 'retry', peerId: job.peerId, offerId: job.offerId, fileId: job.fileId });
+  if ((!job.status.startsWith('失败') && job.status !== '已取消') ||
+      job.url || job.recovering || state.active === job || state.queue.includes(job)) return;
+  // A mirrored tap may arrive after the owner lost its verified path.
+  // Recheck before changing any local queue or file state.
+  if (receiveRetryGate(state.peers.get(job.peerId)) !== 'ready') {
+    renderRoomFiles();
     return;
   }
-  if (!job.status.startsWith('失败') && job.status !== '已取消') return;
-  const offer = state.offers.get(`${job.peerId}:${job.offerId}`);
-  // Like automatic recovery, a manual retry must refer to the same
-  // announced file; a changed catalog requires a new explicit receive.
-  const file = offer?.files.find(f => f.id === job.fileId &&
-    f.name === job.name && f.size === job.size);
+  // A new catalog entry with different source details requires explicit Receive.
+  const file = originalRetryFile(job);
+  if (mirroredRoom) {
+    if (file) sendMirrorAction({ kind: 'retry', peerId: job.peerId, offerId: job.offerId, fileId: job.fileId });
+    return;
+  }
   if (!file) {
     job.status = '已撤回';
     notify('该文件已被撤回，无法重试', 'error');
@@ -4076,8 +4133,15 @@ $('toggle-peer-list').addEventListener('click', () => {
   syncPeerDisclosure();
 });
 window.matchMedia?.('(max-width: 860px)')?.addEventListener?.('change',syncPeerDisclosure);
+let renderedReceiveRetryGates = '';
 function renderPeers() {
   scheduleRoomView();
+  const gates = JSON.stringify([...state.peers].map(([id, peer]) => [id, receiveRetryGate(peer)]));
+  if (gates !== renderedReceiveRetryGates) {
+    renderedReceiveRetryGates = gates;
+    if (state.jobs.some(job => !job.streamMode &&
+        (job.status.startsWith('失败') || job.status === '已取消'))) renderRoomFiles();
+  }
   const list = $('peer-list');
   list.replaceChildren();
   const peers = [...state.peers.values()];
@@ -4785,6 +4849,9 @@ function renderRoomFiles() {
     row.append(fileDirectionIcon('down'));
     const info = elem('div', 'item-info');
     info.append(elem('strong', '', file.name));
+    const ordinaryFailed = job && !job.streamMode && job.status.startsWith('失败');
+    const retryGate = job && !job.streamMode ? receiveRetryGate(state.peers.get(job.peerId)) : null;
+    const retryAvailable = retryGate === 'ready' && Boolean(offer && originalRetryFile(job));
     if (job) {
       const tone = job.status.startsWith('失败') ? ' failed' : job.streamSaved ? ' saved' : '';
       const showProgress = !job.cancelled && !job.url && !job.streamSaved &&
@@ -4792,7 +4859,20 @@ function renderRoomFiles() {
           ['正在验证已接收的数据','正在从断点继续接收'].includes(job.status));
       const status = job.url ? '可保存' : job.streamSaved ? '已保存' : job.status;
       const size = showProgress ? `${humanSize(job.received)} / ${humanSize(job.size)}` : humanSize(job.size);
-      info.append(elem('span', 'transfer-status' + tone, `${uiText(status)} · ${size}`));
+      let statusText = uiText(status);
+      if (ordinaryFailed && !job.url && !retryAvailable) {
+        if (retryGate === 'offline') statusText = tr('发送设备已离线，重新连接后可再次接收',
+          'Sending device offline. Reconnect to receive again.');
+        else if (retryGate === 'pair-again') statusText = tr('上次传输未确认结束，请重新配对',
+          'The previous transfer did not finish. Pair again.');
+        else if (retryGate === 'unavailable') statusText = tr('直连暂不可用，请重新配对',
+          'Direct connection unavailable. Pair again.');
+        else if (retryGate === 'waiting') statusText = tr('暂无法重试，等待直连就绪',
+          'Retry unavailable until the devices reconnect.');
+        else statusText = tr('原文件暂不可用，请发送端重新分享',
+          'Original file unavailable. Ask the sender to share it again.');
+      }
+      info.append(elem('span', 'transfer-status' + tone, `${statusText} · ${size}`));
       if (showProgress) {
         const progress = elem('div', 'progress');
         const percent = job.size ? Math.min(100, job.received / job.size * 100) : 0;
@@ -4855,9 +4935,12 @@ function renderRoomFiles() {
             button.disabled = streamPickerDisabled(offer,file);
           } else addButton(actions,'检测流式支持',()=>detectStreamCapability(offer),'secondary small-button');
         }
-      } else {
-        const button = addButton(actions, '重试', () => retryJob(job), 'secondary small-button');
-        button.disabled = mirrorActionsUnavailable();
+      } else if (retryAvailable) {
+        const button = elem('button', 'secondary small-button', uiText('重试'));
+        button.type = 'button';
+        button.onclick = () => retryJob(job);
+        trackReceiveAction(button, job, 'retry');
+        actions.append(button);
       }
     } else if (!job) {
       actions.append(elem('span', file.status === 'complete' ? 'chip ready' : file.status === 'failed' ? 'chip failed' : 'chip',

@@ -95,6 +95,59 @@ def assert_receive_review(browser, width, height, label):
     assert summary.is_visible()
     assert summary.evaluate("node => node.parentElement.id") == ('file-tabs' if width <= 860 else 'receive-panel')
     assert summary.get_attribute('role') == 'status'
+
+    # A canceled row's Retry follows readiness even when the catalog is kept
+    # across a transient disconnect and its duplicate replay is ignored.
+    page.evaluate("""() => {
+        window.reviewPeer('cancelled-peer','Yellow Finch');
+        state.jobs.push({peerId:'cancelled-peer',offerId:'cancelled-offer',fileId:'cancelled-a',
+            name:'cancelled.bin',size:19,received:0,cancelled:true,url:null,status:'已取消'});
+        window.reviewOffer('cancelled-peer','cancelled-offer',[['cancelled-a','cancelled.bin',19]]);
+        window.cancelledCatalog=state.offers.get('cancelled-peer:cancelled-offer');
+        renderPeers();
+    }""")
+    cancelled_row = incoming.locator('.file-row').filter(has_text='cancelled.bin')
+    cancelled_retry = cancelled_row.get_by_role('button', name='重试', exact=True)
+    assert cancelled_retry.is_enabled()
+    cancelled_retry.focus()
+    page.evaluate("""() => {
+        window.cancelledRetryFocus=document.activeElement;
+        const peer=state.peers.get('cancelled-peer');
+        peer.ready=false;
+        suspendReceivesForSignalRecovery(peer);
+        renderPeers();
+    }""")
+    assert cancelled_retry.count() == 0
+    assert page.evaluate("!window.cancelledRetryFocus.isConnected && document.activeElement===document.body")
+    page.keyboard.press('Enter')
+    assert page.evaluate("!window.__messages.some(m => m.packet.fileId==='cancelled-a')")
+    page.evaluate("""async () => {
+        const peer=state.peers.get('cancelled-peer');
+        peer.ready=true;
+        renderPeers();
+        await receiveChannel(peer,JSON.stringify({kind:'file-list',offerId:'cancelled-offer',
+            files:[{id:'cancelled-a',name:'cancelled.bin',size:19}]}));
+    }""")
+    assert page.evaluate("state.offers.get('cancelled-peer:cancelled-offer')===window.cancelledCatalog")
+    assert cancelled_retry.is_enabled()
+    assert page.evaluate("document.activeElement===document.body")
+    cancelled_retry.focus()
+    page.evaluate("window.cancelledRetryFocus=document.activeElement; renderRoomFiles()")
+    assert page.evaluate("window.cancelledRetryFocus===document.activeElement && window.cancelledRetryFocus.isConnected")
+    page.keyboard.press('Enter')
+    assert page.evaluate("""window.__messages.filter(m => m.id==='cancelled-peer'
+        && m.packet.kind==='request-file' && m.packet.offerId==='cancelled-offer'
+        && m.packet.fileId==='cancelled-a').length===1""")
+    page.evaluate("""() => {
+        clearTimeout(state.active.timer);
+        state.active=null;
+        state.jobs=[];
+        state.offers.delete('cancelled-peer:cancelled-offer');
+        state.peers.delete('cancelled-peer');
+        window.__messages=window.__messages.filter(m => m.id!=='cancelled-peer');
+        renderPeers(); renderRoomFiles();
+    }""")
+
     incoming.get_by_role('button', name='接收全部 (3)', exact=True).click()
     assert summary.inner_text() == '2 待接收 · 1 等待发送方 · 2 排队中'
     page.evaluate('window.reviewStart()')
@@ -219,6 +272,37 @@ def assert_receive_review(browser, width, height, label):
     assert 'Clear finished receive records?' in message.inner_text()
     assert 'download these copies' not in message.inner_text()
     page.locator('#action-confirm-cancel').click()
+    page.evaluate("""() => {
+        state.jobs.push({peerId:'retry-remote',offerId:'retry-test',fileId:'rr',name:'retry-check.bin',
+            size:5,received:0,cancelled:false,url:null,status:'失败：传输停滞超时'});
+        renderRoomFiles();
+    }""")
+    retry_row = incoming.locator('.file-row').filter(has_text='retry-check.bin')
+    retry = retry_row.get_by_role('button', name='Retry', exact=True)
+    assert 'Sending device offline' in retry_row.inner_text()
+    assert retry.count() == 0
+    page.locator('#room-language').click()
+    assert '发送设备已离线，重新连接后可再次接收' in retry_row.inner_text()
+    page.locator('#room-language').click()
+    page.evaluate("""() => {
+        const peer = window.reviewPeer('retry-remote','Retry Sender');
+        peer.receiveDrain={failed:false};
+        window.reviewOffer('retry-remote','retry-test',[['rr','retry-check.bin',5]]);
+    }""")
+    assert 'Retry unavailable' in retry_row.inner_text()
+    assert retry.count() == 0
+    page.evaluate("state.peers.get('retry-remote').receiveDrain.failed=true; renderPeers()")
+    assert 'Pair again' in retry_row.inner_text()
+    assert retry.count() == 0
+    page.evaluate("delete state.peers.get('retry-remote').receiveDrain; renderPeers()")
+    assert retry.is_enabled()
+    retry.focus()
+    page.evaluate("window.focusedRetry=document.activeElement; renderRoomFiles()")
+    assert page.evaluate('document.activeElement===window.focusedRetry && window.focusedRetry.isConnected')
+    page.evaluate("state.active=null; state.queue=[]")
+    page.keyboard.press('Enter')
+    assert page.evaluate("""window.__messages.filter(m => m.packet.kind==='request-file'
+        && m.packet.fileId==='rr').length === 1""")
     assert page.evaluate('document.documentElement.scrollWidth === innerWidth')
     assert not errors, errors
     page.close()
@@ -322,7 +406,7 @@ with sync_playwright() as playwright:
         assert page.locator('#home-guide li strong').first.inner_text() == '连接同一局域网'
         assert page.locator('#guide-safety-title').inner_text() == '安全与隐私'
         assert page.locator('.orbit-guide-note p').count() == 1
-        assert page.locator('.orbit-guide-note p').inner_text() == '文件通过设备间的加密连接直接传输，不经服务器中转。为保护文件安全与个人隐私，请使用可信的局域网，并仅向信任的对象分享配对码。'
+        assert page.locator('.orbit-guide-note p').inner_text() == '文件通过设备间的加密连接直传，不经服务器中转。请使用可信的局域网，只向你信任的人分享配对码。'
         assert page.locator('.guide-warning-icon').is_visible()
         assert page.locator('.orbit-guide-note').evaluate("el => getComputedStyle(el).backgroundColor") == 'rgb(250, 241, 223)'
         page.keyboard.press('Escape')
@@ -339,7 +423,7 @@ with sync_playwright() as playwright:
         assert page.locator('#home-guide li strong').first.inner_text() == 'Connect to the same local network'
         assert page.locator('#guide-safety-title').inner_text() == 'Security and privacy'
         assert 'over an encrypted connection, without a server relay.' in page.locator('.orbit-guide-note').inner_text()
-        assert 'To protect your files and privacy' in page.locator('.orbit-guide-note').inner_text()
+        assert 'Use a trusted local network and share pairing codes only with people you trust.' in page.locator('.orbit-guide-note').inner_text()
         page.locator('#home-guide-close').click()
         page.locator('#home-language').click()
         light_core = page.locator('.orbit-core').evaluate('node => getComputedStyle(node).backgroundImage')
