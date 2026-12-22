@@ -19,7 +19,7 @@ import time
 import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
-from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
+from playwright.sync_api import expect, sync_playwright, TimeoutError as PlaywrightTimeout
 
 BASE = os.getenv("LAN_ROOM_TEST_URL", "http://127.0.0.1:8765")
 base_url = urlsplit(BASE)
@@ -1062,9 +1062,7 @@ def stream_picker_failure_attempt(a, b):
         stream.click()
         # Pending picker disables its own entry. Waiting until it is enabled
         # again also waits for the resulting promise's catch/finally handlers.
-        b.wait_for_function("""() => [...document.querySelectorAll('#incoming-requests .file-row')]
-            .find(row => row.textContent.includes('picker-unopened.bin'))
-            ?.querySelector('button.secondary:not([disabled])')""")
+        expect(stream).to_be_enabled()
         after = b.evaluate("window.__rtcPickerSeen()")
         assert after["picker"] == 1 and after["activated"], after
         assert after["nextAttempt"] == before["nextAttempt"] and b.evaluate("window.__rtcEvidence().jobs") == before_jobs, after
