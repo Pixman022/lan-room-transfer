@@ -4511,6 +4511,85 @@ test('signal loss before any bytes: five-file queue keeps a finite original reco
   assert.equal(t.run('window.sent.filter(m=>m.kind==="request-file").length'),1);
 });
 
+test('R12: six-file queue expires on its original recovery deadline',async()=>{
+  const t=harness();
+  t.run('window.now=1000;Date=class extends Date{static now(){return window.now;}};connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  await join(t,t.FakeWebSocket.sockets[0]);
+  const jobs=Array.from({length:6},(_,i)=>({peerId:'sender',offerId:'offer-six',
+    fileId:'f'+i,name:'file-'+i+'.bin',size:32768,received:0,chunks:[],
+    status:i?'排队中':'等待发送端',url:null,cancelled:false}));
+  const done={peerId:'sender',offerId:'offer-done',fileId:'done',name:'done.bin',
+    size:5,received:5,status:'校验通过，点击保存',url:'blob:verified',cancelled:false};
+  t.state.jobs.push(done,...jobs);
+  t.state.active=jobs[0];
+  t.state.queue.push(...jobs.slice(1));
+  t.FakeWebSocket.sockets[0].close();
+  assert.equal(t.state.active,null);
+  assert.equal(t.state.queue.length,0);
+  for(const job of jobs){
+    assert.equal(job.recovering,true);
+    assert.equal(job.peerRecoveryUntil,91000);
+    assert.equal(t.timers.get(job.handoffRetryTimer).ms,90000);
+  }
+  assert.equal(jobs[0].peerRecoveryCount,1);
+  assert.equal(jobs[1].peerRecoveryCount||0,0,'queued jobs have not attempted a transfer');
+  // A failed socket reconnect must not refresh the original wait window.
+  t.run('window.now=21000');
+  fireReconnectTimer(t);
+  t.FakeWebSocket.sockets.at(-1).close();
+  for(const job of jobs){
+    assert.equal(job.peerRecoveryUntil,91000);
+    assert.equal(t.timers.get(job.handoffRetryTimer).ms,70000);
+  }
+  assert.equal(jobs[0].peerRecoveryCount,1);
+  // Let half the actual registered timer callbacks fire; leave the others
+  // pending to model browser timer delay while the original sender returns.
+  t.run('window.now=91001');
+  for(const job of jobs.slice(0,3)){
+    const id=job.handoffRetryTimer, timer=t.timers.get(id);
+    assert.equal(timer.ms,70000);
+    t.timers.delete(id);
+    timer.cb();
+    assert.equal(job.status,'失败：连接恢复超时，请手动重试');
+  }
+  assert.ok(jobs.slice(3).every(job=>job.recovering));
+  fireReconnectTimer(t);
+  await join(t,t.FakeWebSocket.sockets.at(-1),'gen-recovered');
+  t.run(`window.sent=[];state.peers.set('sender',{id:'sender',name:'Phone',
+    ready:true,attemptHistory:[],startedAt:Date.now(),channel:{readyState:'open',send(data){window.sent.push(JSON.parse(data));}},
+    pc:{connectionState:'connected',iceConnectionState:'connected',close(){}}})`);
+  const files=jobs.map(j=>({id:j.fileId,name:j.name,size:j.size}));
+  await t.run('receiveChannel(state.peers.get("sender"),'+JSON.stringify(JSON.stringify({kind:'file-list',offerId:'offer-six',files}))+')');
+  for(const job of jobs){
+    assert.equal(job.recovering,false);
+    assert.equal(job.status,'失败：连接恢复超时，请手动重试');
+    assert.equal(job.handoffRetryTimer,null);
+  }
+  assert.equal(t.state.queue.length,0);
+  assert.ok(jobs.every(job=>!job.url));
+  assert.equal(done.url,'blob:verified');
+  assert.equal(t.state.active,null);
+  assert.equal(t.run('window.sent.filter(m=>m.kind==="request-file").length'),0);
+  assert.ok(t.state.offers.get('sender:offer-six').files.every(f=>f.status==='failed'));
+  const report=t.run('diagnosticsSnapshot().receive');
+  assert.equal(report.totalJobs,7);
+  assert.equal(report.omittedJobs,1);
+  assert.equal(report.recent.length,6);
+  assert.deepEqual(Array.from(report.recent,record=>record.connectionRestarts),[1,0,0,0,0,0]);
+  for(const record of report.recent){
+    assert.equal(record.phase,'failed');
+    assert.equal(record.failure,'recovery-timeout');
+    assert.equal(record.recovery.terminal.reason,'recovery-timeout');
+    assert.equal(record.saveReady,false);
+  }
+  assert.doesNotMatch(JSON.stringify(report),/file-\d|offer-six|blob:verified|sender"|done.bin/);
+  t.run('retryJob(state.jobs[1])');
+  assert.equal(t.state.active,jobs[0]);
+  assert.equal(jobs[0].peerRecoveryCount,0);
+  assert.equal(jobs[0].peerRecoveryUntil,null);
+  assert.equal(t.run('window.sent.filter(m=>m.kind==="request-file").length'),1);
+});
+
 test('repeated confirmed socket losses before file-start exhaust the existing attempt budget',async()=>{
   const t=harness();
   t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
@@ -4547,7 +4626,7 @@ test('four peer removals exhaust only the interrupted file; untouched queue stil
   const t=harness({realChecksum:true});
   t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
   await join(t,t.FakeWebSocket.sockets[0]);
-  const sourceFiles=['first','second','third'].map((id)=>({id,name:id+'.bin',size:5}));
+  const sourceFiles=['first','second','third','fourth','fifth','sixth'].map((id)=>({id,name:id+'.bin',size:5}));
   const catalog={kind:'file-list',offerId:'offer-batch',files:sourceFiles};
   const replay=()=>t.run('receiveChannel(state.peers.get("sender"),'+JSON.stringify(JSON.stringify(catalog))+')');
   const attach=async n=>{
@@ -4563,30 +4642,31 @@ test('four peer removals exhaust only the interrupted file; untouched queue stil
   const requests=()=>t.run('window.sent.filter(m=>m.kind==="request-file").map(m=>m.fileId)');
   await attach(0);
   t.run('state.offers.get("sender:offer-batch").files.forEach(file=>acceptFile(state.offers.get("sender:offer-batch"),file))');
-  const [first,second,third]=t.state.jobs;
+  const [first,...waiting]=t.state.jobs;
+  const [second]=waiting;
   assert.equal(t.state.active,first);
   for(let n=1;n<=4;n++){
     t.run('dropPeer("sender","gen-'+(n-1)+'")');
     assert.equal(first.peerRecoveryCount,n);
-    for(const job of [second,third]){
+    for(const job of waiting){
       assert.equal(job.recovering,true);
       assert.equal(job.peerRecoveryCount||0,0);
       assert.ok(job.peerRecoveryUntil);
     }
     await attach(n);
-    assert.equal(t.state.jobs.length,3);
+    assert.equal(t.state.jobs.length,6);
     if(n<=3){
       assert.equal(t.state.active,first);
       assert.deepEqual(Array.from(requests()),['first']);
-      assert.equal(t.state.queue.length,2);
+      assert.equal(t.state.queue.length,5);
     }else{
       assert.equal(first.status,'失败：连接多次中断，请手动重试');
       assert.equal(t.state.active,second);
       assert.deepEqual(Array.from(requests()),['second']);
-      assert.equal(t.state.queue.length,1);
+      assert.equal(t.state.queue.length,4);
     }
   }
-  for(const job of [second,third]){
+  for(const job of waiting){
     assert.equal(t.state.active,job);
     assert.equal(job.peerRecoveryCount||0,0);
     assert.equal(job.fromHandoff,false);
@@ -4596,12 +4676,12 @@ test('four peer removals exhaust only the interrupted file; untouched queue stil
     await control({kind:'file-end',offerId:'offer-batch',fileId:job.fileId,sha256:await realSha256Hex(new Blob(['hello']))});
     assert.equal(job.status,'校验通过，点击保存');
   }
-  assert.deepEqual(Array.from(requests()),['second','third']);
+  assert.deepEqual(Array.from(requests()),waiting.map(j=>j.fileId));
   assert.equal(t.state.active,null);
   assert.equal(t.state.queue.length,0);
-  assert.equal(t.savedBlobs.length,2);
+  assert.equal(t.savedBlobs.length,5);
   for(const blob of t.savedBlobs)assert.equal(await blob.text(),'hello');
-  assert.equal(t.state.jobs.length,3);
+  assert.equal(t.state.jobs.length,6);
 });
 
 // Same-channel recovery must drain the old ordinary raw-frame send before
