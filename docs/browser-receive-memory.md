@@ -66,3 +66,19 @@ All six downloads saved exactly 524,288,019 bytes and independently matched SHA-
 | Receive click to Save-ready, median seconds | 13.595 s | 14.451 s |
 
 The median sampled receive peak of the whole browser process tree, including both endpoints, fell 602.82 MiB (41.2%) in this controlled comparison. The mid-receive sample medians did not fall; the reduction is in peak and retained memory, not every instant. The time column stops when the Save link appears, excludes the subsequent browser download/write, and does not support a throughput improvement. The receiver-context teardown readings close the receiver's browser context and are not a measurement of an in-page Clear action. This proves neither mobile capacity nor 1 GiB native behavior, real-LAN throughput, or multi-file memory. No product file or deployment changed.
+
+## Same-room retention after saving A: retain versus footer Clear before B
+
+[Exact native Chromium job](https://github.com/Pixman022/lan-room-transfer/actions/runs/51030929974/job/157554482070), benchmark commit `2b3afce8dd119d3cc49676a268f252aacb8295a5`. Both arms used the identical #142 runtime on the same GitHub Linux runner and Chromium 161.0.8219.4; this is not a version comparison. Three pairs run in alternating order, each with a fresh browser. Each trial retained the same two browser contexts, original room, signaling socket and verified native data channel from A through B. Both endpoints reported masked host P2P. The runner verified exact runtime files and did not modify path policy or transfer behavior.
+
+The sender shared two 104,857,619-byte files with distinct names and bytes. The receiver manually clicked Receive and actual Save for A. The Clear arm then clicked the real footer Clear cache control and confirmed. Its A download link disappeared, but the independent file already saved on disk was unchanged. The retain arm kept the A download link. After the same one-second wait from the confirmed link state, both arms verified A on disk and that B was still offered in the original room. Both clicked Receive and actual Save for B. All 12 saves matched actual size and independently calculated SHA-256 (A: `e0e1ff99f70c7dc964a8d31ad9636a1d4a4f568767b768f160f95a37f5e4ba6d`, B: `f82904443cb39c915c40f0c438670914df32292a827377588cd933c58d6883dd`). Reproduce with `--retention` and the same exact #142 worktree for both positional arguments.
+
+| Whole-browser PSS measure | Retain A | Clear A |
+| --- | ---: | ---: |
+| Before B, median across trials | 460.68 MiB | 448.17 MiB |
+| Before B, range of trial medians | 447.24–462.81 MiB | 344.40–455.73 MiB |
+| During B, median of sampled peaks | 553.39 MiB | 461.11 MiB |
+| During B, range of sampled peaks | 550.89–563.09 MiB | 460.51–461.42 MiB |
+| After B verification, retained median | 544.86 MiB | 455.75 MiB |
+
+Using footer Clear after saving A reduced the median sampled B receive peak by 92.28 MiB (16.7%); individual peak ranges did not overlap in these six trials. Immediately before B, trial medians overlapped, so removing A's link is not a promise of instant or exact RAM return. This is one prior 100 MiB copy and a second manual 100 MiB receive, not Receive All, multiple pending saves, throughput, mobile behavior, or a direct-production measurement. An initial attempt stopped after completing the first Clear arm's application assertions because the optional post-B context-teardown sampler had no complete process snapshot; the final rerun omitted only that non-comparative phase, and the table uses only the final six trials.
