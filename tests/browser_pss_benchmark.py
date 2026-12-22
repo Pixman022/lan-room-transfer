@@ -243,14 +243,18 @@ def run(pw, root, fixture, binary, sample_dir, synthetic, retention=None):
                         assert saved.stat().st_size == size and sha(saved) == sha(fixture)
                         assert download.value.suggested_filename == fixture.name
                     assert ready(after := evidence()) and not errors and not b.evaluate("window.__pssFixtureError || null"), (after, errors)
-                    phase[0] = "receiverContextTeardown"
-                    b.context.close() # Release receiver and its retained download cache.
-                    time.sleep(.75)
+                    if not retention:
+                        phase[0] = "receiverContextTeardown"
+                        b.context.close() # Ordinary one-file teardown probe only.
+                        time.sleep(.75)
                 finally:
                     halted.set()
                     thread.join(timeout=20)
                 phases = {}
-                for label in ("before", "receive", "retained", "save", "receiverContextTeardown"):
+                labels = ("before", "receive", "retained", "save")
+                if not retention:
+                    labels += ("receiverContextTeardown",)
+                for label in labels:
                     values = [x for x in data if x["phase"] == label and x["read"] == x["processes"]]
                     if not values:
                         raise RuntimeError(f"No complete process-tree PSS samples in {label}")
