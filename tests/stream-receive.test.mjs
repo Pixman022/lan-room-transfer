@@ -4,6 +4,8 @@ import { createHash } from 'node:crypto';
 import { createStreamReceiver, STREAM_CHUNK_BYTES as CHUNK,
   STREAM_WINDOW_BYTES as WINDOW } from '../public/stream-receive.js';
 
+import { encodeStreamFrame, decodeStreamFrame } from '../public/stream-protocol.js';
+
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const deferred = () => {let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};};
@@ -16,6 +18,20 @@ function writer({write,close,abort}={}) {
     async abort(){calls.aborts++;if(abort)await abort();}
   }};
 }
+
+test('stream takes one private payload snapshot before async writes, excluding the header',async()=>{
+  const hold=deferred(), w=writer({write:()=>hold.promise});
+  const bytes=Uint8Array.of(3,5,7,9,11);
+  const frame=encodeStreamFrame(7,bytes.buffer);
+  const r=createStreamReceiver({size:bytes.length,writable:w.writable});
+  assert.equal(r.push(decodeStreamFrame(frame,7)),true);
+  new Uint8Array(frame).fill(0);
+  const finished=r.finish(digest(bytes));
+  hold.resolve();
+  assert.equal((await finished).status,'saved');
+  assert.equal(w.sink.digest('hex'),digest(bytes));
+  assert.equal(w.calls.bytes,bytes.length);
+});
 
 for(const sizeMiB of [33,64,100]) {
   test(`stream prototype ${sizeMiB} MiB: bounded sequential writes, independent sink hash`,async()=>{

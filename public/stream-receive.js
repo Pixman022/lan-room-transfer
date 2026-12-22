@@ -68,14 +68,14 @@ export function createStreamReceiver({size, writable, onWritten = () => {}}) {
     // Exact frame sizes bound both bytes AND the count of queued objects.
     // No zero-byte frames, no unnegotiated over-window traffic.
     const expected = Math.min(STREAM_CHUNK_BYTES, size - accepted);
-    if (!(buffer instanceof ArrayBuffer) || expected <= 0 ||
+    if (!(buffer instanceof ArrayBuffer || buffer instanceof Uint8Array) || expected <= 0 ||
         buffer.byteLength !== expected || buffer.byteLength > credit()) {
       void stop('failed', 'invalid frame or receiver credit exceeded');
       return false;
     }
     try {
       // Own a bounded copy: the caller cannot mutate the bytes later written.
-      const bytes = new Uint8Array(buffer.slice(0));
+      const bytes = new Uint8Array(buffer instanceof ArrayBuffer ? buffer.slice(0) : buffer);
       hash.update(bytes);
       accepted += bytes.byteLength;
       peakPending = Math.max(peakPending, pending());
