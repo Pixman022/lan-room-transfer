@@ -20,6 +20,16 @@ window.__pssBench = () => ({
   job: state.jobs.map(j => ({received:j.received,status:j.status,hasSave:!!j.url}))
 });
 
+window.__pssPinConnection = () => {
+  const [peer] = [...state.peers.values()];
+  if (state.peers.size !== 1 || !(peer?.channel instanceof RTCDataChannel) ||
+      !peer.verified || !peer.ready || !peer.remoteReady || !state.code) throw Error('not ready to pin');
+  const ws = state.ws, code = state.code, channel = peer.channel;
+  window.__pssSameConnection = () => state.code === code && state.ws === ws &&
+    ws.readyState === WebSocket.OPEN && state.peers.size === 1 &&
+    [...state.peers.values()][0] === peer && peer.channel === channel &&
+    channel.readyState === 'open' && peer.verified && peer.ready && peer.remoteReady;
+};
 window.__pssSynthetic=([name,size,digest])=>{
   if (location.origin !== 'http://127.0.0.1:18765') throw Error('fixture requires loopback');
   const peer={id:'bench-source',name:'Fixture',verified:true,ready:true,remoteReady:true,generation:'fixture',
@@ -88,7 +98,7 @@ def sha(p):
     with p.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
-def run(pw, root, fixture, binary, sample_dir, synthetic):
+def run(pw, root, fixture, binary, sample_dir, synthetic, retention=None):
     size = fixture.stat().st_size
     download_timeout = 180000 if size > 100 * MIB + 19 else 90000
     env = {**os.environ, "HOST": "127.0.0.1", "PORT": str(PORT)}
@@ -153,7 +163,43 @@ def run(pw, root, fixture, binary, sample_dir, synthetic):
                         return {"result":"blocked","stage":"verified native direct path",
                                 "browser":browser.version,"evidence":before,"pageErrors":errors}
                     time.sleep(.2)
-                if not synthetic:
+                b_listing = b.locator("#incoming-requests .file-row")
+                def incoming(file):
+                    return b_listing.filter(has=b.get_by_text(file.name, exact=True))
+                def save_actual(file):
+                    target = Path(d) / file.name
+                    with b.expect_download(timeout=download_timeout) as event:
+                        incoming(file).locator("a.download-link").click(timeout=15000)
+                    assert event.value.suggested_filename == file.name
+                    event.value.save_as(target)
+                    event.value.delete()
+                    assert target.stat().st_size == file.stat().st_size and sha(target) == sha(file)
+                    return target
+                if retention:
+                    arm, first = retention
+                    for page in pages:
+                        page.evaluate("window.__pssPinConnection()")
+                    a.locator("#send-files").set_input_files([str(first), str(fixture)])
+                    first_item, second_item = incoming(first), incoming(fixture)
+                    second_item.get_by_role("button", name="接收", exact=True).wait_for(timeout=15000)
+                    first_item.get_by_role("button", name="接收", exact=True).click(timeout=15000)
+                    first_item.locator("a.download-link").wait_for(timeout=download_timeout)
+                    first_saved = save_actual(first)
+                    if arm == "clear":
+                        b.locator("#clear-download-cache").click(timeout=15000)
+                        assert "已保存到设备的文件" in b.locator("#action-confirm-message").inner_text()
+                        b.locator("#action-confirm-accept").click(timeout=15000)
+                        first_item.locator("a.download-link").wait_for(state="detached", timeout=15000)
+                    else:
+                        first_item.locator("a.download-link").wait_for(timeout=15000)
+                    # The same settling period starts at each arm's established A-link state.
+                    time.sleep(1)
+                    assert first_saved.stat().st_size == first.stat().st_size and sha(first_saved) == sha(first)
+                    assert first_item.locator("a.download-link").count() == int(arm == "retain")
+                    assert second_item.get_by_role("button", name="接收", exact=True).is_enabled()
+                    assert all(page.locator("#room-screen").is_visible() and
+                               page.evaluate("window.__pssSameConnection()") for page in pages)
+                elif not synthetic:
                     a.locator("#send-files").set_input_files(str(fixture))
                 row = b.locator("#incoming-requests .file-row").filter(has_text=fixture.name)
                 receive = row.get_by_role("button", name="接收", exact=True)
@@ -183,11 +229,19 @@ def run(pw, root, fixture, binary, sample_dir, synthetic):
                     phase[0] = "retained"
                     time.sleep(.5)
                     phase[0] = "save"
-                    with b.expect_download(timeout=download_timeout) as download:
-                        link.click(timeout=15000)
-                    saved = Path(download.value.path())
-                    assert saved.stat().st_size == size and sha(saved) == sha(fixture)
-                    assert download.value.suggested_filename == fixture.name
+                    if retention:
+                        save_actual(fixture)
+                        assert first_saved.stat().st_size == first.stat().st_size and sha(first_saved) == sha(first)
+                        assert first_item.locator("a.download-link").count() == int(arm == "retain")
+                        assert second_item.locator("a.download-link").is_visible()
+                        assert all(page.locator("#room-screen").is_visible() and
+                                   page.evaluate("window.__pssSameConnection()") for page in pages)
+                    else:
+                        with b.expect_download(timeout=download_timeout) as download:
+                            link.click(timeout=15000)
+                        saved = Path(download.value.path())
+                        assert saved.stat().st_size == size and sha(saved) == sha(fixture)
+                        assert download.value.suggested_filename == fixture.name
                     assert ready(after := evidence()) and not errors and not b.evaluate("window.__pssFixtureError || null"), (after, errors)
                     phase[0] = "receiverContextTeardown"
                     b.context.close() # Release receiver and its retained download cache.
@@ -209,7 +263,10 @@ def run(pw, root, fixture, binary, sample_dir, synthetic):
                 return {"result":"passed","browser":browser.version,"bytes":size,"sha256":sha(fixture),
                         "scope":"synthetic receive and real Blob/Save, no WebRTC" if synthetic else "whole-browser verified loopback WebRTC and actual Save",
                         "routes":[x["peers"][0]["route"] for x in before],
-                        "clickToSaveReadySeconds":round(seconds,3),"phases":phases}
+                        "clickToSaveReadySeconds":round(seconds,3),"phases":phases,
+                        **({"aBytes":first.stat().st_size,"aSha256":sha(first),
+                            "aDownloadPersists":True, "aLinkRetained":arm == "retain",
+                            "sameOriginalVerifiedChannel":True} if retention else {})}
             finally:
                 browser.close()
     finally:
@@ -250,15 +307,49 @@ def preflight(stage):
         "minimumDiskMiB": 4096, "minimumMemoryMiB": 3072}), flush=True)
     return enough
 
+def retention_benchmark(args):
+    pin = "12c34dc14fbea8d5271711358997d54e6ccf7969"
+    root = args.baseline.resolve()
+    assert subprocess.check_output(["git","rev-parse","HEAD"],cwd=root,text=True).strip() == pin
+    assert not subprocess.check_output(["git","status","--porcelain","--untracked-files=no"],cwd=root,text=True)
+    if not preflight("retention-before-fixtures"):
+        return 2
+    with tempfile.TemporaryDirectory(prefix="samewave-retention-") as folder, sync_playwright() as p:
+        first, second = (Path(folder) / n for n in ["retain-cache-a.bin", "retain-cache-b.bin"])
+        for path, value in ((first,b"A"),(second,b"B")):
+            with path.open("wb") as out:
+                block = value * MIB
+                for _ in range(100):
+                    out.write(block)
+                out.write(value * 19)
+        assert first.stat().st_size == second.stat().st_size == 100 * MIB + 19
+        assert sha(first) != sha(second)
+        for i in range(args.repeats):
+            for arm in ("retain","clear")[::(-1 if i%2 else 1)]:
+                if not preflight(f"retention-{arm}-{i+1}"):
+                    return 2
+                result = run(p,root,second,args.browser_binary,folder,False,(arm,first))
+                print("SAMEWAVE_RETENTION_PSS",json.dumps({"arm":arm,"sha":pin,"trial":i+1,**result}),flush=True)
+                if result["result"] == "blocked":
+                    return 2
+    return 0
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--browser-binary", default=os.environ.get("CHROMIUM_BINARY"))
     parser.add_argument("--synthetic", action="store_true", help="loopback receive-and-save fixture; no native transport")
+    parser.add_argument("--retention", action="store_true", help="same native runtime: retain saved A versus footer Clear before B")
     parser.add_argument("--size-mib", type=int, choices=(100, 500), default=100)
     parser.add_argument("--repeats", type=int, default=3, choices=(1,2,3))
     parser.add_argument("baseline",type=Path)
     parser.add_argument("candidate",type=Path)
     args=parser.parse_args()
+    if args.retention:
+        if args.synthetic or args.size_mib != 100:
+            parser.error("retention compares two 100 MiB native receives only")
+        if args.baseline.resolve() != args.candidate.resolve():
+            parser.error("retention requires the same exact checkout for both arms")
+        return retention_benchmark(args)
     revisions=(("baseline",args.baseline.resolve(),"a027e758fcbcafb25b1b79a96f28bc2fd3e48bdd"),
                ("candidate",args.candidate.resolve(),"12c34dc14fbea8d5271711358997d54e6ccf7969"))
     for _, root, pin in revisions:

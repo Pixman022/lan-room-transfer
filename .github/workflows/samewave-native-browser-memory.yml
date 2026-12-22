@@ -1,4 +1,4 @@
-name: Samewave 500 MiB native browser memory benchmark
+name: Samewave same-room native retention benchmark
 on:
   push:
     branches: [qa/samewave-browser-memory]
@@ -24,7 +24,7 @@ jobs:
         run: |
           python -m pip install -r requirements.txt "playwright>=1.55,<2"
           python -m playwright install --with-deps chromium
-      - name: Benchmark verified native channels on the pinned A/B trees
+      - name: Benchmark same-room retention and footer Clear on pinned Chromium runtime
         shell: bash
         run: |
           export PYTHONDONTWRITEBYTECODE=1
@@ -36,6 +36,5 @@ jobs:
             rmdir "$root" 2>/dev/null || true
           }
           trap cleanup EXIT
-          git worktree add --detach "$root/before" a027e758fcbcafb25b1b79a96f28bc2fd3e48bdd
           git worktree add --detach "$root/after" 12c34dc14fbea8d5271711358997d54e6ccf7969
-          python -u tests/browser_pss_benchmark.py --size-mib 500 "$root/before" "$root/after"
+          python -u tests/browser_pss_benchmark.py --retention "$root/after" "$root/after"
