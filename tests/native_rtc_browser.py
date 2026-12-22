@@ -143,15 +143,43 @@ window.__rtcEvidence=()=>({
   signal:state.ws?.readyState===WebSocket.OPEN,
   jobs:state.jobs.length,offers:state.offers.size
 });
-window.__rtcPickerFixture=async()=>{
+window.__rtcPickerFixture=async(mode='save',filename='native-stream.bin')=>{
   const root=await navigator.storage.getDirectory();
   const name='rtc-app-fixture.bin';
   const handle=await root.getFileHandle(name,{create:true});
-  window.showSaveFilePicker=async()=>handle;
+  const seen={picker:0,activated:false,nativeWrites:0,aborts:0,closes:0};
+  if(mode==='quota'){
+    const seed=await handle.createWritable();
+    await seed.write('existing destination');
+    await seed.close();
+  }
+  if(mode==='missing')window.showSaveFilePicker=undefined;
+  else window.showSaveFilePicker=async()=>{
+    seen.picker++;
+    seen.activated=navigator.userActivation.isActive;
+    if(mode==='cancel')throw new DOMException('test picker cancel','AbortError');
+    if(mode==='denied')return {createWritable:async()=>{
+      throw new DOMException('test destination permission','NotAllowedError');
+    }};
+    if(mode!=='quota')return handle;
+    return {createWritable:async(options)=>{
+      const sink=await handle.createWritable(options);
+      return {
+        write:async bytes=>{
+          if(seen.nativeWrites)throw new DOMException('test write failure','QuotaExceededError');
+          await sink.write(bytes);
+          seen.nativeWrites++;
+        },
+        close:async()=>{seen.closes++;await sink.close();},
+        abort:async()=>{seen.aborts++;await sink.abort();}
+      };
+    }};
+  };
   renderRoomFiles();
+  window.__rtcPickerSeen=()=>({...seen,nextAttempt:[...state.peers.values()][0]?.nextReceiveAttempt||0});
   window.__rtcSaved=async()=>{
     const saved=await handle.getFile();
-    const job=state.jobs.find(j=>j.streamSaved);
+    const job=state.jobs.find(j=>j.name===filename);
     return {bytes:saved.size,
       digest:Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await saved.arrayBuffer())),
         n=>n.toString(16).padStart(2,'0')).join(''),
@@ -1016,6 +1044,58 @@ def ordinary_buffer_benchmark(a, b):
     # Restore the production limits after the test.
     a.evaluate("window.__rtcBenchConfigure([512,384]); window.__rtcBenchResult()")
 
+def stream_picker_failure_attempt(a, b):
+    payload = b"quota prefix" * 4096
+    original = b"existing destination"
+    a.locator("#send-files").set_input_files([
+        {"name": "picker-unopened.bin", "mimeType": "application/octet-stream", "buffer": b"ordinary fallback"},
+        {"name": "picker-quota.bin", "mimeType": "application/octet-stream", "buffer": payload},
+    ])
+    fallback = b.locator("#incoming-requests .file-row").filter(has_text="picker-unopened.bin")
+    fallback.get_by_role("button", name="接收", exact=True).wait_for()
+    stream = fallback.get_by_role("button", name="接收并保存（测试）", exact=True)
+    evidence = {}
+    for mode in ("cancel", "denied"):
+        b.evaluate("mode => window.__rtcPickerFixture(mode, 'picker-unopened.bin')", mode)
+        before = b.evaluate("window.__rtcPickerSeen()")
+        before_jobs = b.evaluate("window.__rtcEvidence().jobs")
+        stream.click()
+        # Pending picker disables its own entry. Waiting until it is enabled
+        # again also waits for the resulting promise's catch/finally handlers.
+        b.wait_for_function("""() => [...document.querySelectorAll('#incoming-requests .file-row')]
+            .find(row => row.textContent.includes('picker-unopened.bin'))
+            ?.querySelector('button.secondary:not([disabled])')""")
+        after = b.evaluate("window.__rtcPickerSeen()")
+        assert after["picker"] == 1 and after["activated"], after
+        assert after["nextAttempt"] == before["nextAttempt"] and b.evaluate("window.__rtcEvidence().jobs") == before_jobs, after
+        assert fallback.locator("a.download-link").count() == 0
+        evidence[mode] = after
+        b.evaluate("window.__rtcRemove()")
+    b.evaluate("window.__rtcPickerFixture('missing', 'picker-unopened.bin')")
+    assert stream.count() == 0
+    fallback.get_by_role("button", name="接收", exact=True).click()
+    with b.expect_download(timeout=30000) as info:
+        fallback.locator("a.download-link").click(timeout=30000)
+    assert Path(info.value.path()).read_bytes() == b"ordinary fallback"
+    b.evaluate("window.__rtcRemove()")
+    quota = b.locator("#incoming-requests .file-row").filter(has_text="picker-quota.bin")
+    b.evaluate("window.__rtcPickerFixture('quota', 'picker-quota.bin')")
+    quota.get_by_role("button", name="接收并保存（测试）", exact=True).click()
+    quota.locator(".transfer-status.failed").filter(has_text="流式写入失败").wait_for(timeout=30000)
+    fault = b.evaluate("window.__rtcPickerSeen()")
+    preserved = b.evaluate("window.__rtcSaved()")
+    assert fault["picker"] == fault["nativeWrites"] == fault["aborts"] == 1 and fault["closes"] == 0, fault
+    assert preserved["bytes"] == len(original) and preserved["digest"] == hashlib.sha256(original).hexdigest(), preserved
+    assert preserved["metrics"]["writtenBytes"] > 0 and not preserved["metrics"]["cleanupUncertain"], preserved
+    assert not preserved["saved"] and not preserved["url"] and quota.locator("a.download-link").count() == 0, preserved
+    quota.get_by_role("button", name="重新选择保存位置", exact=True).wait_for()
+    b.evaluate("window.__rtcRemove()")
+    print("STREAM_PICKER_FAILURES", json.dumps({
+        "cancelAndDenied": evidence, "ordinaryFallback": True,
+        "writeFault": fault, "destinationPreserved": True,
+    }), flush=True)
+
+
 def app_attempt(browser, *, midpath=None):
     contexts = [browser.new_context(accept_downloads=True) for _ in range(2)]
     pages = []
@@ -1093,6 +1173,7 @@ def app_attempt(browser, *, midpath=None):
         with b.expect_download(timeout=30000) as info:
             link.click(timeout=30000)
         assert Path(info.value.path()).read_bytes() == b"native normal"
+        stream_picker_failure_attempt(a, b)
         heartbeat_fault_attempt(a, b)
         signal_close_attempt(a, b)
         interrupted_batch_attempt(a, b)
