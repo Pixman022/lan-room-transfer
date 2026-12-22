@@ -246,6 +246,20 @@ window.__rtcReleaseSource=()=>{
   release();
 };
 window.__rtcCloseSignal=()=>state.ws.close();
+window.__rtcBatchReport=()=>diagnosticsSnapshot().receive;
+window.__rtcObserveBatch=names=>{
+  const original=startSendingFile, requests=[];
+  startSendingFile=(peer, request)=>{
+    const file=state.outbound.get(request.offerId)?.get(request.fileId);
+    const index=names.indexOf(file?.name);
+    if(index>=0) requests.push([index+1,request.offset ?? 0]);
+    return original(peer,request);
+  };
+  window.__rtcEndBatch=()=>{
+    startSendingFile=original;
+    return requests;
+  };
+};
 window.__rtcStallWaiting=()=>{
   const peer=pinned?.peer,job=pinned?.job;
   return !!job?.recovering && job.stallRecoveryCount===1 &&
@@ -378,12 +392,16 @@ requireTransferPath=async (peer,token,phase)=>{
   if (allowed && fault && !fault.fired && fault.peer===peer && fault.token===token &&
       fault.channel===peer.channel && state.peers.get(peer.id)===peer &&
       phase==='传输途中' && token.sentPayload && !token.cancelled) {
+    if (fault.hold) {
+      await new Promise(resolve=>{fault.release=resolve;});
+      fault.release=null;
+    }
     fault.fired=true;
     throw new TransferPathCheckError(phase,'prflx-unverified',true);
   }
   return allowed;
 };
-window.__rtcArmMidPathBoundary=async()=>{
+window.__rtcArmMidPathBoundary=async(hold=false)=>{
   const peer=[...state.peers.values()][0],channel=peer?.channel;
   const tokens=peer ? [...peer.sending.values()] : [];
   const token=tokens[0], snapshot=await midPathSnapshot(peer);
@@ -392,8 +410,16 @@ window.__rtcArmMidPathBoundary=async()=>{
       channel.readyState!=='open' || channel.ordered!==true || token?.channel!==channel ||
       tokens.length!==1 || !token.sentPayload || token.stream || token.cancelled)
     throw Error('expected one verified native ordinary send before the injected rejection');
-  midPathBoundary={peer,channel,token,ws:state.ws,fired:false};
+  midPathBoundary={peer,channel,token,ws:state.ws,hold,release:null,fired:false};
   return snapshot;
+};
+window.__rtcMidPathBoundaryHeld=()=>typeof midPathBoundary?.release==='function';
+window.__rtcReleaseMidPathBoundary=()=>midPathBoundary?.release?.();
+window.__rtcMidPathRetainedReceive=()=>{
+  const job=pinned?.job;
+  return {sameSocket:!!pinned && state.ws===pinned.ws,
+    sameJob:!!job && state.jobs.includes(job),oldClosed:pinned?.channel?.readyState==='closed',
+    recovering:!!job?.recovering,prefix:job?.received??0,saved:!!job?.url};
 };
 window.__rtcMidPathBoundaryEvidence=()=>{
   const fault=midPathBoundary;
@@ -612,6 +638,70 @@ def signal_close_attempt(a, b):
           json.dumps(queue_result, ensure_ascii=False))
 
 
+def interrupted_batch_attempt(a, b):
+    # R10 + R11 on loopback. The first interruption emulates browser offline
+    # and closes the signaling socket. The second catches file 2 in flight
+    # with file 1 already verified and files 3–6 still waiting.
+    prefix = 256 * 1024
+    fixtures = [(f"double-break-{i}.bin", bytes([i]) * size) for i, size in
+                enumerate([3*prefix+1, 2*prefix+17, 8193, 32768, 1, 0], start=1)]
+    names = [name for name, _ in fixtures]
+    a.evaluate("names => window.__rtcObserveBatch(names)", names)
+    _, pinned = stage_gated_receive(a, b, *fixtures[0], fixtures[1:])
+    a.evaluate("name => window.__rtcGateSource(name)", names[1])
+    for index in (0, 1):
+        if index:
+            a.wait_for_function("() => window.__rtcSourceHeld()", timeout=45000)
+            b.wait_for_function("""() => {
+              const e=window.__rtcReceiveEvidence();
+              return e.receiving && e.received===256*1024 && e.native && e.verified;
+            }""", timeout=8000)
+            pinned = b.evaluate("window.__rtcPinReceive()")
+        queue = b.evaluate("names => window.__rtcQueueEvidence(names)", names)
+        assert queue["verified"] == index and queue["remaining"] == 5-index, queue
+        assert pinned["received"] == prefix and queue["active"], (pinned, queue)
+        try:
+            if index == 0:
+                b.context.set_offline(True)
+                offline = time.monotonic()
+            b.evaluate("window.__rtcCloseSignal()")
+            b.wait_for_function("count => window.__rtcReceiveEvidence().disconnects > count",
+                                arg=pinned["disconnects"], timeout=8000)
+            if index == 0:
+                time.sleep(max(0, offline + 10 - time.monotonic()))
+                assert not b.evaluate("window.__rtcEvidence().signal")
+        finally:
+            try:
+                a.evaluate("window.__rtcReleaseSource()")
+            finally:
+                if index == 0:
+                    b.context.set_offline(False)
+        b.wait_for_function("name => window.__rtcResumeEvidence(name).saved",
+                            arg=names[index], timeout=45000)
+        resume = b.evaluate("name => window.__rtcResumeEvidence(name)", names[index])
+        assert all(resume[k] for k in ("sameJob","newSocket","newPeer","native","verified")), resume
+        assert resume["resumedBytes"] == prefix and resume["resumeCount"] == 1, resume
+
+    for name, data in fixtures:
+        row = b.locator("#incoming-requests .file-row").filter(has_text=name)
+        verify_ordinary_download(b, row, name, data)
+    requests = a.evaluate("window.__rtcEndBatch()")
+    assert requests == [[1,0],[1,prefix],[2,0],[2,prefix],[3,0],[4,0],[5,0],[6,0]], requests
+    report = b.evaluate("window.__rtcBatchReport()")
+    records = report["recent"]
+    assert len(records) == 6 and report["omittedJobs"] == report["totalJobs"] - 6, report
+    assert all(r["phase"] == "verified" and r["saveReady"] and r["receivedAllBytes"]
+               and r["failure"] is None for r in records), records
+    for key in ("connectionRestarts", "resumeCount"):
+        assert [r[key] for r in records] == [1,1,0,0,0,0], records
+    assert [r["resumedBytes"] for r in records] == [prefix,prefix,0,0,0,0], records
+    final = b.evaluate("names => window.__rtcQueueEvidence(names)", names)
+    assert final["total"] == final["unique"] == final["verified"] == 6, final
+    assert final["remaining"] == 0 and not final["active"], final
+    print("BATCH_R10_R11", json.dumps({"scope":"same-host-native-chromium",
+          "requests":requests, "downloadsByteAndSha256Verified":6}), flush=True)
+
+
 def receive_stall_attempt(a, b):
     # Hold an actual source read after one real 256 KiB batch. The native
     # transport stays connected; let the real 30 s receive watchdog expire.
@@ -731,6 +821,81 @@ def midpath_boundary_attempt(a, b):
     return "passed"
 
 
+def midpath_bidirectional_attempt(a, b):
+    marker = "MIDPATH_BIDIRECTIONAL_RTC_STAGE"
+    initial = [page.evaluate("() => window.__rtcCurrentMidPath()") for page in (a, b)]
+    print(marker, json.dumps({"stage": "initial-native", "endpoints": initial}), flush=True)
+    if not all(row["pathAllowed"] and row["attempt"] < 4 for row in initial):
+        print("MIDPATH_BIDIRECTIONAL_RTC_BLOCKED: approved native path or retry budget unavailable", flush=True)
+        return "blocked"
+    batch = 256 * 1024
+    a_name, b_name = "native-bidirectional-a.bin", "native-bidirectional-b.bin"
+    a_payload = b"A" * batch + b"B" * batch + b"C" * 19
+    b_payload = b"X" * batch + b"Y" * batch + b"Z" * 23
+    try:
+        a_row, pinned_b = stage_gated_receive(a, b, a_name, a_payload)
+        b_row, pinned_a = stage_gated_receive(b, a, b_name, b_payload)
+        assert all(pinned["received"] == batch and pinned["sameSocket"] and pinned["sameJob"]
+                   for pinned in (pinned_a, pinned_b)), (pinned_a, pinned_b)
+        assert not a_row.locator("a.download-link").count() and not b_row.locator("a.download-link").count()
+        a.evaluate("() => window.__rtcArmMidPathBoundary(true)")
+        a.evaluate("() => window.__rtcReleaseSource()")
+        # The second A batch was verified before its read was held. Stop at
+        # the next checkpoint and wait for B's accepted bytes, not A's sends.
+        a.wait_for_function("() => window.__rtcMidPathBoundaryHeld()", timeout=10000)
+        b.wait_for_function("""() => {
+            const e=window.__rtcReceiveEvidence();
+            return e.sameSocket && e.samePeer && e.sameChannel && e.sameJob &&
+                   e.receiving && e.received===512*1024;
+        }""", timeout=10000)
+        a.evaluate("() => window.__rtcReleaseMidPathBoundary()")
+        a.wait_for_function("() => window.__rtcMidPathBoundaryEvidence().reconnects===1", timeout=10000)
+        retained = []
+        for page, prefix in ((a, batch), (b, 2 * batch)):
+            page.wait_for_function("""() => {
+                const e=window.__rtcMidPathRetainedReceive();
+                return e.oldClosed && e.recovering;
+            }""", timeout=5000)
+            actual = page.evaluate("() => window.__rtcMidPathRetainedReceive()")
+            assert actual == {"sameSocket": True, "sameJob": True, "oldClosed": True,
+                              "recovering": True, "prefix": prefix, "saved": False}, actual
+            retained.append(actual)
+        # The reverse sender cannot release its remaining old bytes until the
+        # old shared channel closed and both receive jobs retained their prefixes.
+        assert b.evaluate("() => window.__rtcSourceHeld()")
+        b.evaluate("() => window.__rtcReleaseSource()")
+        verify_ordinary_download(b, a_row, a_name, a_payload)
+        verify_ordinary_download(a, b_row, b_name, b_payload)
+        trigger = a.evaluate("() => window.__rtcMidPathBoundaryEvidence()")
+        assert all(trigger[k] for k in ("fired", "sameSocket", "newPeer", "newChannel", "oldClosed", "native")), trigger
+        assert trigger["reconnects"] == 1, trigger
+        final = []
+        for page, name, prefix, pinned in ((a, b_name, batch, pinned_a), (b, a_name, 2 * batch, pinned_b)):
+            outcome = page.evaluate("name => window.__rtcStallResult(name)", name)
+            assert all(outcome[k] for k in ("sameSocket", "sameJob", "verified", "native", "saved")), outcome
+            assert not outcome["samePeer"] and not outcome["sameChannel"], outcome
+            assert outcome["disconnects"] == pinned["disconnects"], outcome
+            assert outcome["resumedBytes"] == prefix and outcome["resumeCount"] == 1, outcome
+            queue = page.evaluate("name => window.__rtcQueueEvidence([name])", name)
+            assert queue["total"] == queue["verified"] == queue["unique"] == 1 and queue["remaining"] == 0, queue
+            final.append(outcome)
+        replacements = [page.evaluate("() => window.__rtcCurrentMidPath()") for page in (a, b)]
+        assert all(after["pathAllowed"] and after["ready"] and after["attempt"] > before["attempt"]
+                   for after, before in zip(replacements, initial)), replacements
+        print("MIDPATH_BIDIRECTIONAL_NATIVE_SAVE", json.dumps({
+            "resumeOffsetsByReceiver": [row["resumedBytes"] for row in final],
+            "bothDownloadsByteAndSha256Verified": True, "retained": retained, "replacementRoutes": [
+                row["activeRoute"] for row in replacements],
+            "scope": "same-peer native RTC, injected negative boundary, not natural ICE reclassification",
+        }), flush=True)
+        return "passed"
+    finally:
+        # Ensure no harness hold survives an assertion/timeout.
+        a.evaluate("() => window.__rtcReleaseMidPathBoundary()")
+        for page in (a, b):
+            page.evaluate("() => { if (window.__rtcSourceHeld()) window.__rtcReleaseSource(); }")
+
+
 def ordinary_buffer_benchmark(a, b):
     """Measure 33/64/100 MiB, interleaved repeats, on one verified native channel."""
     configs = [(512, 384), (1024, 768), (2048, 1536)]
@@ -808,7 +973,7 @@ def app_attempt(browser, *, midpath=None):
     try:
         for context in contexts:
             context.route("**/static/app.js", lambda route: inject_observation(
-                route, boundary=midpath is midpath_boundary_attempt))
+                route, boundary=midpath in (midpath_boundary_attempt, midpath_bidirectional_attempt)))
             page = context.new_page()
             page.on("pageerror", lambda err: errors.append(str(err)))
             page.goto(BASE + "/?qa=1")
@@ -840,7 +1005,10 @@ def app_attempt(browser, *, midpath=None):
                 assert not errors, errors
                 print("APP_RTC_BLOCKED", json.dumps(evidence, ensure_ascii=False))
                 if midpath:
-                    marker = "MIDPATH_BOUNDARY_RTC_STAGE" if midpath == midpath_boundary_attempt else "MIDPATH_RTC_STAGE"
+                    marker = {
+                        midpath_boundary_attempt: "MIDPATH_BOUNDARY_RTC_STAGE",
+                        midpath_bidirectional_attempt: "MIDPATH_BIDIRECTIONAL_RTC_STAGE",
+                    }.get(midpath, "MIDPATH_RTC_STAGE")
                     print(marker, json.dumps({"stage": "peers-not-ready", "endpoints": [
                         page.evaluate("() => window.__rtcCurrentMidPath()") for page in pages]}), flush=True)
                 print("BLOCKED: actual same-host application path did not become ready; no production policy override and no payload claim")
@@ -877,6 +1045,7 @@ def app_attempt(browser, *, midpath=None):
         assert Path(info.value.path()).read_bytes() == b"native normal"
         heartbeat_fault_attempt(a, b)
         signal_close_attempt(a, b)
+        interrupted_batch_attempt(a, b)
         receive_stall_attempt(a, b)
         ordinary_buffer_benchmark(a, b)
         assert not errors, errors
@@ -890,6 +1059,10 @@ def app_attempt(browser, *, midpath=None):
 with sync_playwright() as p:
     binary = os.getenv("CHROMIUM_BINARY")
     browser = p.chromium.launch(headless=True, **({"executable_path": binary} if binary else {}))
+    if os.getenv("SAMEWAVE_MIDPATH_BIDIRECTIONAL_ONLY"):
+        print("MIDPATH_BIDIRECTIONAL_RTC_RESULT", app_attempt(browser, midpath=midpath_bidirectional_attempt), flush=True)
+        browser.close()
+        raise SystemExit(0)
     if os.getenv("SAMEWAVE_MIDPATH_BOUNDARY_ONLY"):
         print("MIDPATH_BOUNDARY_RTC_RESULT", app_attempt(browser, midpath=midpath_boundary_attempt), flush=True)
         browser.close()
@@ -909,6 +1082,7 @@ with sync_playwright() as p:
     print("PASS: native Chromium RTCDataChannel transfers actual framed bytes to verified OPFS file")
     context.close()
     print("MIDPATH_BOUNDARY_RTC_RESULT", app_attempt(browser, midpath=midpath_boundary_attempt), flush=True)
+    print("MIDPATH_BIDIRECTIONAL_RTC_RESULT", app_attempt(browser, midpath=midpath_bidirectional_attempt), flush=True)
     print("MIDPATH_RTC_RESULT", app_attempt(browser, midpath=midpath_recovery_attempt), flush=True)
     print("APP_RTC_RESULT", app_attempt(browser))
     browser.close()

@@ -752,6 +752,10 @@ body:has(#room-screen:not([hidden])) .site-header:has(#toast:not([hidden])) {
   #room-screen .receive-panel .file-row:has(.job-actions > :nth-child(2)) .job-actions {grid-column:2/-1;}
 }
 
+/* Samewave S3 brand mark: reuse the homepage palette in dark mode. */
+html[data-home-theme="dark"] .orbit-brand-mark .sw-s3-ink {fill:#F8F7FC;}
+html[data-home-theme="dark"] .orbit-brand-mark .sw-s3-peach {fill:#EFA67F;}
+
 /* Homepage headline scale, independent of room headings. */
 .home-intro h1 {
   font-size:clamp(37px,3.4vw,48px);

@@ -4139,7 +4139,8 @@ function renderPeers() {
   const gates = JSON.stringify([...state.peers].map(([id, peer]) => [id, receiveRetryGate(peer)]));
   if (gates !== renderedReceiveRetryGates) {
     renderedReceiveRetryGates = gates;
-    if (state.jobs.some(job => !job.streamMode && job.status.startsWith('失败'))) renderRoomFiles();
+    if (state.jobs.some(job => !job.streamMode &&
+        (job.status.startsWith('失败') || job.status === '已取消'))) renderRoomFiles();
   }
   const list = $('peer-list');
   list.replaceChildren();
@@ -4258,6 +4259,8 @@ function receiveJobOutcome(job) {
     }} : {}),
   };
 }
+// Keep a complete six-file recovery run visible without exporting file identities.
+const RECEIVE_DIAGNOSTIC_LIMIT = 6;
 function diagnosticsSnapshot() {
   if (mirroredRoom?.view?.diagnostics) {
     const summary = {...mirroredRoom.view.diagnostics};
@@ -4293,7 +4296,8 @@ function diagnosticsSnapshot() {
     receiveWakeLock: receiveWakeSnapshot(),
     receive: {
       totalJobs: state.jobs.length,
-      recent: state.jobs.slice(-3).map(receiveJobOutcome),
+      omittedJobs: Math.max(0, state.jobs.length - RECEIVE_DIAGNOSTIC_LIMIT),
+      recent: state.jobs.slice(-RECEIVE_DIAGNOSTIC_LIMIT).map(receiveJobOutcome),
     },
     ...(QA_MODE ? { qa: {
       enabled: true, armed: Boolean(qaArmed), countdownPending: qaTimer !== null,

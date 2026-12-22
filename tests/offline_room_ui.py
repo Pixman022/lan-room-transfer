@@ -95,6 +95,59 @@ def assert_receive_review(browser, width, height, label):
     assert summary.is_visible()
     assert summary.evaluate("node => node.parentElement.id") == ('file-tabs' if width <= 860 else 'receive-panel')
     assert summary.get_attribute('role') == 'status'
+
+    # A canceled row's Retry follows readiness even when the catalog is kept
+    # across a transient disconnect and its duplicate replay is ignored.
+    page.evaluate("""() => {
+        window.reviewPeer('cancelled-peer','Yellow Finch');
+        state.jobs.push({peerId:'cancelled-peer',offerId:'cancelled-offer',fileId:'cancelled-a',
+            name:'cancelled.bin',size:19,received:0,cancelled:true,url:null,status:'已取消'});
+        window.reviewOffer('cancelled-peer','cancelled-offer',[['cancelled-a','cancelled.bin',19]]);
+        window.cancelledCatalog=state.offers.get('cancelled-peer:cancelled-offer');
+        renderPeers();
+    }""")
+    cancelled_row = incoming.locator('.file-row').filter(has_text='cancelled.bin')
+    cancelled_retry = cancelled_row.get_by_role('button', name='重试', exact=True)
+    assert cancelled_retry.is_enabled()
+    cancelled_retry.focus()
+    page.evaluate("""() => {
+        window.cancelledRetryFocus=document.activeElement;
+        const peer=state.peers.get('cancelled-peer');
+        peer.ready=false;
+        suspendReceivesForSignalRecovery(peer);
+        renderPeers();
+    }""")
+    assert cancelled_retry.count() == 0
+    assert page.evaluate("!window.cancelledRetryFocus.isConnected && document.activeElement===document.body")
+    page.keyboard.press('Enter')
+    assert page.evaluate("!window.__messages.some(m => m.packet.fileId==='cancelled-a')")
+    page.evaluate("""async () => {
+        const peer=state.peers.get('cancelled-peer');
+        peer.ready=true;
+        renderPeers();
+        await receiveChannel(peer,JSON.stringify({kind:'file-list',offerId:'cancelled-offer',
+            files:[{id:'cancelled-a',name:'cancelled.bin',size:19}]}));
+    }""")
+    assert page.evaluate("state.offers.get('cancelled-peer:cancelled-offer')===window.cancelledCatalog")
+    assert cancelled_retry.is_enabled()
+    assert page.evaluate("document.activeElement===document.body")
+    cancelled_retry.focus()
+    page.evaluate("window.cancelledRetryFocus=document.activeElement; renderRoomFiles()")
+    assert page.evaluate("window.cancelledRetryFocus===document.activeElement && window.cancelledRetryFocus.isConnected")
+    page.keyboard.press('Enter')
+    assert page.evaluate("""window.__messages.filter(m => m.id==='cancelled-peer'
+        && m.packet.kind==='request-file' && m.packet.offerId==='cancelled-offer'
+        && m.packet.fileId==='cancelled-a').length===1""")
+    page.evaluate("""() => {
+        clearTimeout(state.active.timer);
+        state.active=null;
+        state.jobs=[];
+        state.offers.delete('cancelled-peer:cancelled-offer');
+        state.peers.delete('cancelled-peer');
+        window.__messages=window.__messages.filter(m => m.id!=='cancelled-peer');
+        renderPeers(); renderRoomFiles();
+    }""")
+
     incoming.get_by_role('button', name='接收全部 (3)', exact=True).click()
     assert summary.inner_text() == '2 待接收 · 1 等待发送方 · 2 排队中'
     page.evaluate('window.reviewStart()')
@@ -316,7 +369,22 @@ with sync_playwright() as playwright:
         assert_code_surface()
         assert 16 <= page.locator('#home-device-label').evaluate('node => parseFloat(getComputedStyle(node).fontSize)') <= 18
         assert page.locator('#edit-home-device-name svg').evaluate('node => parseFloat(getComputedStyle(node).width)') == 18
-        assert page.locator('.home-intro h1').evaluate('node => parseFloat(getComputedStyle(node).fontSize)') < page.locator('#room-code-input').evaluate('node => parseFloat(getComputedStyle(node).fontSize)')
+        # Keep the approved responsive typography independent of code length.
+        def assert_home_typography():
+            narrow = width <= 760
+            expected_title = (min(34, max(30, width * .082)) if narrow
+                              else min(48, max(37, width * .034)))
+            title_size = page.locator('.home-intro h1').evaluate(
+                'node => parseFloat(getComputedStyle(node).fontSize)')
+            subtitle_size = page.locator('.home-intro p').evaluate(
+                'node => parseFloat(getComputedStyle(node).fontSize)')
+            assert abs(title_size - expected_title) < .1, (label, title_size, expected_title)
+            assert subtitle_size == (15 if narrow else 17), (label, subtitle_size)
+            assert page.locator('#enter-room').evaluate("""node => {
+                const r = node.getBoundingClientRect();
+                return r.top >= 0 && r.bottom <= innerHeight + 1;
+            }"""), 'pairing button should remain in the first viewport'
+        assert_home_typography()
         assert page.locator('.home-intro h1').inner_text() == '轻松连接，自在分享'
         assert page.locator('.home-intro p').inner_text() == '仅适用于局域网文件互传，输入相同配对码即可分享，无需安装应用。'
         assert page.locator('.orbit-planet').evaluate_all('(nodes) => nodes.every(n => parseFloat(getComputedStyle(n).width) <= parseFloat(getComputedStyle(document.querySelector("#home-device-avatar")).width))')
@@ -363,6 +431,7 @@ with sync_playwright() as playwright:
         assert page.locator('.home-intro h1').inner_text() == 'Connect. Share. Effortlessly.'
         assert page.locator('.home-intro p').inner_text() == 'For local network file sharing only. Use the same pairing code to share files. No app installation needed.'
         assert page.locator('#entry-button-label').inner_text() == 'Start pairing'
+        assert_home_typography()
         assert footer.inner_text() == 'For privacy, share codes only with trusted devices.'
         assert footer.evaluate("node => { const r = document.createRange(); r.selectNodeContents(node); return r.getClientRects().length === 1; }")
         page.locator('#home-help').click()
@@ -379,6 +448,7 @@ with sync_playwright() as playwright:
         assert_full_bleed_home()
         assert_code_surface()
         assert page.locator('.orbit-core').evaluate('node => getComputedStyle(node).backgroundImage') != light_core
+        assert_home_typography()
         assert abs(page.locator('.orbit-core').bounding_box()['width'] - core['width']) < 1
         page.screenshot(path=str(ROOT / 'docs' / f'{label}-home-dark.png'), full_page=True)
         page.locator('#home-theme').click()
