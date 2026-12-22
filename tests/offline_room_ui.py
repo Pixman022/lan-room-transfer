@@ -369,7 +369,22 @@ with sync_playwright() as playwright:
         assert_code_surface()
         assert 16 <= page.locator('#home-device-label').evaluate('node => parseFloat(getComputedStyle(node).fontSize)') <= 18
         assert page.locator('#edit-home-device-name svg').evaluate('node => parseFloat(getComputedStyle(node).width)') == 18
-        assert page.locator('.home-intro h1').evaluate('node => parseFloat(getComputedStyle(node).fontSize)') < page.locator('#room-code-input').evaluate('node => parseFloat(getComputedStyle(node).fontSize)')
+        # Keep the approved responsive typography independent of code length.
+        def assert_home_typography():
+            narrow = width <= 760
+            expected_title = (min(34, max(30, width * .082)) if narrow
+                              else min(48, max(37, width * .034)))
+            title_size = page.locator('.home-intro h1').evaluate(
+                'node => parseFloat(getComputedStyle(node).fontSize)')
+            subtitle_size = page.locator('.home-intro p').evaluate(
+                'node => parseFloat(getComputedStyle(node).fontSize)')
+            assert abs(title_size - expected_title) < .1, (label, title_size, expected_title)
+            assert subtitle_size == (15 if narrow else 17), (label, subtitle_size)
+            assert page.locator('#enter-room').evaluate("""node => {
+                const r = node.getBoundingClientRect();
+                return r.top >= 0 && r.bottom <= innerHeight + 1;
+            }"""), 'pairing button should remain in the first viewport'
+        assert_home_typography()
         assert page.locator('.home-intro h1').inner_text() == '轻松连接，自在分享'
         assert page.locator('.home-intro p').inner_text() == '仅适用于局域网文件互传，输入相同配对码即可分享，无需安装应用。'
         assert page.locator('.orbit-planet').evaluate_all('(nodes) => nodes.every(n => parseFloat(getComputedStyle(n).width) <= parseFloat(getComputedStyle(document.querySelector("#home-device-avatar")).width))')
@@ -416,6 +431,7 @@ with sync_playwright() as playwright:
         assert page.locator('.home-intro h1').inner_text() == 'Connect. Share. Effortlessly.'
         assert page.locator('.home-intro p').inner_text() == 'For local network file sharing only. Use the same pairing code to share files. No app installation needed.'
         assert page.locator('#entry-button-label').inner_text() == 'Start pairing'
+        assert_home_typography()
         assert footer.inner_text() == 'For privacy, share codes only with trusted devices.'
         assert footer.evaluate("node => { const r = document.createRange(); r.selectNodeContents(node); return r.getClientRects().length === 1; }")
         page.locator('#home-help').click()
@@ -432,6 +448,7 @@ with sync_playwright() as playwright:
         assert_full_bleed_home()
         assert_code_surface()
         assert page.locator('.orbit-core').evaluate('node => getComputedStyle(node).backgroundImage') != light_core
+        assert_home_typography()
         assert abs(page.locator('.orbit-core').bounding_box()['width'] - core['width']) < 1
         page.screenshot(path=str(ROOT / 'docs' / f'{label}-home-dark.png'), full_page=True)
         page.locator('#home-theme').click()
