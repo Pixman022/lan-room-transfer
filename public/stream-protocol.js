@@ -33,7 +33,8 @@ export function decodeStreamFrame(frame, attempt) {
       frame.byteLength > STREAM_HEADER_BYTES + STREAM_CHUNK_BYTES) return null;
   const header = new DataView(frame);
   if (header.getUint32(0) !== STREAM_MAGIC || header.getBigUint64(4) !== BigInt(attempt)) return null;
-  return frame.slice(STREAM_HEADER_BYTES);
+  // Borrow only until push() takes its own snapshot for hashing and writing.
+  return new Uint8Array(frame, STREAM_HEADER_BYTES);
 }
 
 export function createStreamSendWindow(size) {

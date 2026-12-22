@@ -28,7 +28,10 @@ test('wire frames bind a valid connection attempt and reject wrong magic/attempt
   const raw=Uint8Array.from([1,2,3,4]).buffer;
   const frame=encodeStreamFrame(Number.MAX_SAFE_INTEGER,raw);
   assert.equal(frame.byteLength,H+4);
-  assert.deepEqual(new Uint8Array(decodeStreamFrame(frame,Number.MAX_SAFE_INTEGER)),new Uint8Array(raw));
+  const payload=decodeStreamFrame(frame,Number.MAX_SAFE_INTEGER);
+  assert.equal(payload.buffer,frame,'decode borrows the validated frame without copying');
+  assert.equal(payload.byteOffset,H);
+  assert.deepEqual(payload,new Uint8Array(raw));
   assert.equal(decodeStreamFrame(frame,1),null);
   assert.equal(decodeStreamFrame(new ArrayBuffer(H),1),null);
   assert.equal(decodeStreamFrame(new ArrayBuffer(H+C+1),1),null);

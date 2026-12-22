@@ -523,6 +523,44 @@ test('receive queue transfers multiple batches serially with real SHA-256, inclu
   assert.equal(t.receiver.run('diagnosticsSnapshot().peers[0].transfer.startsReceived'),3);
 });
 
+// Opt in and run only this test in a fresh process for each measurement.
+// Linux maxRSS covers the receiving controller through Blob construction.
+// Keep the independent readback outside the measurement.
+if (process.env.SAMEWAVE_RECEIVE_MIB) {
+  test('ordinary receive memory probe',async()=>{
+    const sizeMiB=Number(process.env.SAMEWAVE_RECEIVE_MIB);
+    assert.ok([100,500,1024].includes(sizeMiB));
+    const t=harness({realChecksum:true,compactDom:true});
+    const size=sizeMiB*1024*1024;
+    const digest=createHash('sha256');
+    const fixture=new Uint8Array(16384);
+    for(let i=0;i<size/16384;i++)digest.update(fixture.fill(i%251));
+    const hex=digest.digest('hex');
+    t.run(`state.code='5832';window.p={id:'sender',ready:true,verified:true};
+      state.active={peerId:'sender',offerId:'offer',fileId:'f',name:'large.bin',size:${size},received:0,
+        status:'传输中',chunks:[],resumeEligible:true,receiveHash:createIncrementalSha256()};
+      state.jobs=[state.active];
+      for(let i=0;i<${size/16384};i++){
+        const data=new ArrayBuffer(16384);
+        new Uint8Array(data).fill(i%251);
+        handleBinary(window.p,data);
+      }`);
+    const job=t.state.active;
+    assert.equal(job.received,size);
+    assert.ok(t.run('canRetainReceivePrefix(state.active)'));
+    const raw=job.chunks.filter(c=>c instanceof ArrayBuffer).length;
+    const parts=job.chunks.length;
+    await t.run(`receiveChannel(window.p,JSON.stringify({kind:'file-end',offerId:'offer',fileId:'f',sha256:'${hex}'}))`);
+    const peakMiB=process.resourceUsage().maxRSS/1024;
+    assert.equal(t.savedBlobs[0].size,size);
+    assert.equal(job.chunks.length,0);
+    const actual=createHash('sha256');
+    for await(const bytes of t.savedBlobs[0].stream())actual.update(bytes);
+    assert.equal(actual.digest('hex'),hex);
+    console.log('ORDINARY_RECEIVE_MEMORY '+JSON.stringify({sizeMiB,raw,parts,peakMiB,readback:true}));
+  });
+}
+
 // Real application chunking and WebCrypto over ordered fake DataChannels.
 // Do not retain every binary frame or every discarded DOM stub in the harness.
 // Report sampled process metrics only; they include both simulated endpoints
@@ -1751,6 +1789,29 @@ test('large receive rejects corrupted bytes, releases hash, then retries from by
   assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(source));
 });
 
+test('segment allocation failure drops all parts and waits for sender cancellation',async()=>{
+  const t=harness({realChecksum:true,compactDom:true});
+  t.run(`state.code='5832';window.sent=[];
+    state.peers.set('sender',{id:'sender',name:'Phone',ready:true,channel:{readyState:'open',
+      send:x=>window.sent.push(JSON.parse(x))}});
+    state.active={peerId:'sender',offerId:'offer',fileId:'f',name:'large.bin',size:WEBCRYPTO_BLOB_LIMIT+1,
+      received:0,status:'传输中',chunks:[],resumeEligible:true,receiveHash:createIncrementalSha256()};
+    state.jobs=[state.active];
+    for(let i=0;i<127;i++)handleBinary(state.peers.get('sender'),new ArrayBuffer(16384));
+    Blob=class {constructor(){throw Error('unavailable');}};
+    handleBinary(state.peers.get('sender'),new ArrayBuffer(16384));
+    handleBinary(state.peers.get('sender'),new ArrayBuffer(16384));`);
+  const job=t.state.active;
+  assert.equal(job.status,'正在取消');
+  assert.equal(job.received,127*16384);
+  assert.equal(job.chunks.length,0);
+  assert.equal(job.receiveHash,null);
+  assert.equal(t.run("window.sent.filter(m=>m.kind==='cancel-file').length"),1);
+  await t.run("receiveChannel(state.peers.get('sender'),JSON.stringify({kind:'file-canceled',fileId:'f'}))");
+  assert.equal(t.state.active,null);
+  assert.equal(t.savedBlobs.length,0);
+});
+
 test('large receive cancellation and signal recovery discard incremental state', async () => {
   const t=harness({realChecksum:true});
   t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
@@ -1766,7 +1827,11 @@ test('large receive cancellation and signal recovery discard incremental state',
   await start();
   const firstHash=job.receiveHash;
   assert.ok(firstHash);
-  t.run("handleBinary(state.peers.get('sender'),new ArrayBuffer(16384)); cancelJob(state.active)");
+  t.run("for(let i=0;i<127;i++)handleBinary(state.peers.get('sender'),new ArrayBuffer(16384))");
+  assert.equal(job.chunks.length,64);
+  assert.equal(job.chunks[0].size,1024*1024);
+  assert.equal(job.chunks.filter(c=>c instanceof ArrayBuffer).length,63);
+  t.run('cancelJob(state.active)');
   assert.equal(job.receiveHash,null);
   assert.equal(job.chunks.length,0);
   await t.run("receiveChannel(state.peers.get('sender'),JSON.stringify({kind:'file-canceled',fileId:'f1'}))");
@@ -4686,19 +4751,22 @@ test('four peer removals exhaust only the interrupted file; untouched queue stil
 
 // Same-channel recovery must drain the old ordinary raw-frame send before
 // restarting the authorized job. A catalog replay is not a drain ACK.
-for (const trigger of ['RTC interruption','receiver stall','sender stall','unsafe stall']) {
+for (const trigger of ['RTC interruption','large RTC interruption','receiver stall','sender stall','unsafe stall']) {
 test(trigger+' retains the verified prefix and queued intent; drains only after fresh path approval',async()=>{
   const t=await linkedFilePeers({realRoutePolicy:true});
   t.a.pc.getStats=async()=>goodPathStats();
   t.b.pc.getStats=async()=>goodPathStats();
   t.b.readyAt=Date.now();t.b.localReadySent=true;
-  const payload=new Uint8Array(256*1024+123);
+  const large=trigger==='large RTC interruption';
+  const rtc=trigger.endsWith('RTC interruption');
+  const prefix=(large?9*1024*1024:0)+256*1024;
+  const payload=new Uint8Array(prefix+123);
   for(let i=0;i<payload.length;i++)payload[i]=(i*29+Math.floor(i/251))%256;
   const original=new Blob([payload]);
   const second=new Blob(['queued next file']);
   let releaseRead,blocked=false;
   const source={size:original.size,slice(start,end){
-    if(start===256*1024&&!blocked){
+    if(start===prefix&&!blocked){
       blocked=true;
       return {arrayBuffer:()=>new Promise(resolve=>{releaseRead=resolve;})};
     }
@@ -4710,9 +4778,14 @@ test(trigger+' retains the verified prefix and queued intent; drains only after 
   t.sender.run('syncSharedOffers(state.peers.get("receiver"))');
   await flushUntil(()=>t.receiver.state.offers.has('sender:offer-sleep'));
   t.receiver.run('state.offers.get("sender:offer-sleep").files.forEach(f=>acceptFile(state.offers.get("sender:offer-sleep"),f))');
-  await flushUntil(()=>Boolean(releaseRead)&&t.receiver.state.active?.received===256*1024);
+  await flushUntil(()=>Boolean(releaseRead)&&t.receiver.state.active?.received===prefix,10000);
   const [active,queued]=t.receiver.state.jobs;
-  if (trigger==='RTC interruption') {
+  if(large){
+    assert.equal(active.chunks.length,9+16);
+    assert.ok(active.chunks.slice(0,9).every(c=>c instanceof Blob && c.size===1024*1024));
+    assert.ok(active.chunks.slice(9).every(c=>c instanceof ArrayBuffer && c.byteLength===16384));
+  }
+  if (rtc) {
     t.b.pc.connectionState='disconnected';t.b.pc.onconnectionstatechange();
   } else if (trigger==='sender stall') {
     // Simulate the exact ordinary sender's terminal stall control while its
@@ -4725,7 +4798,7 @@ test(trigger+' retains the verified prefix and queued intent; drains only after 
     t.receiver.timers.delete(active.timer);timer.cb();
   }
   assert.equal(active.recovering,true);
-  assert.equal(active.received,256*1024,'retain the accepted prefix in the live page');
+  assert.equal(active.received,prefix,'retain the accepted prefix in the live page');
   assert.equal(queued.recovering,true);
   assert.equal(t.receiver.state.active,null);
   assert.equal(t.receiver.state.queue.length,0);
@@ -4739,12 +4812,12 @@ test(trigger+' retains the verified prefix and queued intent; drains only after 
     const recoveryTimer=t.receiver.timers.get(active.handoffRetryTimer);
     t.receiver.timers.delete(active.handoffRetryTimer);recoveryTimer.cb();
     assert.equal(active.status,'失败：连接恢复超时，请手动重试');
-    releaseRead(await original.slice(256*1024).arrayBuffer());
+    releaseRead(await original.slice(prefix).arrayBuffer());
     await flushUntil(()=>t.a.sending.size===0);
     assert.equal(t.receiver.savedBlobs.length,0);
     return;
   }
-  if (trigger==='RTC interruption') {
+  if (rtc) {
     t.b.pc.connectionState='connected';t.b.pc.onconnectionstatechange();
   }
   await flushUntil(()=>t.b.receiveDrain?.nonce && t.a.sending.get('f1')?.cancelled);
@@ -4755,9 +4828,9 @@ test(trigger+' retains the verified prefix and queued intent; drains only after 
   await t.receiver.run('receiveChannel(state.peers.get("sender"),new ArrayBuffer(16384))');
   await t.receiver.run('receiveChannel(state.peers.get("sender"),JSON.stringify({kind:"file-drain-ack",nonce:"wrong"}))');
   assert.equal(t.b.receiveDrain.nonce,nonce);
-  assert.equal(active.received,256*1024);
+  assert.equal(active.received,prefix);
   assert.equal(requestCount(),1);
-  releaseRead(await original.slice(256*1024).arrayBuffer());
+  releaseRead(await original.slice(prefix).arrayBuffer());
   await flushUntil(()=>t.receiver.state.jobs.every(j=>j.status==='校验通过，点击保存'),6000);
   assert.equal(t.receiver.state.jobs.length,2);
   assert.equal(t.receiver.state.jobs[0],active);
@@ -4770,14 +4843,14 @@ test(trigger+' retains the verified prefix and queued intent; drains only after 
   assert.equal(await realSha256Hex(t.receiver.savedBlobs[0]),await realSha256Hex(original));
   assert.equal(await t.receiver.savedBlobs[1].text(),'queued next file');
   assert.equal(t.receiver.run('diagnosticsSnapshot().receive.recent[0].connectionRestarts'),1);
-  assert.equal(t.receiver.run('diagnosticsSnapshot().receive.recent[0].resumedBytes'),256*1024);
+  assert.equal(t.receiver.run('diagnosticsSnapshot().receive.recent[0].resumedBytes'),prefix);
   assert.equal(t.receiver.run('diagnosticsSnapshot().receive.recent[0].resumeCount'),1);
-  assert.equal(t.receiver.run('diagnosticsSnapshot().receive.recent[0].stallRecoveries'),trigger==='RTC interruption'?0:1);
+  assert.equal(t.receiver.run('diagnosticsSnapshot().receive.recent[0].stallRecoveries'),rtc?0:1);
   assert.equal(t.receiver.run('diagnosticsSnapshot().receive.recent[0].lastStallOrigin'),
-    trigger==='RTC interruption'?null:trigger==='sender stall'?'sender':'receiver');
+    rtc?null:trigger==='sender stall'?'sender':'receiver');
   const requests=t.receiverMessages.filter(x=>typeof x==='string').map(JSON.parse).filter(m=>m.kind==='request-file');
-  assert.equal(requests[1].offset,256*1024);
-  assert.equal(requests[1].prefixSha256,await realSha256Hex(original.slice(0,256*1024)));
+  assert.equal(requests[1].offset,prefix);
+  assert.equal(requests[1].prefixSha256,await realSha256Hex(original.slice(0,prefix)));
   assert.equal(t.senderMessages.filter(x=>x instanceof ArrayBuffer).reduce((n,b)=>n+b.byteLength,0),
     original.size+second.size,'prefix was not sent again');
   assert.equal(t.receiver.run('diagnosticsSnapshot().peers[0].transfer.drainPending'),false);

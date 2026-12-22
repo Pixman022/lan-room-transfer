@@ -211,23 +211,26 @@ window.__rtcSignalHealth=()=>({
   recheckScheduled:signalKeepaliveRecheckTimer!==null
 });
 window.__rtcReceiveEvidence=receiveEvidence;
+window.__rtcReceiveParts=()=>({
+  segments:state.active.chunks.filter(c=>c instanceof Blob).length,
+  frames:state.active.chunks.filter(c=>c instanceof ArrayBuffer).length
+});
 window.__rtcPinReceive=()=>{
   const job=state.active, peer=state.peers.get(job?.peerId);
   if (!job || !peer || !peer.ready) throw Error('no verified active receive');
   pinned={job,peer,channel:peer.channel,ws:state.ws};
   return receiveEvidence();
 };
-// Hold only the second ordinary source batch, allowing actual RTC frames
-// from the first batch to arrive. No fabricated bytes or progress.
-window.__rtcGateSource=name=>{
+// Hold one batch after a real, aligned RTC prefix. No fabricated progress.
+window.__rtcGateSource=(name, offset=ORDINARY_READ_BATCH_BYTES)=>{
   const source=[...state.outbound.values()].flatMap(files=>[...files.values()])
     .find(file=>file.name===name);
-  if (!source || source.size<=ORDINARY_READ_BATCH_BYTES) throw Error('missing test source');
+  if (!source || source.size<=offset || offset%ORDINARY_READ_BATCH_BYTES) throw Error('invalid test offset');
   const slice=source.slice.bind(source);
   let gated=false;
   source.slice=(...args)=>{
     const part=slice(...args);
-    if (!gated && args[0]===ORDINARY_READ_BATCH_BYTES) {
+    if (!gated && args[0]===offset) {
       gated=true;
       const read=part.arrayBuffer.bind(part);
       part.arrayBuffer=async()=>{
@@ -535,24 +538,25 @@ def inject_observation(route, *, boundary=False):
                   (MIDPATH_BOUNDARY_INSTRUMENT if boundary else ""))
 
 
-def stage_gated_receive(a, b, name, payload, extra_files=()):
+def stage_gated_receive(a, b, name, payload, extra_files=(), *, offset=256 * 1024):
     a.locator("#send-files").set_input_files([
         {"name": filename, "mimeType": "application/octet-stream", "buffer": data}
         for filename, data in [(name, payload), *extra_files]
     ])
     a.locator("#sent-files").get_by_text(name, exact=True).wait_for(timeout=8000)
-    a.evaluate("(name) => window.__rtcGateSource(name)", name)
+    a.evaluate("([name, offset]) => window.__rtcGateSource(name, offset)", [name, offset])
     row = b.locator("#incoming-requests .file-row").filter(has_text=name)
     if extra_files:
         b.locator("#incoming-requests").get_by_role(
             "button", name=f"接收全部 ({1 + len(extra_files)})", exact=True).click(timeout=8000)
     else:
         row.get_by_role("button", name="接收", exact=True).click(timeout=8000)
-    a.wait_for_function("() => window.__rtcSourceHeld()", timeout=8000)
-    b.wait_for_function("""() => {
+    timeout = 30000 if offset > 256 * 1024 else 8000
+    a.wait_for_function("() => window.__rtcSourceHeld()", timeout=timeout)
+    b.wait_for_function("""offset => {
         const e=window.__rtcReceiveEvidence();
-        return e.receiving && e.received===256*1024 && e.native && e.verified;
-    }""", timeout=8000)
+        return e.receiving && e.received===offset && e.native && e.verified;
+    }""", arg=offset, timeout=timeout)
     return row, b.evaluate("window.__rtcPinReceive()")
 
 
@@ -609,9 +613,12 @@ def signal_close_attempt(a, b):
     # The old authorization must be revoked, then an ordinary receive resumes
     # only after the same catalog reappears on a newly verified native channel.
     name = "native-verified-resume.bin"
-    payload = b"R" * (1024 * 1024 + 18) + b"?"
+    offset = 9 * 1024 * 1024 + 256 * 1024
+    payload = bytes(range(251)) * 42000 + b"?"
     extra = [(f"native-queued-{i}.bin", bytes([i]) * (32768 * i + 1)) for i in range(1, 5)]
-    row, pinned = stage_gated_receive(a, b, name, payload, extra)
+    row, pinned = stage_gated_receive(a, b, name, payload, extra, offset=offset)
+    parts = b.evaluate("""() => window.__rtcReceiveParts()""")
+    assert parts == {"segments": 9, "frames": 16}, parts
     names = [name, *[filename for filename, _ in extra]]
     assert b.evaluate("names => window.__rtcQueueEvidence(names).remaining", names) == 4
     try:
