@@ -197,7 +197,7 @@ html[data-home-theme="dark"] .toast {background:#3a3a43;border:1px solid rgba(25
   --home-ink:#202126; --home-muted:#62646d; --home-icon:#66686f;
   --home-panel:#faf9f8; --home-control:rgba(255,255,255,.76); --home-border:rgba(255,255,255,.95);
   --home-code-surface:rgba(255,255,255,.5);
-  --home-star:#9898b4; --home-core-ink:#252432;
+  --home-star:#9898b4; --home-core-ink:#3E314D;
   --home-orbit-size:min(96vw,142svh,1720px);
   --home-stage-size:clamp(134px,calc(var(--home-orbit-size)*.175),232px);
   --home-core-size:calc(var(--home-stage-size)*.84);
@@ -755,3 +755,21 @@ body:has(#room-screen:not([hidden])) .site-header:has(#toast:not([hidden])) {
 /* Samewave S3 brand mark: reuse the homepage palette in dark mode. */
 html[data-home-theme="dark"] .orbit-brand-mark .sw-s3-ink {fill:#F8F7FC;}
 html[data-home-theme="dark"] .orbit-brand-mark .sw-s3-peach {fill:#EFA67F;}
+
+/* Homepage headline scale, independent of room headings. */
+.home-intro h1 {
+  font-size:clamp(37px,3.4vw,48px);
+  font-weight:700;
+  line-height:1.14;
+  letter-spacing:-.035em;
+  text-wrap:balance;
+}
+.home-intro p {max-width:610px; margin-top:14px; font-size:17px; line-height:1.58;}
+@media(max-width:760px) {
+  .home-intro {margin-bottom:clamp(27px,4.9svh,43px);}
+  .home-intro h1 {font-size:clamp(30px,8.2vw,34px); line-height:1.17;}
+  .home-intro p {max-width:340px; margin-top:12px; font-size:15px;}
+}
+@media(max-height:690px) {
+  .home-intro {margin-bottom:20px;}
+}
