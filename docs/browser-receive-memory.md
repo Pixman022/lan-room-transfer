@@ -82,3 +82,18 @@ The sender shared two 104,857,619-byte files with distinct names and bytes. The 
 | After B verification, retained median | 544.86 MiB | 455.75 MiB |
 
 Using footer Clear after saving A reduced the median sampled B receive peak by 92.28 MiB (16.7%); individual peak ranges did not overlap in these six trials. Immediately before B, trial medians overlapped, so removing A's link is not a promise of instant or exact RAM return. This is one prior 100 MiB copy and a second manual 100 MiB receive, not Receive All, multiple pending saves, throughput, mobile behavior, or a direct-production measurement. An initial attempt stopped after completing the first Clear arm's application assertions because the optional post-B context-teardown sampler had no complete process snapshot; the final rerun omitted only that non-comparative phase, and the table uses only the final six trials.
+
+## Three-file native Receive All: completed bytes and browser memory
+
+[Exact batch job](https://github.com/Pixman022/lan-room-transfer/actions/runs/51042385732/job/157593536728), harness commit `3f0bc13a96cd18fd82ad137bc880cfd429618ce9`. Linux Chromium 161.0.8219.4, exact #142 runtime `12c34dc14fbea8d5271711358997d54e6ccf7969`. Two fresh native browser trials with one click on Receive All for three distinct 100 MiB + 19 byte deterministic files. The application used its unchanged route policy and retained the original verified native channel, room and signaling socket without interruption. Both endpoints were masked host P2P in trial 1. The receiver used verified reciprocal peer-reflexive routing in trial 2. No Save or Clear action and no context close occurred between the three completions.
+
+| Observation | Trial 1, whole-browser PSS | Trial 2, whole-browser PSS |
+| --- | ---: | ---: |
+| Before click, zero completed | 322.65 MiB | 335.78 MiB |
+| First verified, 104,857,619 bytes completed | 489.84 MiB | 486.75 MiB |
+| Second verified, 209,715,238 bytes completed | 559.95 MiB | 557.33 MiB |
+| Third verified, 314,572,857 bytes completed | 654.84 MiB | 641.06 MiB |
+
+The completed byte count was taken from exact rendered verification milestones; the Linux process-tree PSS snapshot was bracketed shortly afterwards by browser observations (3.6–92.3 ms after milestone events). The next job can already be receiving during first/second OS snapshots: up to 1,687,552 active bytes were observed near those snapshots, and zero around the third. These are points, not peaks or atomic PSS samples. They include the browser process tree for both endpoints, not just receiver payload memory. Both trials showed increasing PSS at successive completion milestones. This is not cross-device throughput, a mobile memory limit, or proof that the exact increase extrapolates to other file sizes or queues.
+
+After each batch, all three actual downloads were independently byte-counted and hashed. Each was exactly 104,857,619 bytes: A `e0e1ff99f70c7dc964a8d31ad9636a1d4a4f568767b768f160f95a37f5e4ba6d`, B `f82904443cb39c915c40f0c438670914df32292a827377588cd933c58d6883dd`, C `b175bdf775969ea1793f6c5dceb9487251ed8b2815c8c1a111c629767b7a357c`. To reproduce, pass `--batch --repeats 2` with the same exact #142 worktree for both positional arguments. No application, default behavior, or deployment changed.
