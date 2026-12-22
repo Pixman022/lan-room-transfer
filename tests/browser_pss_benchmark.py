@@ -1,12 +1,13 @@
 """Opt-in loopback-only whole-Chromium PSS A/B for Samewave ordinary Receive."""
-import argparse, hashlib, json, os, secrets, statistics, subprocess, sys, tempfile, threading, time
+import argparse, hashlib, json, os, secrets, shutil, statistics, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 from urllib.request import build_opener, ProxyHandler
 from playwright.sync_api import sync_playwright
 
 PORT = 18765
 BASE = f"http://127.0.0.1:{PORT}"
-SIZE = 100 * 1024**2 + 19
+GIB = 1024**3
+MIB = 1024**2
 OBS = """
 window.__pssBench = () => ({
   signal: state.ws?.readyState === WebSocket.OPEN,
@@ -88,6 +89,8 @@ def sha(p):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 def run(pw, root, fixture, binary, sample_dir, synthetic):
+    size = fixture.stat().st_size
+    download_timeout = 180000 if size > 100 * MIB + 19 else 90000
     env = {**os.environ, "HOST": "127.0.0.1", "PORT": str(PORT)}
     for v in ("PUBLIC_ORIGIN", "RENDER_EXTERNAL_URL"):
         env.pop(v, None)
@@ -137,7 +140,7 @@ def run(pw, root, fixture, binary, sample_dir, synthetic):
                     pages.append(page)
                 a,b = (pages[0],pages[0]) if synthetic else pages
                 if synthetic:
-                    b.evaluate("x => window.__pssSynthetic(x)",[fixture.name,SIZE,sha(fixture)])
+                    b.evaluate("x => window.__pssSynthetic(x)",[fixture.name,size,sha(fixture)])
                 def evidence():
                     return [p.evaluate("window.__pssBench()") for p in pages]
                 def ready(rows):
@@ -175,25 +178,25 @@ def run(pw, root, fixture, binary, sample_dir, synthetic):
                     phase[0] = "receive"
                     started = time.monotonic()
                     receive.click(timeout=15000)
-                    link.wait_for(state="visible", timeout=90000)
+                    link.wait_for(state="visible", timeout=download_timeout)
                     seconds = time.monotonic() - started
                     phase[0] = "retained"
                     time.sleep(.5)
                     phase[0] = "save"
-                    with b.expect_download(timeout=90000) as download:
+                    with b.expect_download(timeout=download_timeout) as download:
                         link.click(timeout=15000)
                     saved = Path(download.value.path())
-                    assert saved.stat().st_size == SIZE and sha(saved) == sha(fixture)
+                    assert saved.stat().st_size == size and sha(saved) == sha(fixture)
                     assert download.value.suggested_filename == fixture.name
                     assert ready(after := evidence()) and not errors and not b.evaluate("window.__pssFixtureError || null"), (after, errors)
-                    phase[0] = "clear"
+                    phase[0] = "receiverContextTeardown"
                     b.context.close() # Release receiver and its retained download cache.
                     time.sleep(.75)
                 finally:
                     halted.set()
                     thread.join(timeout=20)
                 phases = {}
-                for label in ("before", "receive", "retained", "save", "clear"):
+                for label in ("before", "receive", "retained", "save", "receiverContextTeardown"):
                     values = [x for x in data if x["phase"] == label and x["read"] == x["processes"]]
                     if not values:
                         raise RuntimeError(f"No complete process-tree PSS samples in {label}")
@@ -203,20 +206,55 @@ def run(pw, root, fixture, binary, sample_dir, synthetic):
                       "peakPssMiB":round(max(x["pssKiB"] for x in values)/1024, 2),
                       "observedBlobDiskMiB":round(max((x["blobDiskBytes"] or 0) for x in values)/1024**2, 2)
                     }
-                return {"result":"passed","browser":browser.version,"bytes":SIZE,"sha256":sha(fixture),
+                return {"result":"passed","browser":browser.version,"bytes":size,"sha256":sha(fixture),
                         "scope":"synthetic receive and real Blob/Save, no WebRTC" if synthetic else "whole-browser verified loopback WebRTC and actual Save",
                         "routes":[x["peers"][0]["route"] for x in before],
-                        "seconds":round(seconds,3),"phases":phases}
+                        "clickToSaveReadySeconds":round(seconds,3),"phases":phases}
             finally:
                 browser.close()
     finally:
         serv.terminate()
         serv.wait(timeout=10)
 
+def preflight(stage):
+    env = Path("/proc/meminfo").read_text().splitlines()
+    host = int(next(line.split()[1] for line in env if line.startswith("MemAvailable:"))) * 1024
+    available = [host]
+    cgroups = [line.split(":", 2) for line in Path("/proc/self/cgroup").read_text().splitlines()]
+    for _, controllers, name in cgroups:
+        if controllers and "memory" not in controllers.split(","):
+            continue
+        base = Path("/sys/fs/cgroup/memory" if controllers else "/sys/fs/cgroup")
+        here = base / name.lstrip("/")
+        # A memory ceiling can be set at any ancestor, not just on this process's cgroup.
+        for current in [here, *[x for x in here.parents if x == base or base in x.parents]]:
+            ceiling = current / ("memory.limit_in_bytes" if controllers else "memory.max")
+            used = current / ("memory.usage_in_bytes" if controllers else "memory.current")
+            if ceiling.is_file() and used.is_file():
+                value = ceiling.read_text().strip()
+                if value != "max":
+                    available.append(max(0, int(value) - int(used.read_text())))
+    # A delegated cgroup namespace can expose its root under /sys/fs/cgroup.
+    root_ceiling, root_used = Path("/sys/fs/cgroup/memory.max"), Path("/sys/fs/cgroup/memory.current")
+    if root_ceiling.is_file() and root_used.is_file():
+        value = root_ceiling.read_text().strip()
+        if value != "max":
+            available.append(max(0, int(value) - int(root_used.read_text())))
+    disk = shutil.disk_usage(tempfile.gettempdir()).free
+    effective = min(available)
+    enough = disk >= 4 * GIB and effective >= 3 * GIB
+    print("SAMEWAVE_BROWSER_PSS_PREFLIGHT", json.dumps({
+        "stage": stage, "result": "passed" if enough else "blocked",
+        "freeDiskMiB": disk // MIB, "hostAvailableMemoryMiB": host // MIB,
+        "effectiveAvailableMemoryMiB": effective // MIB,
+        "minimumDiskMiB": 4096, "minimumMemoryMiB": 3072}), flush=True)
+    return enough
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--browser-binary", default=os.environ.get("CHROMIUM_BINARY"))
     parser.add_argument("--synthetic", action="store_true", help="loopback receive-and-save fixture; no native transport")
+    parser.add_argument("--size-mib", type=int, choices=(100, 500), default=100)
     parser.add_argument("--repeats", type=int, default=3, choices=(1,2,3))
     parser.add_argument("baseline",type=Path)
     parser.add_argument("candidate",type=Path)
@@ -226,17 +264,26 @@ def main():
     for _, root, pin in revisions:
         assert subprocess.check_output(["git","rev-parse","HEAD"],cwd=root,text=True).strip()==pin
         assert not subprocess.check_output(["git","status","--porcelain","--untracked-files=no"],cwd=root,text=True)
+    if args.size_mib == 500 and not preflight("before-fixture"):
+        return 2
+    size = args.size_mib * MIB + 19
+    start = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="samewave-pss-") as d, sync_playwright() as p:
-        fixture=Path(d)/"synthetic-100-mib.bin"
+        fixture=Path(d)/f"synthetic-{args.size_mib}-mib.bin"
         with fixture.open("wb") as out:
             # File path upload avoids copying the entire input through Playwright.
             block=b"S"*(1024**2)
-            for i in range(100):
+            for i in range(args.size_mib):
                 out.write(block)
             out.write(b"S"*18 + b"{")
-        assert fixture.stat().st_size == SIZE
+        assert fixture.stat().st_size == size
         for i in range(args.repeats):
+            if args.size_mib == 500 and i and time.monotonic()-start > 145 * i:
+                print("SAMEWAVE_BROWSER_PSS_BLOCKED",json.dumps({"stage":"repeat-time-budget","completedPairs":i}),flush=True)
+                return 2
             for label, root, pin in revisions[::(-1 if i%2 else 1)]:
+                if args.size_mib == 500 and not preflight(f"before-{label}-{i+1}"):
+                    return 2
                 result = run(p, root, fixture, args.browser_binary, d, args.synthetic)
                 print("SAMEWAVE_BROWSER_PSS",json.dumps({"arm":label,"sha":pin,"trial":i+1,**result}),flush=True)
                 if result["result"] == "blocked":

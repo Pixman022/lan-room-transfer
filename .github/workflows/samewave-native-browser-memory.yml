@@ -1,4 +1,4 @@
-name: Samewave native browser memory benchmark
+name: Samewave 500 MiB native browser memory benchmark
 on:
   push:
     branches: [qa/samewave-browser-memory]
@@ -11,7 +11,7 @@ permissions:
 jobs:
   pinned-native-ab:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -28,6 +28,7 @@ jobs:
         shell: bash
         run: |
           export PYTHONDONTWRITEBYTECODE=1
+          export TMPDIR="$RUNNER_TEMP"
           root="$(mktemp -d)"
           cleanup() {
             git worktree remove --force "$root/before" 2>/dev/null || true
@@ -37,4 +38,4 @@ jobs:
           trap cleanup EXIT
           git worktree add --detach "$root/before" a027e758fcbcafb25b1b79a96f28bc2fd3e48bdd
           git worktree add --detach "$root/after" 12c34dc14fbea8d5271711358997d54e6ccf7969
-          python -u tests/browser_pss_benchmark.py "$root/before" "$root/after"
+          python -u tests/browser_pss_benchmark.py --size-mib 500 "$root/before" "$root/after"
