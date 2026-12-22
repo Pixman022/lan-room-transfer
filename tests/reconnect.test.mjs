@@ -4866,6 +4866,68 @@ function fireReceiverDrainTimer(t) {
 const messagesOf=(messages,kind)=>messages.filter(data=>typeof data==='string')
   .map(JSON.parse).filter(msg=>msg.kind===kind);
 
+// A real stall can leave signaling and ICE green but no ordered drain ACK.
+for(const scenario of ['replace','no payload','exhausted','sending','cancel','expired','close error']){
+  test('receiver stall with three unanswered drain requests: '+scenario,async()=>{
+    const t=await linkedFilePeers({realRoutePolicy:true});
+    const peer=t.b;
+    peer.pc.getStats=async()=>goodPathStats();
+    peer.localReadySent=true;peer.readyAt=Date.now();peer.initiator=true;
+    peer.attempt=scenario==='exhausted'?4:1;
+    let closes=0;
+    peer.channel.close=()=>{
+      if(scenario==='close error')throw Error('close failed');
+      closes++;peer.channel.readyState='closing';
+    };
+    peer.channel.send=data=>t.receiverMessages.push(data);
+    if(scenario==='sending')peer.sending.set('outbound',{stream:true});
+    const prefix=scenario==='no payload'?0:256*1024;
+    const jobs=Array.from({length:6},(_,i)=>({
+      peerId:'sender',offerId:'batch',fileId:'f'+i,name:'file'+i,size:i===5?0:1024*1024,
+      status:i?'排队中':'传输中',received:i?0:prefix,resumeEligible:true,
+      chunks:i||!prefix?[]:Array.from({length:16},()=>new ArrayBuffer(16384))
+    }));
+    const job=jobs[0];
+    t.receiver.state.jobs=jobs;t.receiver.state.active=job;
+    t.receiver.state.queue=jobs.slice(1);
+    assert.equal(t.receiver.run('recoverStalledReceive(state.active,state.peers.get("sender"),"receiver")'),true);
+    await flushUntil(()=>peer.receiveDrain?.nonce);
+    const nonce=peer.receiveDrain.nonce, deadlines=jobs.map(j=>j.peerRecoveryUntil);
+    assert.ok(deadlines.every(Boolean));
+    if(scenario==='cancel')t.receiver.run('cancelJob(state.jobs[0])');
+    if(scenario==='expired')job.peerRecoveryUntil=Date.now()-1;
+    for(let i=0;i<3;i++)fireReceiverDrainTimer(t);
+    assert.equal(messagesOf(t.receiverMessages,'file-drain-request').length,3);
+    assert.equal(messagesOf(t.receiverMessages,'request-file').length,0);
+    assert.equal(peer.receiveDrain.failed,true);
+    if(!['replace','no payload'].includes(scenario)){
+      assert.equal(closes,0);
+      assert.ok(jobs.every(j=>!j.recovering && !j.chunks.length));
+      assert.equal(job.status,scenario==='cancel'?'已取消':'失败：旧传输未确认结束，请重新配对');
+      return;
+    }
+    assert.equal(closes,1);
+    assert.equal(peer.ready,false);
+    assert.ok(jobs.every(j=>j.recovering));
+    assert.deepEqual(jobs.map(j=>j.peerRecoveryUntil),deadlines);
+    assert.deepEqual(jobs.map(j=>j.peerRecoveryCount||0),[1,0,0,0,0,0]);
+    const timer=t.receiver.timers.get(peer.connectTimer);
+    t.receiver.timers.delete(peer.connectTimer);timer.cb();
+    await flushUntil(()=>t.receiver.state.peers.get('sender')!==peer);
+    const fresh=t.receiver.state.peers.get('sender');
+    assert.equal(fresh.attempt,2);
+    assert.equal(fresh.verified,false);
+    assert.equal(fresh.ready,false);
+    peer.channel.onmessage({data:JSON.stringify({kind:'file-drain-ack',nonce})});
+    peer.channel.onmessage({data:new ArrayBuffer(16384)});
+    assert.equal(job.received,prefix);
+    assert.equal(t.receiver.state.active,null);
+    assert.deepEqual(jobs.map(j=>j.peerRecoveryUntil),deadlines);
+    assert.equal(messagesOf(t.receiverMessages,'request-file').length,0);
+    assert.equal(t.receiver.savedBlobs.length,0);
+  });
+}
+
 test('drain replay: all three matching ACKs arriving after the deadline stay counted but cannot resume',async()=>{
   const t=await linkedFilePeers({realRoutePolicy:true});
   t.a.pc.getStats=async()=>goodPathStats();
