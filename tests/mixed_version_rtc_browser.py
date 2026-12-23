@@ -7,7 +7,6 @@ from contextlib import contextmanager
 import hashlib
 import json
 import os
-import re
 from pathlib import Path
 import secrets
 import subprocess
@@ -20,7 +19,6 @@ from urllib.request import build_opener, ProxyHandler
 from playwright.sync_api import sync_playwright, TimeoutError as BrowserTimeout
 
 BASE = "http://127.0.0.1:18745"
-ASSETS = "http://127.0.0.1:18746"
 PRODUCTION = "87e3691775e51048bfca2bcc683503fb595f7f80"
 CANDIDATES = {"performance": "6024a54953030d5ce99ee6d15b65a4243207aa5e", "fallback": "817c8494efbcf164b64049ba4de92b24edd1fdc0"}
 
@@ -87,12 +85,40 @@ def exact(root, revision):
                                        cwd=root,text=True)
 
 
+def shared_fixture_server(formal,candidate):
+    # Preserve the real application routes and WebSocket handler. Only this
+    # test-only loopback service selects a worktree's public assets by cookie.
+    sys.path.insert(0,str(formal))
+    import server
+    from aiohttp import web
+    public = (candidate/"public").resolve()
+
+    @web.middleware
+    async def candidate_frontend(request, handler):
+        if request.method == "GET" and request.cookies.get("interop-fixture") == "candidate":
+            if request.path == "/":
+                return web.FileResponse(public/"index.html",headers={"Cache-Control":"no-store"})
+            if request.path.startswith("/static/"):
+                path = (public/request.path.removeprefix("/static/")).resolve()
+                if public in path.parents and path.is_file():
+                    headers = {"Cache-Control":"no-store"}
+                    if path.suffix == ".mjs":
+                        headers["Content-Type"] = "text/javascript"
+                    return web.FileResponse(path,headers=headers)
+        return await handler(request)
+
+    app = server.create_app()
+    app.middlewares.append(candidate_frontend)
+    web.run_app(app,host="127.0.0.1",port=urlsplit(BASE).port)
+
+
 @contextmanager
-def loopback_server(root, url):
-    env = {**os.environ, "HOST":"127.0.0.1", "PORT":str(urlsplit(url).port)}
+def loopback_server(formal,candidate):
+    env = dict(os.environ)
     for name in ("PUBLIC_ORIGIN","RENDER_EXTERNAL_URL"):
         env.pop(name,None)
-    child = subprocess.Popen([sys.executable,"server.py"], cwd=root,env=env,
+    child = subprocess.Popen([sys.executable,str(Path(__file__).resolve()),"--serve",
+                              str(formal),str(candidate)],env=env,
                              stdout=subprocess.DEVNULL,stderr=subprocess.STDOUT)
     try:
         opener = build_opener(ProxyHandler({}))
@@ -100,7 +126,7 @@ def loopback_server(root, url):
             if child.poll() is not None:
                 raise RuntimeError("loopback server stopped during startup")
             try:
-                with opener.open(url+"/health", timeout=.2) as response:
+                with opener.open(BASE+"/health", timeout=.2) as response:
                     assert json.load(response)["ok"] is True
                 break
             except OSError:
@@ -113,28 +139,20 @@ def loopback_server(root, url):
         child.wait(timeout=10)
 
 
-def open_context(browser, root, origin, qa):
+def open_context(browser, root, use_candidate, qa):
     context = browser.new_context(locale="zh-CN", accept_downloads=True)
-    loaded = set()
+    if use_candidate:
+        context.add_cookies([{"name":"interop-fixture","value":"candidate","url":BASE}])
+    loaded = []
     errors = []
-    def fetch_frontend(route):
-        path = urlsplit(route.request.url).path
-        if path != "/" and not path.startswith("/static/"):
-            route.continue_()
-            return
-        response = route.fetch(url=route.request.url.replace(BASE, origin, 1))
-        assert response.ok, (path,response.status)
-        local_path = root/"public"/("index.html" if path == "/" else path.removeprefix("/static/"))
+    def observe_app(route):
+        response = route.fetch()
+        assert response.ok,response.status
         source = response.body()
-        assert source == local_path.read_bytes(), (path,"frontend bytes do not match pinned revision")
-        loaded.add(path)
-        if path == "/static/app.js":
-            route.fulfill(response=response,body=source+b"\n"+OBSERVE.encode())
-        else:
-            route.fulfill(response=response)
-    context.route(re.compile(re.escape(BASE)+r"/static/"),fetch_frontend)
-    if origin != BASE:
-        context.route(re.compile(re.escape(BASE)+r"/(?:\?qa=1)?$"),fetch_frontend)
+        assert source == (root/"public/app.js").read_bytes(), "app.js is not from the pinned revision"
+        loaded.append(True)
+        route.fulfill(response=response,body=source+b"\n"+OBSERVE.encode())
+    context.route(BASE+"/static/app.js",observe_app)
     page = context.new_page()
     page.on("pageerror",lambda exc: errors.append(str(exc)))
     network = []
@@ -144,10 +162,13 @@ def open_context(browser, root, origin, qa):
         socket.on("close",lambda _: network.append({"event":"websocket-close"}))
     page.on("websocket",watch_socket)
     page.on("requestfailed",lambda req: network.append({"event":"requestfailed", "detail":req.failure}))
-    page.goto(BASE + ("/?qa=1" if qa else "/"))
+    page_response = page.goto(BASE + ("/?qa=1" if qa else "/"))
     page.wait_for_function("typeof window.__interopEvidence === 'function'",timeout=15000)
-    assets = {"/static/app.js","/static/stream-protocol.js","/static/stream-receive.js"}
-    assert assets <= loaded and (origin == BASE or "/" in loaded),loaded
+    assert page_response.ok and page_response.body() == (root/"public/index.html").read_bytes()
+    assert loaded == [True],loaded
+    for asset in ("stream-protocol.js","stream-receive.js","checksum.js","route-policy.js"):
+        fetched = context.request.get(BASE+"/static/"+asset)
+        assert fetched.ok and fetched.body() == (root/"public"/asset).read_bytes(),asset
     assert page.evaluate("window.__interopEvidence().qa") is qa
     return context,page,errors,network
 
@@ -283,16 +304,16 @@ def older_qa_stream(a,b,folder):
 
 def main():
     label, before, candidate = sys.argv[1:]
-    before,candidate=Path(before),Path(candidate)
+    before,candidate=Path(before).resolve(),Path(candidate).resolve()
     exact(before,PRODUCTION)
     exact(candidate,CANDIDATES[label])
     assert (before/"server.py").read_bytes() == (candidate/"server.py").read_bytes()
-    with loopback_server(before,BASE),loopback_server(candidate,ASSETS),sync_playwright() as p:
+    with loopback_server(before,candidate),sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         try:
             for legacy_qa,scenario in ((False, normal_mixed),(True,older_qa_stream)):
-                ac,a,ae,an = open_context(browser,before,BASE,legacy_qa)
-                bc,b,be,bn = open_context(browser,candidate,ASSETS,True)
+                ac,a,ae,an = open_context(browser,before,False,legacy_qa)
+                bc,b,be,bn = open_context(browser,candidate,True,True)
                 try:
                     routes = enter_room(a,b,(("formal",ae,an),("candidate",be,bn)))
                     with tempfile.TemporaryDirectory() as d:
@@ -310,4 +331,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["--serve"]:
+        shared_fixture_server(*(Path(value).resolve() for value in sys.argv[2:]))
+    else:
+        main()
