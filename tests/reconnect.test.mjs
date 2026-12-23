@@ -2671,6 +2671,146 @@ test('connected ICE is reported as connected even when stats omit candidate pair
   assert.equal(d.code,'ice-connected');
 });
 
+// Observe every badge assignment synchronously. A final-state snapshot alone
+// misses the false zero published by dropPeer during a forced replacement.
+function captureDeviceCounts(t) {
+  const badge = t.elements.get('device-count');
+  let value = badge.textContent;
+  const writes = [];
+  Object.defineProperty(badge, 'textContent', {
+    get: () => value,
+    set(next) { value = next; writes.push(next); },
+    configurable: true,
+  });
+  return writes;
+}
+
+for (const initiator of [true, false]) {
+  test(`same-generation RTC replacement keeps device visible and unready: ${initiator ? 'timeout offerer' : 'newer offer answerer'}`, async () => {
+    const t = harness();
+    t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
+    const ws = t.FakeWebSocket.sockets[0];
+    await join(t, ws);
+    await t.run(`createPeer("phone","Phone",${initiator},"gen-phone",1)`);
+    const old = t.state.peers.get('phone');
+    if (!initiator) old.pc.ondatachannel({channel: {
+      label:'room-files', ordered:true, readyState:'open', send() {},
+    }});
+    old.channel.readyState = 'open';
+    old.pc.connectionState = 'connected';
+    old.ready = old.verified = old.remoteReady = true;
+    t.run('renderPeers()');
+    assert.equal(t.elements.get('device-count').textContent, '1 台');
+    const catalog = {kind:'file-list', offerId:'offer-rtc', files:[
+      {id:'original', name:'example.txt', size:5},
+      {id:'queued', name:'next.txt', size:4},
+    ]};
+    await t.run(`receiveChannel(state.peers.get("phone"), ${JSON.stringify(JSON.stringify(catalog))})`);
+    t.run(`const oldOffer = state.offers.get("phone:offer-rtc");
+      oldOffer.files.forEach(file => acceptFile(oldOffer, file))`);
+    const job = t.state.active;
+    const writes = captureDeviceCounts(t);
+    if (initiator) {
+      old.ready = false;
+      old.pc.connectionState = 'disconnected';
+      const timer = t.timers.get(old.connectTimer);
+      assert.equal(timer.ms, 15000);
+      t.timers.delete(old.connectTimer);
+      timer.cb();
+      assert.ok(writes.length);
+      await flushUntil(() => ws.sent.some(m => m.type === 'signal' &&
+        m.signal.type === 'offer' && m.signal.attempt === 2));
+    } else {
+      await t.run('handleSignal("phone","gen-phone",{type:"offer",attempt:2,sdp:"new-offer"})');
+      assert.ok(ws.sent.some(m => m.type === 'signal' &&
+        m.signal.type === 'answer' && m.signal.attempt === 2));
+    }
+    assert.ok(writes.length);
+    assert.ok(writes.every(value => value === '1 台'), JSON.stringify(writes));
+
+    const fresh = t.state.peers.get('phone');
+    assert.notEqual(fresh, old);
+    assert.equal(fresh.attempt, 2);
+    assert.equal(old.pc.connectionState, 'closed');
+    assert.equal(old.ready, false);
+    assert.equal(fresh.ready, false);
+    assert.equal(fresh.verified, false);
+    assert.equal(t.run('peerReadinessText(state.peers.get("phone"))'), '正在恢复直连');
+    assert.equal(t.run('receiveRetryGate(state.peers.get("phone"))'), 'waiting');
+    assert.equal(t.state.active, null);
+    assert.equal(job.recovering, true);
+    assert.equal(t.state.jobs[1].recovering, true);
+    assert.equal(t.state.offers.has('phone:offer-rtc'), false);
+    await t.run(`receiveChannel(state.peers.get("phone"), ${JSON.stringify(JSON.stringify(catalog))})`);
+    assert.equal(t.state.offers.has('phone:offer-rtc'), false);
+    assert.equal(t.state.active, null);
+
+    if (!initiator) fresh.pc.ondatachannel({channel: {
+      label:'room-files', ordered:true, readyState:'open', send() {},
+    }});
+    const sent = [];
+    fresh.channel.readyState = 'open';
+    fresh.channel.send = data => sent.push(JSON.parse(data));
+    fresh.pc.connectionState = 'connected';
+    fresh.pc.iceConnectionState = 'connected';
+    await fresh.channel.onopen();
+    assert.equal(fresh.verified, true);
+    assert.equal(fresh.ready, false);
+    assert.equal(t.state.active, null);
+    assert.equal(sent.some(m => m.kind === 'request-file'), false);
+    await t.run('receiveChannel(state.peers.get("phone"), JSON.stringify({kind:"ready"}))');
+    assert.equal(fresh.ready, true);
+    await t.run(`receiveChannel(state.peers.get("phone"), ${JSON.stringify(JSON.stringify(catalog))})`);
+    assert.equal(t.state.active, job);
+    assert.deepEqual(sent.filter(m => m.kind === 'request-file').map(m => m.fileId), ['original']);
+  });
+}
+
+test('same-generation RTC replacement constructor failure removes stale readiness', async () => {
+  const t = harness();
+  t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  await join(t, t.FakeWebSocket.sockets[0]);
+  await t.run('createPeer("phone","Phone",false,"gen-phone",1)');
+  const old = t.state.peers.get('phone');
+  old.ready = old.verified = true;
+  t.run('renderPeers(); RTCPeerConnection = class { constructor() { throw Error("test RTC unavailable"); } }');
+  const writes = captureDeviceCounts(t);
+  await assert.rejects(t.run('createPeer("phone","Phone",false,"gen-phone",2,true)'), /test RTC unavailable/);
+  assert.equal(old.pc.connectionState, 'closed');
+  assert.equal(old.ready, false);
+  assert.equal(t.state.peers.size, 0);
+  assert.deepEqual(writes, ['0 台']);
+  assert.equal(t.run('receiveRetryGate(state.peers.get("phone"))'), 'offline');
+});
+
+test('same-generation RTC replacement does not hide exhaustion or real departure', async () => {
+  const t = harness();
+  t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  await join(t, t.FakeWebSocket.sockets[0]);
+  await t.run('createPeer("phone","Phone",true,"gen-phone",1)');
+  await t.run('createPeer("phone","Phone",true,"gen-phone",PEER_MAX_ATTEMPTS,true)');
+  const peer = t.state.peers.get('phone');
+  const writes = captureDeviceCounts(t);
+  const timer = t.timers.get(peer.connectTimer);
+  t.timers.delete(peer.connectTimer);
+  timer.cb();
+  assert.equal(t.state.peers.get('phone'), peer);
+  assert.equal(t.run('peerReadinessText(state.peers.get("phone"))'), '直连暂不可用');
+  assert.equal(t.run('receiveRetryGate(state.peers.get("phone"))'), 'unavailable');
+  assert.deepEqual(writes, ['1 台']);
+
+  await t.run('handleServer({type:"peer-online",id:"phone",name:"Phone",generation:"new-generation"})');
+  const restarted = t.state.peers.get('phone');
+  assert.equal(restarted.generation, 'new-generation');
+  assert.equal(restarted.ready, false);
+  assert.equal(peer.pc.connectionState, 'closed');
+  await t.run('handleServer({type:"peer-offline",id:"phone",generation:"gen-phone"})');
+  assert.equal(t.state.peers.get('phone'), restarted);
+  await t.run('handleServer({type:"peer-offline",id:"phone",generation:"new-generation"})');
+  assert.equal(t.state.peers.size, 0);
+  assert.equal(t.elements.get('device-count').textContent, '0 台');
+});
+
 test('connected DataChannel without reciprocal ready reports pending handshake, never renegotiates ICE', async () => {
   const t=harness({debug:true});
   t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');

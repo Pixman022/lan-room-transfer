@@ -1571,7 +1571,7 @@ async function handleServer(msg) {
   }
 }
 
-function dropPeer(id, generation) {
+function dropPeer(id, generation, {render = true} = {}) {
   const peer = state.peers.get(id);
   if (!peer || (generation && peer.generation !== generation)) return false;
   tracePeer(peer, 'peer.dropped');
@@ -1584,7 +1584,7 @@ function dropPeer(id, generation) {
   state.peers.delete(id);
   peer.pc.close();
   discardPeerOffers(id);
-  renderPeers(); renderRoomFiles();
+  if (render) { renderPeers(); renderRoomFiles(); }
   return true;
 }
 // Keep only bounded, redacted per-attempt outcomes. Browser IPs, SDP,
@@ -1725,13 +1725,22 @@ async function createPeer(id, name, initiator, generation, attempt = initiator ?
     : [];
   // Retain the last fixed-code path failure across attempts of this same
   // peer generation, even if a once-ready connection has been replaced.
-  const lastFailedPath = previous?.generation === generation ? previous.lastFailedPath ?? null : null;
-  if (previous) dropPeer(id, previous.generation);
-  const pc = new RTCPeerConnection({ iceServers: [], iceTransportPolicy: 'all' });
+  const replacing = previous?.generation === generation;
+  const lastFailedPath = replacing ? previous.lastFailedPath ?? null : null;
+  if (previous) dropPeer(id, previous.generation, {render: !replacing});
+  let pc;
+  try {
+    pc = new RTCPeerConnection({ iceServers: [], iceTransportPolicy: 'all' });
+  } catch (error) {
+    // The old path has already been revoked. Do not leave a stale ready row.
+    if (replacing) { renderPeers(); renderRoomFiles(); }
+    throw error;
+  }
   const peer = { id, name, generation, initiator, attempt, retryRequests: 0,
     pc, channel: null, verified: false, remoteReady: false, remoteHostPairVerified: false, localReadySent: false,
     readyRetryAttempts: 0, readyRetriesSent: 0, readyEchoesSent: 0, readyEchoAnswered: false,
-    ready: false, reason: '正在建立连接', candidates: [], sending: new Map(), syncedOffers: new Set(),
+    ready: false, reason: replacing ? '正在重新协商直连' : '正在建立连接',
+    candidates: [], sending: new Map(), syncedOffers: new Set(),
     catalogRequested: false, catalogReplayDone: false,
     catalogRefreshSeq: 0, lastCatalogRefreshSeq: 0, recoveryCheckInFlight: false,
     routeInfo: null, lastFailedPath,
@@ -1742,6 +1751,9 @@ async function createPeer(id, name, initiator, generation, attempt = initiator ?
     startedAt: Date.now(), firstAttemptStartedAt, readyAt: null, connectTimer: null,
     attemptHistory, retryTrigger: null, exhaustedAt: null };
   state.peers.set(id, peer);
+  // Publish the replacement, not a false offline transition in the same generation.
+  // Its new connection is unverified; normal verification still gates file actions.
+  if (replacing) { renderPeers(); renderRoomFiles(); }
   tracePeer(peer, 'peer.created', { force, previousAttempt: previous?.attempt });
   pc.onsignalingstatechange = () => tracePeer(peer, 'webrtc.signalingstatechange');
   pc.onicegatheringstatechange = () => tracePeer(peer, 'webrtc.icegatheringstatechange');
