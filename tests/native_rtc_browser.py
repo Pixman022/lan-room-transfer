@@ -172,7 +172,8 @@ window.__rtcStreamResumeEvidence=name=>{
     newSocket:state.ws!==p.ws,newPeer:peer!==p.peer,newChannel:peer?.channel!==p.channel,
     verified:!!peer?.ready&&!!peer.verified,native:peer?.channel instanceof RTCDataChannel,
     resumedBytes:job?.resumedBytes,resumeCount:job?.resumeCount,saved:job?.streamSaved,
-    recovering:job?.recovering,phase:p.s.receiver.phase};
+    recovering:job?.recovering,phase:p.s.receiver.phase,
+    senderReportedScanBytes:p.s.prefixScannedBytes,prefixExtensionMs:p.s.prefixExtensionMs};
 };
 window.__rtcSeedDestination=async()=>{
   const root=await navigator.storage.getDirectory();
@@ -291,6 +292,7 @@ window.__rtcReleaseSource=()=>{
 };
 window.__rtcCloseSignal=()=>state.ws.close();
 window.__rtcBatchReport=()=>diagnosticsSnapshot().receive;
+window.__rtcTransferReport=()=>diagnosticsSnapshot();
 window.__rtcDrainSnapshot=()=>diagnosticsSnapshot().peers[0].transfer;
 window.__rtcClosedTransfers=()=>diagnosticsSnapshot().closedTransferHistory;
 window.__rtcObserveBatch=names=>{
@@ -1061,42 +1063,54 @@ def stream_resume_attempt(a, b):
     # Use native RTC, actual signaling reconnect and one authorized OPFS
     # transaction. No prefix reread or Blob retention on the receiver.
     name = "native-stream-resume.bin"
-    offset = 4 * 1024 * 1024
-    payload = bytes(range(251)) * 28000 + b"!"
-    a.locator("#send-files").set_input_files(
-        [{"name":name,"mimeType":"application/octet-stream","buffer":payload}])
-    a.locator("#sent-files").get_by_text(name, exact=True).wait_for(timeout=8000)
-    a.evaluate("([name,offset])=>window.__rtcGateSource(name,offset)", [name,offset])
-    b.evaluate("window.__rtcPickerFixture()")
-    b.evaluate("window.__rtcSeedDestination()")
-    row = b.locator("#incoming-requests .file-row").filter(has_text=name)
-    row.wait_for(timeout=15000)
-    detect = row.get_by_role("button", name="检测流式支持", exact=True)
-    if detect.count(): detect.click(timeout=8000)
-    row.get_by_role("button", name="接收并保存（测试）", exact=True).click()
-    a.wait_for_function("() => window.__rtcSourceHeld()", timeout=30000)
-    b.wait_for_function("offset => window.__rtcReceiveEvidence().received===offset",arg=offset,timeout=30000)
-    b.evaluate("window.__rtcPinStream()")
-    original = b.evaluate("name=>window.__rtcSaved(name)",name)
-    assert original["digest"]==hashlib.sha256(b"prior committed contents").hexdigest(),original
-    try:
-        b.evaluate("window.__rtcCloseSignal()")
-        b.wait_for_function("""name => {
-          const e=window.__rtcStreamResumeEvidence(name);
-          return e.recovering && e.phase==='paused';
-        }""",arg=name,timeout=8000)
-    finally:
-        a.evaluate("window.__rtcReleaseSource()")
-    row.locator(".transfer-status.saved").filter(has_text="已保存").wait_for(timeout=100000)
-    result = b.evaluate("name=>window.__rtcSaved(name)",name)
-    evidence = b.evaluate("name=>window.__rtcStreamResumeEvidence(name)",name)
-    assert all(evidence[k] for k in ("sameJob","sameWriter","newSocket","newPeer","newChannel","verified","native","saved")),evidence
-    assert evidence["resumedBytes"]==offset and evidence["resumeCount"]==1,evidence
-    assert result["bytes"]==len(payload) and result["digest"]==hashlib.sha256(payload).hexdigest(),result
-    assert result["metrics"]["peakPendingBytes"]<=512*1024 and result["chunks"]==0 and result["url"] is None,result
-    b.evaluate("window.__rtcRemove()")
-    print("STREAM_RESUME_NATIVE",json.dumps({"evidence":evidence,"result":result}),flush=True)
-    return "passed"
+    offset = 64 * 1024 * 1024
+    block = bytes(range(256)) * 4096
+    expected = hashlib.sha256()
+    with tempfile.TemporaryDirectory(prefix="samewave-native-resume-") as directory:
+        fixture = Path(directory) / name
+        with fixture.open("wb") as output:
+            for i in range(67):
+                piece = bytes([i]) + block[1:]
+                output.write(piece)
+                expected.update(piece)
+            tail = b"stream-tail-fixture"
+            output.write(tail)
+            expected.update(tail)
+        size = fixture.stat().st_size
+        a.locator("#send-files").set_input_files(str(fixture))
+        a.locator("#sent-files").get_by_text(name, exact=True).wait_for(timeout=8000)
+        a.evaluate("([name,offset])=>window.__rtcGateSource(name,offset)", [name,offset])
+        b.evaluate("window.__rtcPickerFixture()")
+        b.evaluate("window.__rtcSeedDestination()")
+        row = b.locator("#incoming-requests .file-row").filter(has_text=name)
+        row.wait_for(timeout=15000)
+        detect = row.get_by_role("button", name="检测流式支持", exact=True)
+        if detect.count(): detect.click(timeout=8000)
+        row.get_by_role("button", name="接收并保存（测试）", exact=True).click()
+        a.wait_for_function("() => window.__rtcSourceHeld()", timeout=60000)
+        b.wait_for_function("offset => window.__rtcReceiveEvidence().received===offset",arg=offset,timeout=60000)
+        b.evaluate("window.__rtcPinStream()")
+        original = b.evaluate("name=>window.__rtcSaved(name)",name)
+        assert original["digest"]==hashlib.sha256(b"prior committed contents").hexdigest(),original
+        try:
+            b.evaluate("window.__rtcCloseSignal()")
+            b.wait_for_function("""name => {
+              const e=window.__rtcStreamResumeEvidence(name);
+              return e.recovering && e.phase==='paused';
+            }""",arg=name,timeout=8000)
+        finally:
+            a.evaluate("window.__rtcReleaseSource()")
+        row.locator(".transfer-status.saved").filter(has_text="已保存").wait_for(timeout=100000)
+        result = b.evaluate("name=>window.__rtcSaved(name)",name)
+        evidence = b.evaluate("name=>window.__rtcStreamResumeEvidence(name)",name)
+        assert all(evidence[k] for k in ("sameJob","sameWriter","newSocket","newPeer","newChannel","verified","native","saved")),evidence
+        assert evidence["resumedBytes"]==offset and evidence["resumeCount"]==1,evidence
+        assert result["bytes"]==size and result["digest"]==expected.hexdigest(),result
+        assert 16*1024*1024 <= evidence["senderReportedScanBytes"] < offset,evidence
+        assert result["metrics"]["peakPendingBytes"]<=512*1024 and result["chunks"]==0 and result["url"] is None,result
+        b.evaluate("window.__rtcRemove()")
+        print("STREAM_RESUME_NATIVE",json.dumps({"evidence":evidence,"result":result}),flush=True)
+        return "passed"
 
 
 def large_stream_attempt(a, b):
@@ -1153,6 +1167,15 @@ def large_stream_attempt(a, b):
                     "peakPending": saved["metrics"]["peakPendingBytes"],
                     "readback": True, **counters,
                 }), flush=True)
+            except Exception:
+                for label, page in (("sender", a), ("receiver", b)):
+                    try:
+                        print("LARGE_NATIVE_STREAM_FAILURE", size_mib, label,
+                              json.dumps(page.evaluate("window.__rtcTransferReport()")), flush=True)
+                    except Exception as diagnostic_error:
+                        print("LARGE_NATIVE_STREAM_DIAGNOSTICS_UNAVAILABLE", label,
+                              type(diagnostic_error).__name__, flush=True)
+                raise
             finally:
                 b.evaluate("window.__rtcRemove()")
                 fixture.unlink()
