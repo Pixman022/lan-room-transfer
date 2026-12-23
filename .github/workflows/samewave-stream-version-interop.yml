@@ -1,0 +1,52 @@
+name: Samewave mixed-version native interoperability
+on:
+  push:
+    branches: [qa/samewave-stream-version-interop]
+    paths:
+      - .github/workflows/samewave-stream-version-interop.yml
+      - tests/mixed_version_rtc_browser.py
+permissions:
+  contents: read
+jobs:
+  mixed-version:
+    name: Native exact versions (formal and ${{ matrix.label }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: performance
+            revision: 6024a54953030d5ce99ee6d15b65a4243207aa5e
+          - label: fallback
+            revision: 817c8494efbcf164b64049ba4de92b24edd1fdc0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install loopback server and Chromium
+        run: |
+          python -m pip install -r requirements.txt "playwright>=1.55,<2"
+          python -m playwright install --with-deps chromium
+      - name: Verify actual mixed-version receives and disk write
+        shell: bash
+        env:
+          LABEL: ${{ matrix.label }}
+          BEFORE: 87e3691775e51048bfca2bcc683503fb595f7f80
+          AFTER: ${{ matrix.revision }}
+        run: |
+          export PYTHONDONTWRITEBYTECODE=1
+          root="$(mktemp -d)"
+          cleanup() {
+            git worktree remove --force "$root/before" 2>/dev/null || true
+            git worktree remove --force "$root/after" 2>/dev/null || true
+            rmdir "$root" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          git worktree add --detach "$root/before" "$BEFORE"
+          git worktree add --detach "$root/after" "$AFTER"
+          python -u tests/mixed_version_rtc_browser.py "$LABEL" "$root/before" "$root/after"

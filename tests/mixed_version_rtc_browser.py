@@ -1,0 +1,287 @@
+"""Verify two exact Samewave frontends on one real loopback RTC room.
+
+Only app observation and the QA picker are added by the harness. Signaling,
+native RTC, route checks, ordinary Receive, and stream writes are not mocked.
+"""
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit
+from urllib.request import build_opener, ProxyHandler
+
+from playwright.sync_api import sync_playwright, TimeoutError as BrowserTimeout
+
+BASE = "http://127.0.0.1:18745"
+ASSETS = "http://127.0.0.1:18746"
+PRODUCTION = "87e3691775e51048bfca2bcc683503fb595f7f80"
+CANDIDATES = {"performance": "6024a54953030d5ce99ee6d15b65a4243207aa5e", "fallback": "817c8494efbcf164b64049ba4de92b24edd1fdc0"}
+
+OBSERVE = """
+window.__interopEvidence = () => {
+  const [peer] = [...state.peers.values()];
+  return {
+    qa: QA_MODE,
+    signal: state.ws?.readyState === WebSocket.OPEN,
+    peerCount: state.peers.size,
+    ready: !!(peer?.ready && peer.verified && peer.remoteReady &&
+      peer.channel?.readyState === 'open' && peer.channel.ordered &&
+      peer.pc instanceof RTCPeerConnection && peer.channel instanceof RTCDataChannel),
+    route: peer?.routeInfo?.code,
+    receiveStream: peer?.streamReceiveVersion || 0,
+    receiveResume: peer?.streamResumeVersion || 0,
+    jobs: state.jobs.map(j => ({name:j.name,stream:!!j.streamMode,size:j.size,
+      received:j.received,saved:!!j.streamSaved,hasDownload:!!j.url})),
+  };
+};
+window.__interopPin = () => {
+  const [peer] = [...state.peers.values()];
+  if (!window.__interopEvidence().ready) throw Error('cannot pin unverified channel');
+  const channel = peer.channel, socket = state.ws, code = state.code, messages = [];
+  channel.addEventListener('message', event => {
+    if (typeof event.data !== 'string') return;
+    const data = JSON.parse(event.data);
+    if (data.kind?.startsWith('stream-') || data.kind === 'request-file') {
+      messages.push({kind:data.kind,version:data.version,resumeVersion:data.resumeVersion,offset:data.offset});
+    }
+  });
+  window.__interopOnOriginal = () => ({messages, same:
+    state.code === code && state.ws === socket && state.peers.get(peer.id) === peer &&
+    peer.channel === channel && window.__interopEvidence().ready});
+};
+window.__interopPicker = async allow => {
+  const root = await navigator.storage.getDirectory();
+  const handle = allow ? await root.getFileHandle('mixed-version-fixture.bin',{create:true}) : null;
+  let calls = 0;
+  window.showSaveFilePicker = async () => {
+    calls++;
+    if (!handle) throw Error('unexpected streaming picker call');
+    return handle;
+  };
+  window.__interopPickerCalls = () => calls;
+  window.__interopRead = async () => {
+    const file = await handle.getFile();
+    const bytes = await file.arrayBuffer();
+    return {size:file.size, sha256:Array.from(
+      new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),
+      n=>n.toString(16).padStart(2,'0')).join('')};
+  };
+};
+"""
+
+
+def exact(root, revision):
+    assert subprocess.check_output(["git","rev-parse","HEAD"], cwd=root, text=True).strip() == revision
+    assert not subprocess.check_output(["git","status","--porcelain","--untracked-files=no"],
+                                       cwd=root,text=True)
+
+
+@contextmanager
+def loopback_server(root, url):
+    env = {**os.environ, "HOST":"127.0.0.1", "PORT":str(urlsplit(url).port)}
+    for name in ("PUBLIC_ORIGIN","RENDER_EXTERNAL_URL"):
+        env.pop(name,None)
+    child = subprocess.Popen([sys.executable,"server.py"], cwd=root,env=env,
+                             stdout=subprocess.DEVNULL,stderr=subprocess.STDOUT)
+    try:
+        opener = build_opener(ProxyHandler({}))
+        for _ in range(100):
+            if child.poll() is not None:
+                raise RuntimeError("loopback server stopped during startup")
+            try:
+                with opener.open(url+"/health", timeout=.2) as response:
+                    assert json.load(response)["ok"] is True
+                break
+            except OSError:
+                time.sleep(.05)
+        else:
+            raise RuntimeError("loopback server not ready")
+        yield
+    finally:
+        child.terminate()
+        child.wait(timeout=10)
+
+
+def open_context(browser, root, origin, qa):
+    context = browser.new_context(locale="zh-CN", accept_downloads=True)
+    loaded = set()
+    errors = []
+    def fetch_frontend(route):
+        path = urlsplit(route.request.url).path
+        if path != "/" and not path.startswith("/static/"):
+            route.continue_()
+            return
+        response = route.fetch(url=route.request.url.replace(BASE, origin, 1))
+        assert response.ok, (path,response.status)
+        local_path = root/"public"/("index.html" if path == "/" else path.removeprefix("/static/"))
+        source = response.body()
+        assert source == local_path.read_bytes(), (path,"frontend bytes do not match pinned revision")
+        loaded.add(path)
+        if path == "/static/app.js":
+            route.fulfill(response=response,body=source+b"\n"+OBSERVE.encode())
+        else:
+            route.fulfill(response=response)
+    context.route(BASE+"/**",fetch_frontend)
+    page = context.new_page()
+    page.on("pageerror",lambda exc: errors.append(str(exc)))
+    page.goto(BASE + ("/?qa=1" if qa else "/"))
+    page.wait_for_function("typeof window.__interopEvidence === 'function'",timeout=15000)
+    assert {"/","/static/app.js","/static/stream-protocol.js","/static/stream-receive.js"} <= loaded, loaded
+    assert page.evaluate("window.__interopEvidence().qa") is qa
+    return context,page,errors
+
+
+def evidence(page):
+    return page.evaluate("window.__interopEvidence()")
+
+
+def original(page):
+    row = page.evaluate("window.__interopOnOriginal()")
+    assert row["same"], row
+    return row["messages"]
+
+
+def enter_room(a,b):
+    code = "MIX"+secrets.token_hex(5).upper()
+    for page in (a,b):
+        page.locator("#room-code-input").fill(code)
+        page.locator("#enter-room").click()
+        page.locator("#room-screen").wait_for(state="visible",timeout=15000)
+    for page in (a,b):
+        try:
+            page.wait_for_function("""(() => {const s=window.__interopEvidence();
+              return s.signal && s.peerCount===1 && s.ready;})()""", timeout=50000)
+        except BrowserTimeout:
+            print("MIXED_RTC_ROUTE_BLOCKED",json.dumps([evidence(a),evidence(b)]),flush=True)
+            raise
+        page.evaluate("window.__interopPin()")
+    routes = [evidence(p)["route"] for p in (a,b)]
+    assert all(routes), routes
+    return routes
+
+
+def row_for(page, name):
+    rows = page.locator("#incoming-requests .file-row")
+    return rows.filter(has=page.get_by_text(name, exact=True))
+
+
+def ordinary_save(page, fixture):
+    row = row_for(page,fixture.name)
+    row.get_by_role("button",name="接收",exact=True).click(timeout=15000)
+    link = row.locator("a.download-link")
+    link.wait_for(state="visible",timeout=45000)
+    with page.expect_download(timeout=45000) as event:
+        link.click(timeout=15000)
+    assert event.value.suggested_filename == fixture.name
+    source_bytes = fixture.read_bytes()
+    downloaded = Path(event.value.path()).read_bytes()
+    digest = hashlib.sha256(downloaded).hexdigest()
+    assert len(downloaded) == len(source_bytes) and digest == hashlib.sha256(source_bytes).hexdigest()
+    job = [j for j in evidence(page)["jobs"] if j["name"] == fixture.name]
+    assert len(job) == 1 and job[0]["hasDownload"] and not job[0]["stream"] and not job[0]["saved"],job
+    return {"bytes":len(downloaded),"sha256":digest}
+
+
+def assert_no_stream_entry(row):
+    for label in ("接收并保存（测试）","重新选择保存位置"):
+        assert row.get_by_role("button",name=label,exact=True).count() == 0
+
+
+def normal_mixed(a,b,folder):
+    # The candidate can probe, but stable defaults must neither answer nor
+    # enable stream receive without explicit QA mode on the stable sender.
+    b.evaluate("window.__interopPicker(false)")
+    stable_file, qa_file = folder/"from-formal.bin",folder/"from-qa.bin"
+    for f, value in ((stable_file,b"P"),(qa_file,b"Q")):
+        f.write_bytes(value*(1024*1024)+f.name.encode())
+    a.locator("#send-files").set_input_files(str(stable_file))
+    candidate_row = row_for(b,stable_file.name)
+    candidate_row.get_by_role("button",name="检测流式支持",exact=True).click(timeout=15000)
+    a.wait_for_function("""window.__interopOnOriginal().messages.some(x=>x.kind==='stream-hello')""")
+    a.locator("#qa-panel").wait_for(state="hidden")
+    assert_no_stream_entry(candidate_row)
+    assert evidence(a)["jobs"] == evidence(b)["jobs"] == []
+    b.locator("#send-files").set_input_files(str(qa_file))
+    stable_row = row_for(a,qa_file.name)
+    stable_row.get_by_role("button",name="接收",exact=True).wait_for(timeout=15000)
+    assert_no_stream_entry(stable_row)
+    assert stable_row.get_by_role("button",name="检测流式支持",exact=True).count() == 0
+    assert evidence(a)["jobs"] == evidence(b)["jobs"] == []
+    assert [m["kind"] for m in original(a)] == ["stream-hello"]
+    assert original(b) == []
+    checks = {"formalToQa":ordinary_save(b,stable_file),"qaToFormal":ordinary_save(a,qa_file)}
+    assert evidence(b)["receiveStream"] == 0 and evidence(b)["receiveResume"] == 0
+    assert b.evaluate("window.__interopPickerCalls()") == 0
+    assert [m["kind"] for m in original(a)] == ["stream-hello","request-file"]
+    assert [m["kind"] for m in original(b)] == ["request-file"]
+    return checks
+
+
+def older_qa_stream(a,b,folder):
+    # QA mode on the installed stable asset supports base streaming, but
+    # must not be mistaken for stream resume support by the newer receiver.
+    b.evaluate("window.__interopPicker(true)")
+    fixture = folder/"older-qa-stream.bin"
+    fixture.write_bytes(b"L"*(1024*1024)+b"last")
+    a.locator("#send-files").set_input_files(str(fixture))
+    row = row_for(b,fixture.name)
+    row.get_by_role("button",name="检测流式支持",exact=True).click(timeout=15000)
+    stream = row.get_by_role("button",name="接收并保存（测试）",exact=True)
+    stream.wait_for(timeout=15000)
+    status = evidence(b)
+    assert status["receiveStream"] == 1 and status["receiveResume"] == 0 and status["jobs"] == [],status
+    cap = [m for m in original(b) if m["kind"] == "stream-capability"]
+    assert len(cap) == 1 and cap[0]["version"] == 1 and "resumeVersion" not in cap[0], cap
+    stream.click(timeout=15000)
+    row.locator(".transfer-status.saved").wait_for(timeout=45000)
+    file = b.evaluate("window.__interopRead()")
+    source = fixture.read_bytes()
+    assert file["size"] == len(source) and file["sha256"] == hashlib.sha256(source).hexdigest()
+    status = evidence(b)["jobs"]
+    assert status == [{"name":fixture.name,"stream":True,"size":len(source),
+                       "received":len(source),"saved":True,"hasDownload":False}],status
+    assert b.evaluate("window.__interopPickerCalls()") == 1
+    controls = original(a)
+    assert not any(m["kind"] == "request-file" for m in controls),controls
+    requests = [m for m in controls if m["kind"] == "stream-request"]
+    assert len(requests) == 1 and "resumeVersion" not in requests[0] and "offset" not in requests[0],requests
+    original(b)
+    return {**file,"negotiatedStreamVersion":1,"negotiatedResumeVersion":0}
+
+
+def main():
+    label, before, candidate = sys.argv[1:]
+    before,candidate=Path(before),Path(candidate)
+    exact(before,PRODUCTION)
+    exact(candidate,CANDIDATES[label])
+    assert (before/"server.py").read_bytes() == (candidate/"server.py").read_bytes()
+    with loopback_server(before,BASE),loopback_server(candidate,ASSETS),sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            for legacy_qa,scenario in ((False, normal_mixed),(True,older_qa_stream)):
+                ac,a,ae = open_context(browser,before,BASE,legacy_qa)
+                bc,b,be = open_context(browser,candidate,ASSETS,True)
+                try:
+                    routes = enter_room(a,b)
+                    with tempfile.TemporaryDirectory() as d:
+                        result = scenario(a,b,Path(d))
+                    assert not ae and not be,(ae,be)
+                    print("SAMEWAVE_MIXED_VERSION_NATIVE",json.dumps({
+                        "result":"passed","scenario":scenario.__name__,"formal":PRODUCTION,
+                        "candidate":CANDIDATES[label],"browser":browser.version,"routes":routes,
+                        "ordinaryBrowserDownloadsOrOpfsReadback":result}),flush=True)
+                finally:
+                    bc.close()
+                    ac.close()
+        finally:
+            browser.close()
+
+
+if __name__ == "__main__":
+    main()
