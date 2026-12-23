@@ -62,9 +62,25 @@ const signalHealth = { sent: 0, acksReceived: 0, timeouts: 0, disconnects: 0, re
 const signalHistory = [];
 // Keep completed connection summaries, not old peers, file metadata or bytes.
 const closedTransferHistory = [];
+function streamSendSnapshot(peer) {
+  const token = [...(peer.sending?.values() || [])].find(t => t.stream?.window);
+  if (!token) return peer.lastStreamSend || null;
+  const stream = token.stream, window = stream.window;
+  return {
+    phase:stream.phase, sentBytes:window.sent, acknowledgedBytes:window.written,
+    outstandingBytes:window.sent-window.written, creditBytes:window.credit,
+    bufferedBytes:Math.max(0,Number(token.channel?.bufferedAmount)||0),
+    sourceReadBytes:stream.sourceReadBytes, maxReadBytes:stream.maxReadBytes,
+    capacityWaits:stream.capacityWaits, lastWaitKind:stream.lastWaitKind,
+    maxCapacityWaitMs:Math.max(stream.maxCapacityWaitMs,
+      stream.waitStartedAt === null ? 0 : Math.max(0,Math.round(performance.now()-stream.waitStartedAt))),
+    failureCode:stream.failureCode,
+  };
+}
 function rememberClosedTransfer(peer, cause) {
   const events = peer.transferEvents || {};
-  if (!Object.keys(events).some(key => ['request-file:sent','request-file:received',
+  const streamSend = streamSendSnapshot(peer);
+  if (!streamSend && !Object.keys(events).some(key => ['stream-request:sent','stream-request:received','request-file:sent','request-file:received',
     'file-start:sent','file-start:received','file-end:sent','end-verified',
     'sender-failed','route-check-retried','route-check-failed','binary-ignored'].includes(key))) return;
   closedTransferHistory.push({
@@ -81,6 +97,8 @@ function rememberClosedTransfer(peer, cause) {
     pathRechecksFailed: events['route-check-failed'] || 0,
     lastFailedPath: peer.lastFailedPath || null,
     binaryIgnored: events['binary-ignored'] || 0,
+    ...(streamSend ? {streamSend} : {}),
+    ...(events['stream-stall-reconnect'] ? {streamStallReconnects:events['stream-stall-reconnect']} : {}),
     ...(events['drain-reconnect'] ? {
       drainReconnects: events['drain-reconnect'],
       drainRequestsSent: events['file-drain-request:sent'] || 0,
@@ -2545,6 +2563,13 @@ function handleBinary(peer, data) {
 // During a transfer, a browser can briefly omit its selected ICE pair from
 // getStats(). Pause all file bytes and re-check, but NEVER retry an explicit
 // unsafe-route verdict or use a previous approval as permission to continue.
+class StreamCapacityTimeout extends Error {
+  constructor(kind) {
+    super(kind === 'buffer' ? '等待网络缓冲区超时' :
+      kind === 'credit-and-buffer' ? '等待接收端写入额度超时（网络缓冲区亦满）' : '等待接收端写入额度超时');
+    this.kind = kind;
+  }
+}
 class TransferPathCheckError extends Error {
   constructor(phase, code, settling) {
     super(`${phase}路径检查失败（${code}）`);
@@ -2683,7 +2708,9 @@ async function startSendingFile(peer, request) {
     this.cancelled = true;
     this.stream?.wake?.();
   }, channel, resumeAttempt,
-    stream: stream ? { ...scope, window: createStreamSendWindow(file.size,offsetStart), wake:null } : null };
+    stream: stream ? { ...scope, window: createStreamSendWindow(file.size,offsetStart), wake:null,
+      phase:'path-check', payloadSent:false, sourceReadBytes:0, maxReadBytes:0, capacityWaits:0,
+      lastWaitKind:null, maxCapacityWaitMs:0, waitStartedAt:null, failureCode:null } : null };
   peer.sending.set(request.fileId, token);
   const isCurrentSend = () => !token.cancelled && state.peers.get(peer.id) === peer &&
     peer.ready && peer.channel === channel && channel?.readyState === 'open' &&
@@ -2693,28 +2720,55 @@ async function startSendingFile(peer, request) {
   // Wake on actual completed-write credit or low network buffer. Keep the
   // bounded poll fallback for a missed event, channel change or deadline.
   async function waitForStreamCapacity(bytes) {
-    const started = Date.now();
-    let waited = false;
-    while (!token.cancelled && (token.stream.window.credit < bytes ||
-        channel.bufferedAmount + bytes + STREAM_HEADER_BYTES > STREAM_WINDOW_BYTES)) {
-      if (!isCurrentSend()) throw Error('设备直连状态已改变，已停止发送');
-      if (Date.now() - started >= TRANSFER_IDLE_MS) throw Error('等待接收端写入额度超时');
-      waited = true;
-      await new Promise(resolve => {
-        const wake = () => {
-          clearTimeout(timer);
-          channel.removeEventListener?.('bufferedamountlow', wake);
-          if (token.stream.wake === wake) token.stream.wake = null;
-          resolve();
-        };
-        const timer = setTimeout(wake, 45);
-        token.stream.wake = wake;
-        if (typeof channel.removeEventListener === 'function')
-          channel.addEventListener?.('bufferedamountlow', wake);
-      });
+    const tx = token.stream;
+    let waited = false, startedWall = null;
+    try {
+      while (!token.cancelled && (tx.window.credit < bytes ||
+          channel.bufferedAmount + bytes + STREAM_HEADER_BYTES > STREAM_WINDOW_BYTES)) {
+        if (!isCurrentSend()) throw Error('设备直连状态已改变，已停止发送');
+        const creditBlocked = tx.window.credit < bytes;
+        const bufferBlocked = channel.bufferedAmount + bytes + STREAM_HEADER_BYTES > STREAM_WINDOW_BYTES;
+        tx.lastWaitKind = creditBlocked && bufferBlocked ? 'credit-and-buffer' : creditBlocked ? 'credit' : 'buffer';
+        if (!waited) {
+          waited = true;
+          tx.phase = 'capacity-wait';
+          tx.capacityWaits += 1;
+          tx.waitStartedAt = performance.now();
+          startedWall = Date.now();
+        }
+        // Preserve the wall-clock bound after device sleep; the monotonic
+        // clock also prevents a backwards wall-clock adjustment extending it.
+        if (performance.now() - tx.waitStartedAt >= TRANSFER_IDLE_MS ||
+            Date.now() - startedWall >= TRANSFER_IDLE_MS)
+          throw new StreamCapacityTimeout(tx.lastWaitKind);
+        await new Promise(resolve => {
+          const wake = () => {
+            clearTimeout(timer);
+            channel.removeEventListener?.('bufferedamountlow', wake);
+            if (tx.wake === wake) tx.wake = null;
+            resolve();
+          };
+          const timer = setTimeout(wake, 45);
+          tx.wake = wake;
+          if (typeof channel.removeEventListener === 'function')
+            channel.addEventListener?.('bufferedamountlow', wake);
+        });
+      }
+      return waited;
+    } finally {
+      if (waited) {
+        tx.maxCapacityWaitMs = Math.max(tx.maxCapacityWaitMs, Math.max(0,
+          Math.round(performance.now()-tx.waitStartedAt),Date.now()-startedWall));
+        tx.waitStartedAt = null;
+      }
     }
-    return waited;
   }
+  const streamPhase = phase => { if (token.stream) token.stream.phase = phase; };
+  const noteSourceRead = bytes => {
+    if (!token.stream) return;
+    token.stream.sourceReadBytes += bytes;
+    token.stream.maxReadBytes = Math.max(token.stream.maxReadBytes,bytes);
+  };
   // Confirm that the sender received the request before checking browser
   // stats or reading the file; this separates signaling from sender stalls.
   if (!sendControl('file-request-ack', { offerId: request.offerId, fileId: request.fileId })) {
@@ -2738,6 +2792,7 @@ async function startSendingFile(peer, request) {
       // One incremental state is sufficient for both the prefix proof and
       // final full-file hash. Snapshot without finalizing, including on the
       // ordinary large-file path that previously hashed each prefix twice.
+      streamPhase('prefix-scan');
       const prefix = incremental || createIncrementalSha256();
       const reportPrefix = streamResume && request.prefixProgress === 1 &&
         offsetStart >= STREAM_PREFIX_PROGRESS_MIN_BYTES;
@@ -2749,6 +2804,7 @@ async function startSendingFile(peer, request) {
         if (!isCurrentSend() || state.outbound.get(request.offerId)?.get(request.fileId) !== file)
           throw Error('设备直连状态已改变，已停止发送');
         if (bytes.byteLength !== end - pos) throw Error('文件数据块大小不匹配');
+        noteSourceRead(bytes.byteLength);
         const view = new Uint8Array(bytes);
         prefix.update(view);
         if (reportPrefix && end - reported >= STREAM_PREFIX_PROGRESS_STEP_BYTES &&
@@ -2762,11 +2818,13 @@ async function startSendingFile(peer, request) {
       if ((incremental ? snapshotSha256Hex(prefix) : prefix.hex()) !== request.prefixSha256) throw Error('已接收数据与原文件不一致，请手动重试');
       if (!isCurrentSend() || state.outbound.get(request.offerId)?.get(request.fileId) !== file)
         throw Error('设备直连状态已改变，已停止发送');
+      streamPhase('path-check');
       if (!await requireTransferPath(peer, token, '文件启动前')) {
         sendControl('file-canceled', {fileId:request.fileId});
         return;
       }
     }
+    streamPhase('start');
     if (!sendControl('file-start', { offerId: request.offerId, fileId: request.fileId, size: file.size,
         ...(resume || streamResume ? {offset:offsetStart,prefixSha256:request.prefixSha256} : {}),
         ...(streamResume ? {resumeVersion:STREAM_RESUME_VERSION} : {}) })) throw new Error('设备连接断开');
@@ -2777,7 +2835,10 @@ async function startSendingFile(peer, request) {
       const batchStart = block % PATH_CHECK_CHUNKS === 0;
       const waited = stream && await waitForStreamCapacity(length);
       if (token.cancelled) break;
-      if ((batchStart || waited) && !await requireTransferPath(peer, token, '传输途中')) break;
+      if (batchStart || waited) {
+        streamPhase('path-check');
+        if (!await requireTransferPath(peer, token, '传输途中')) break;
+      }
       if (!isCurrentSend()) throw Error('设备直连状态已改变，已停止发送');
       let chunk;
       if (stream) {
@@ -2788,10 +2849,12 @@ async function startSendingFile(peer, request) {
           streamReadStart = offset;
           const remainingInInterval = (PATH_CHECK_CHUNKS - block % PATH_CHECK_CHUNKS) * CHUNK_SIZE;
           const end = offset + Math.min(file.size - offset, remainingInInterval, token.stream.window.credit);
+          streamPhase('source-read');
           readBatch = await file.slice(offset, end).arrayBuffer();
           if (token.cancelled) break;
           if (!isCurrentSend()) throw Error('设备直连状态已改变，已停止发送');
           if (readBatch.byteLength !== end - offset) throw Error('文件数据块大小不匹配');
+          noteSourceRead(readBatch.byteLength);
         }
         const start = offset - streamReadStart;
         chunk = start === 0 && length === readBatch.byteLength
@@ -2813,7 +2876,10 @@ async function startSendingFile(peer, request) {
       }
       if (stream) {
         // Other control packets may have used buffer space while reading.
-        if (await waitForStreamCapacity(length) && !await requireTransferPath(peer, token, '传输途中')) break;
+        if (await waitForStreamCapacity(length)) {
+          streamPhase('path-check');
+          if (!await requireTransferPath(peer, token, '传输途中')) break;
+        }
       }
       let bufferWaitDeadline = null;
       while (!stream && channel.bufferedAmount + length > ORDINARY_SEND_BUFFER_MAX && !token.cancelled) {
@@ -2841,34 +2907,58 @@ async function startSendingFile(peer, request) {
       if (chunk.byteLength !== Math.min(CHUNK_SIZE, file.size - offset)) throw new Error('文件数据块大小不匹配');
       if (incremental) incremental.update(new Uint8Array(chunk));
       if (stream) {
+        streamPhase('sending');
         const frame = encodeStreamFrame(request.attempt, chunk);
         token.stream.window.recordSent(chunk.byteLength);
         channel.send(frame);
+        token.stream.payloadSent = true;
       } else {
         peer.channel.send(chunk);
         token.sentPayload = true;
       }
     }
     if (token.cancelled) {
+      streamPhase('cancelled');
       sendControl('file-canceled', { fileId: request.fileId });
     } else {
+      streamPhase('ending');
       // The digest stays on the P2P channel; never sent to the public signalling server.
       const sha256 = incremental ? incremental.hex() : await sha256Hex(file, isCurrentSend);
       if (token.cancelled) sendControl('file-canceled', { fileId: request.fileId });
       else {
         if (!isCurrentSend()) throw new Error('设备直连状态已改变，已停止发送');
-        sendControl('file-end', { offerId: request.offerId, fileId: request.fileId, sha256 });
+        const ended = sendControl('file-end', { offerId: request.offerId, fileId: request.fileId, sha256 });
+        if (stream && !ended) throw Error('设备连接断开');
+        streamPhase('end-sent');
       }
     }
   } catch (err) {
+    // Only local typed transient failures can request a verified restart.
+    // A prefix mismatch, unsafe path or read error is never retryable.
+    const retryCode = stream && token.stream.payloadSent ?
+      err instanceof StreamCapacityTimeout ? 'capacity-timeout' :
+      err instanceof TransferPathCheckError && err.settling ? 'path-settling' : null : null;
+    if (token.stream) {
+      token.stream.failureCode = token.cancelled ? null : retryCode ||
+        (err instanceof StreamCapacityTimeout ? 'capacity-timeout' :
+         err instanceof TransferPathCheckError ? 'path-check-failed' :
+         token.stream.phase === 'source-read' || token.stream.phase === 'prefix-scan' ? 'source-read-or-prefix' :
+         !isCurrentSend() ? 'transport-interrupted' : 'send-error');
+      streamPhase(token.cancelled ? 'cancelled' : 'failed');
+    }
     if (state.peers.get(peer.id) !== peer) return;
     if (token.cancelled) sendControl('file-canceled', { fileId: request.fileId });
     else if (!(err instanceof TransferPathCheckError && err.settling &&
       token.sentPayload && recoverSendAfterPathSettling(peer, channel, token))) {
       countTransfer(peer, 'sender-failed');
-      sendControl('file-error', { fileId: request.fileId, message: String(err.message).slice(0, 160) });
+      sendControl('file-error', { fileId: request.fileId, message: String(err.message).slice(0, 160),
+        ...(retryCode ? {retryCode} : {}) });
     }
   } finally {
+    if (token.stream) {
+      if (token.cancelled) streamPhase('cancelled');
+      peer.lastStreamSend = streamSendSnapshot(peer);
+    }
     peer.sending.delete(request.fileId);
     finishSendDrain(peer);
   }
@@ -3112,6 +3202,46 @@ function streamControl(session, kind, fields = {}) {
     session.peer.channel === session.channel &&
     sendPeer(session.peer, {kind, version:STREAM_VERSION, ...session.scope, ...fields});
 }
+function noteStreamStall(s, origin, kind) {
+  const {accepted,written,pendingBytes} = s.receiver.stats;
+  const evidence = {origin,kind,acceptedBytes:accepted,writtenBytes:written,pendingBytes};
+  if (['terminal-barrier','abort-pending','commit-pending'].includes(kind)) {
+    s.lastCleanupWait = evidence;
+  } else s.lastStall = evidence;
+}
+function streamReceiveStallKind(job,s) {
+  if (s.stopStatus && !s.terminal) return 'terminal-barrier';
+  if (s.receiver.phase === 'committing') return 'commit-pending';
+  if (s.receiver.phase === 'aborting') return 'abort-pending';
+  if (s.receiver.stats.pendingBytes > 0) return 'writer-pending';
+  if (!s.started) return 'awaiting-start';
+  return s.receiver.stats.written === job.size ? 'awaiting-end' : 'transport-idle';
+}
+function recoverStalledStream(job, origin, kind) {
+  const s = job.streamSession, peer = s?.peer;
+  if (!s || state.active !== job || s.stopStatus || s.terminal || !s.started ||
+      !s.resumeSupported || s.receiver.phase !== 'receiving' || s.receiver.stats.pendingBytes !== 0 ||
+      job.recovering || s.resumePending || state.leaving ||
+      (job.peerRecoveryCount || 0) >= PEER_RECEIVE_RECOVERY_MAX ||
+      state.peers.get(peer.id) !== peer || peer.channel !== s.channel ||
+      !peer.ready || !peer.verified || !peer.localReadySent || !peer.remoteReady || peer.readyAt == null ||
+      peer.receiveDrain || peer.sending.size || s.channel?.ordered !== true || s.channel.readyState !== 'open' ||
+      state.ws?.readyState !== WebSocket.OPEN ||
+      !Number.isInteger(peer.attempt) || peer.attempt < 1 || peer.attempt >= PEER_MAX_ATTEMPTS ||
+      peer.pc.connectionState !== 'connected' || !['connected','completed'].includes(peer.pc.iceConnectionState)) return false;
+  // No local writes are stuck and no opposite-direction job is interrupted.
+  // Retire the old channel; all resumed bytes require fresh route approval,
+  // a matching catalog, prefix digest and the original authorized writer.
+  job.lastStallOrigin = origin;
+  job.stallRecoveryCount = (job.stallRecoveryCount || 0) + 1;
+  countTransfer(peer,'stream-stall-reconnect');
+  peer.ready = false;
+  peer.reason = '正在恢复直连';
+  suspendReceivesForSignalRecovery(peer);
+  if (state.peers.get(peer.id) === peer && job.recovering) schedulePeerTimeout(peer,5000);
+  renderPeers();
+  return true;
+}
 function armStreamReceiveTimer(job, delay = TRANSFER_IDLE_MS) {
   const s = job.streamSession;
   if (!s || state.active !== job) return;
@@ -3119,10 +3249,19 @@ function armStreamReceiveTimer(job, delay = TRANSFER_IDLE_MS) {
   job.timer = setTimeout(() => {
     if (state.active !== job || job.streamSession !== s) return;
     job.timer = null;
+    const kind = streamReceiveStallKind(job,s);
+    noteStreamStall(s,'receiver',kind);
     if (!s.terminal) {
-      // No terminal barrier: discard the old peer/channel instead of ever
-      // feeding its delayed framed bytes into a subsequent raw receive.
-      s.stopStatus ??= '失败：流式传输超时，请重新连接设备';
+      if (!s.stopStatus) {
+        if (['transport-idle','awaiting-end'].includes(kind) && recoverStalledStream(job,'receiver',kind)) return;
+        // Local writer stalls and ineligible transports are not solved by
+        // reconnecting. Request an ordered terminal and try native abort.
+        stopStreamReceive(job,kind === 'writer-pending' ? '失败：流式写入超时' :
+          '失败：流式传输超时，请重新连接设备');
+        return;
+      }
+      // No terminal barrier even after cancel: never feed late framed bytes
+      // into a subsequent ordinary receive.
       s.terminal = true;
       if (state.peers.get(s.peer.id) === s.peer) dropPeer(s.peer.id, s.peer.generation);
       stopStreamReceive(job, s.stopStatus, true);
@@ -3200,7 +3339,7 @@ function startStreamReceive(offer, file, writable) {
     resumeSupported:peer.streamResumeVersion === STREAM_RESUME_VERSION,
     checkpoint:null, resumePending:null, recoveryUntil:null, recoveryBaseUntil:null,
     prefixHardUntil:null, prefixScannedBytes:0, prefixProgressAt:-Infinity, prefixProgressAllowed:false,
-    prefixExtensionMs:0, recoveryStage:null, checkpointBytes:null};
+    prefixExtensionMs:0, recoveryStage:null, checkpointBytes:null, lastStall:null, lastCleanupWait:null};
   s.receiver = createStreamReceiver({size:file.size,writable,onFailure:failure=>{
     if (job.streamSession !== s) return;
     stopStreamReceive(job,'失败：'+streamLocalFailureMessage(failure));
@@ -3226,7 +3365,7 @@ function startStreamReceive(offer, file, writable) {
   streamWriterSession = s;
   Object.assign(job,{streamMode:true, streamSaved:false, streamSession:s, streamMetrics:null,
     received:0, cancelled:false, recovering:false, status:'等待发送端', chunks:[], url:null,
-    peerRecoveryCount:0,resumedBytes:0,resumeCount:0});
+    peerRecoveryCount:0,resumedBytes:0,resumeCount:0,stallRecoveryCount:0,lastStallOrigin:null});
   if (!old) state.jobs.push(job);
   file.status = 'queued';
   state.active = job;
@@ -3302,6 +3441,12 @@ function handleStreamReceiveControl(peer, msg) {
     armStreamReceiveTimer(job);
     renderRoomFiles();
   } else {
+    if (msg.kind === 'stream-error' && !s.stopStatus &&
+        ['capacity-timeout','path-settling'].includes(msg.retryCode)) {
+      const kind = msg.retryCode;
+      noteStreamStall(s,'sender',kind);
+      if (recoverStalledStream(job,'sender',kind)) return;
+    }
     // Ordered terminal control is the barrier before ordinary receives.
     s.terminal = true;
     if (msg.kind === 'stream-end' && s.started && !s.stopStatus) {
@@ -3536,6 +3681,9 @@ function trySuspendStream(job, onlyPeer, closing) {
   if (onlyPeer && !closing && s.channel.readyState === 'open') {
     try { s.channel.close(); } catch {
       stopStreamReceive(job,'失败：连接中断，请重新选择保存位置',true);
+      // The close failed; the still-open channel must not later be marked
+      // ready and expose old frames to a new receive.
+      if (state.peers.get(s.peer.id) === s.peer) dropPeer(s.peer.id,s.peer.generation);
       return true;
     }
   }
@@ -4545,6 +4693,8 @@ function streamOutcomeSnapshot(s) {
     cleanupFailureCode:stats.cleanupFailureCode,
     cleanupUncertain:stats.cleanupState === 'unconfirmed',
     channelBarrierPending:Boolean(s.stopStatus && !s.terminal),
+    ...(s.lastStall ? {lastStall:{...s.lastStall}} : {}),
+    ...(s.lastCleanupWait ? {lastCleanupWait:{...s.lastCleanupWait}} : {}),
     ...(s.recoveryStage ? {recovery:{
       stage:s.recoveryStage,checkpointBytes:s.checkpointBytes,
       // Remote-reported scan progress, not a verified digest.
@@ -4788,6 +4938,8 @@ function diagnosticsSnapshot() {
           notReceiving: peer.transferEvents?.['binary-ignored:not-receiving'] || 0,
         },
         lastEvent: peer.lastTransferEvent || 'none',
+        ...(streamSendSnapshot(peer) ? {streamSend:streamSendSnapshot(peer)} : {}),
+        ...(peer.transferEvents?.['stream-stall-reconnect'] ? {streamStallReconnects:peer.transferEvents['stream-stall-reconnect']} : {}),
         activeReceiveStage: state.active?.peerId !== peer.id ? null
           : state.active.status === '等待发送端' ? 'awaiting-response'
           : state.active.status === '发送端已响应，等待文件启动' ? 'awaiting-file-start'

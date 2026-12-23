@@ -5482,8 +5482,8 @@ function pumpStreamWait(t) {
   const found=[...t.sender.transportTimers.entries()].find(([,timer])=>timer.ms===45);
   if(found){t.sender.timers.delete(found[0]);found[1].cb();}
 }
-async function streamingSender({qa=true,size=SW+SC,adapter,read}={}) {
-  const t=await linkedFilePeers({senderQa:qa,captureBinary:false,compactDom:true});
+async function streamingSender({qa=true,size=SW+SC,adapter,read,realRoutePolicy=false}={}) {
+  const t=await linkedFilePeers({senderQa:qa,captureBinary:false,compactDom:true,realRoutePolicy});
   t.a.channel.ordered=true;
   const source=new Blob([new Uint8Array(size).fill(71)]);
   let reads=0,readBytes=0,maxRead=0;
@@ -7101,5 +7101,203 @@ for(const fault of ['hard-cap','no-reports','reconnect','late','small-prefix']){
     h.timers.delete(job.timer);timer.cb();
     await flushUntil(()=>s.aborts===1);
     assert.equal(job.streamSaved,false);assert.equal(s.closes,0);
+  });
+}
+
+// The stall recovery path must never reuse the old channel, and never
+// restart a stalled local writer or an unrelated outbound transfer.
+function verifiedStallPeer(s) {
+  const peer=s.t.b;
+  peer.localReadySent=true;peer.readyAt=Date.now();
+  let closes=0;
+  peer.channel.close=()=>{closes++;peer.channel.readyState='closing';};
+  return ()=>closes;
+}
+function fireStreamJobTimer(h,job) {
+  const timer=h.timers.get(job.timer);
+  assert.ok(timer,'active stream has a watchdog');
+  h.timers.delete(job.timer);
+  timer.cb();
+}
+for(const mode of ['receiver-idle','receiver-missing-end','sender-retry','legacy','exhausted','opposite-direction','close-failed','unsafe-error']){
+  test('stream stall recovery: '+mode,async()=>{
+    const size=mode==='receiver-missing-end'?SW+19:SW+SC+19;
+    const s=await actualStreamPeers({size,holdWrite:true});
+    const h=s.t.receiver, closes=verifiedStallPeer(s);
+    if(mode==='legacy')s.t.b.streamResumeVersion=0;
+    // Drop the final packet(s) after the first writer window, or just the
+    // terminal message, while ICE and the RTC channel report healthy.
+    const original=s.t.a.channel.send;
+    let wireBytes=0;
+    s.t.a.channel.send=data=>{
+      if(data instanceof ArrayBuffer){
+        wireBytes+=data.byteLength-SH;
+        if(mode!=='receiver-missing-end'&&wireBytes>SW)return;
+      }else if(JSON.parse(data).kind==='stream-end')return;
+      original(data);
+    };
+    assert.equal(s.start(),true);
+    const job=h.state.active, session=job.streamSession;
+    await flushUntil(()=>session.receiver.stats.pendingBytes===SW);
+    s.release();
+    const expectedOffset=mode==='receiver-missing-end'?size:SW;
+    await flushUntil(()=>{pumpStreamWait(s.t);return job.received===expectedOffset&&s.t.a.sending.size===0;},5000);
+    assert.equal(session.receiver.stats.pendingBytes,0);
+    assert.equal(s.closes,0);
+    if(mode==='exhausted')job.peerRecoveryCount=3;
+    if(mode==='opposite-direction')s.t.b.sending.set('unrelated',{cancelled:false});
+    if(mode==='close-failed')s.t.b.channel.close=()=>{throw Error('native close failed');};
+    const canRecover=['receiver-idle','receiver-missing-end','sender-retry'].includes(mode);
+    if(mode==='sender-retry'||mode==='unsafe-error'){
+      const msg={kind:'stream-error',...streamScope(),retryCode:mode==='sender-retry'?'path-settling':'non-host',message:'untrusted sender text'};
+      // Wrong attempt must not affect the actual transaction.
+      s.t.b.channel.onmessage({data:JSON.stringify({...msg,attempt:2})});
+      assert.equal(job.recovering,false);
+      s.t.b.channel.onmessage({data:JSON.stringify(msg)});
+    }else fireStreamJobTimer(h,job);
+    if(canRecover){
+      await flushUntil(()=>session.checkpoint?.offset===expectedOffset);
+      assert.equal(closes(),1);
+      assert.equal(s.t.b.ready,false);
+      assert.equal(job.recovering,true);
+      assert.equal(job.stallRecoveryCount,1);
+      assert.equal(s.aborts,0);
+      assert.equal(session.receiver.phase,'paused');
+      const old=s.t.b.channel;
+      old.onmessage({data:JSON.stringify({kind:'stream-end',...streamScope(),sha256:'0'.repeat(64)})});
+      assert.equal(s.closes,0);
+      const next=await freshStreamPeers(s);
+      await flushUntil(()=>job.streamSaved);
+      assert.equal(next.requests[0].offset,expectedOffset);
+      assert.equal(next.payload.reduce((a,b)=>a+b,0),size-expectedOffset);
+      assert.equal(job.resumeCount,1);
+      assert.equal(s.closes,1);assert.equal(s.aborts,0);
+      assert.equal(s.sink.digest('hex'),await realSha256Hex(s.source));
+      assert.equal(job.streamMetrics.lastStall.kind,mode==='receiver-missing-end'?'awaiting-end':mode==='sender-retry'?'path-settling':'transport-idle');
+      assert.equal(job.streamMetrics.lastStall.pendingBytes,0);
+      assert.equal(job.lastStallOrigin,mode==='sender-retry'?'sender':'receiver');
+      assert.equal(h.run('streamWriterSession'),null);
+    }else{
+      if(mode!=='unsafe-error'&&mode!=='close-failed') {
+        await flushUntil(()=>s.aborts===1);
+        assert.equal(job.stallRecoveryCount,0);
+        assert.equal(closes(),0,'no channel restart for an ineligible attempt');
+        // A test-controlled terminal barrier: old sender had already
+        // completed and its end marker was intentionally dropped.
+        s.t.b.channel.onmessage({data:JSON.stringify({kind:'stream-canceled',...streamScope()})});
+      }
+      await flushUntil(()=>!job.streamSession);
+      assert.equal(job.streamSaved,false);
+      assert.equal(s.closes,0);assert.equal(s.aborts,1);
+      if(mode==='close-failed')assert.equal(h.state.peers.has('sender'),false);
+      if(mode==='opposite-direction')assert.equal(s.t.b.sending.get('unrelated').cancelled,false);
+    }
+    assert.equal(h.savedBlobs.length,0);
+  });
+}
+
+test('stream writer idle cancels locally and keeps the channel after terminal ACK',async()=>{
+  const s=await actualStreamPeers({holdWrite:true});
+  const h=s.t.receiver, closes=verifiedStallPeer(s);
+  assert.equal(s.start(),true);
+  const job=h.state.active, session=job.streamSession;
+  await flushUntil(()=>session.receiver.stats.pendingBytes===SW);
+  fireStreamJobTimer(h,job);
+  await flushUntil(()=>{pumpStreamWait(s.t);return !job.streamSession;});
+  assert.equal(s.closes,0);assert.equal(s.aborts,1);
+  assert.equal(closes(),0);
+  assert.equal(job.stallRecoveryCount,0);
+  assert.equal(job.streamMetrics.lastStall.kind,'writer-pending');
+  assert.equal(job.streamMetrics.lastStall.pendingBytes,SW);
+  assert.equal(job.status,'失败：流式写入超时');
+  assert.equal(h.state.peers.get('sender'),s.t.b);
+  assert.equal(messagesOf(s.t.receiverMessages,'stream-cancel').length,1);
+  s.release();
+});
+
+for(const kind of ['credit','buffer']){
+  test('stream sender capacity timeout is typed and survives peer teardown: '+kind,async()=>{
+    const s=await streamingSender({size:SW+SC,adapter(data,t){
+      if(kind==='buffer'&&typeof data!=='string')t.a.channel.bufferedAmount=SW;
+    }});
+    s.t.sender.run('window.waitClock=0;performance={now:()=>window.waitClock}');
+    sendStreamControl(s.t,'stream-request');
+    await flushUntil(()=>s.t.a.sending.get('stream-file')?.stream.waitStartedAt!==null&&s.bytes>0);
+    const active=s.t.sender.run('diagnosticsSnapshot().peers[0].transfer.streamSend');
+    assert.equal(active.phase,'capacity-wait');assert.equal(active.lastWaitKind,kind);
+    s.t.sender.run('window.waitClock=30001');
+    pumpStreamWait(s.t);
+    await flushUntil(()=>s.controls.some(m=>m.kind==='stream-error'));
+    const err=s.controls.find(m=>m.kind==='stream-error');
+    assert.equal(err.retryCode,'capacity-timeout');
+    const report=s.t.sender.run('diagnosticsSnapshot().peers[0].transfer.streamSend');
+    assert.equal(report.phase,'failed');assert.equal(report.failureCode,'capacity-timeout');
+    assert.equal(report.maxCapacityWaitMs,30001);
+    assert.equal(report.maxReadBytes,256*1024);
+    assert.equal(report.lastWaitKind,kind);
+    assert.equal(s.t.a.sending.size,0);
+    assert.ok(![...s.t.sender.transportTimers.values()].some(timer=>timer.ms===45));
+    s.t.sender.run('dropPeer("receiver")');
+    const history=s.t.sender.run('diagnosticsSnapshot().closedTransferHistory.at(-1).streamSend');
+    assert.equal(history.failureCode,'capacity-timeout');assert.equal(history.sentBytes,s.bytes);
+  });
+}
+
+test('sequential stream jobs release writer, buffers and sender wait resources',async()=>{
+  const s=await actualStreamPeers({size:19});
+  const h=s.t.receiver, sender=s.t.sender;
+  const size=9*1024*1024+19, batch=256*1024;
+  const bytes=Buffer.alloc(batch,76);
+  s.t.sender.state.outbound.delete('stream-offer');
+  for(let n=0;n<4;n++){
+    const offerId='test-stream-'+n,fileId='file-'+n;
+    const file={id:fileId,name:'file-'+n+'.bin',size,status:'pending'};
+    const offer={offerId,peerId:'sender',files:[file]};
+    sender.state.outbound.set(offerId,new Map([[fileId,{
+      size,slice(start,end){assert.ok(end-start<=batch);return new Blob([bytes.subarray(0,end-start)]);}
+    }]]));
+    h.state.offers.set('sender:'+offerId,offer);
+    const expected=createHash('sha256'), written=createHash('sha256');
+    for(let i=0;i<size;i+=batch)expected.update(bytes.subarray(0,Math.min(batch,size-i)));
+    let commits=0;
+    h.state.testWritable={async write(chunk){written.update(chunk);},async close(){commits++;},async abort(){assert.fail('unexpected abort');}};
+    assert.equal(h.run('startStreamReceive(state.offers.get('+JSON.stringify('sender:'+offerId)+'),state.offers.get('+JSON.stringify('sender:'+offerId)+').files[0],state.testWritable)'),true);
+    const job=h.state.active;
+    await flushUntil(()=>{pumpStreamWait(s.t);return job.streamSaved;},15000);
+    assert.equal(commits,1);assert.equal(written.digest('hex'),expected.digest('hex'));
+    assert.equal(job.streamSession,null);assert.equal(job.chunks.length,0);assert.equal(job.url,null);
+    assert.equal(h.run('streamWriterSession'),null);assert.equal(h.state.active,null);
+    assert.equal(s.t.a.sending.size,0);
+    assert.equal(h.savedBlobs.length,0);
+    assert.ok(job.streamMetrics.peakPendingBytes<=SW);
+    assert.ok(![...sender.transportTimers.values()].some(timer=>timer.ms===45));
+    assert.equal(job.timer,null);
+  }
+});
+
+for(const unsafe of [false,true]){
+  test('stream midpath rejection only retries an attested settling pair: '+unsafe,async()=>{
+    const s=await streamingSender({realRoutePolicy:true});
+    let checks=0;
+    s.t.a.remoteHostPairVerified=true;
+    s.t.a.pc.getStats=async()=>++checks<=2?attestedReflexiveStats():
+      unsafe?goodPathStats('relay'):attestedReflexiveStats('in-progress');
+    sendStreamControl(s.t,'stream-request');
+    if(!unsafe){
+      for(let n=0;n<8;n++){
+        await flushUntil(()=>[...s.t.sender.transportTimers.values()].some(timer=>timer.ms===250));
+        assert.equal(s.bytes,256*1024,'no payload while path is not approved');
+        routeTimer(s.t);
+      }
+    }
+    await flushUntil(()=>s.controls.some(m=>m.kind==='stream-error'));
+    const err=s.controls.find(m=>m.kind==='stream-error');
+    assert.equal(err.retryCode,unsafe?undefined:'path-settling');
+    assert.equal(s.bytes,256*1024);
+    const diag=s.t.sender.run('diagnosticsSnapshot().peers[0].transfer');
+    assert.equal(diag.streamSend.failureCode,unsafe?'path-check-failed':'path-settling');
+    assert.equal(diag.lastFailedPath.code,unsafe?'non-host':'prflx-unverified');
+    assert.equal(s.t.a.sending.size,0);
+    assert.ok(s.controls.every(m=>m.kind!=='stream-end'));
   });
 }
