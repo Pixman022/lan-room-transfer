@@ -1,6 +1,7 @@
 // Experimental v1 wire helpers. File bytes and credit travel only on the
 // already verified P2P DataChannel. No server-side file state.
 export const STREAM_VERSION = 1;
+export const STREAM_RESUME_VERSION = 1;
 export const STREAM_CHUNK_BYTES = 16 * 1024;
 export const STREAM_WINDOW_BYTES = 512 * 1024;
 export const STREAM_HEADER_BYTES = 12;
@@ -37,9 +38,11 @@ export function decodeStreamFrame(frame, attempt) {
   return new Uint8Array(frame, STREAM_HEADER_BYTES);
 }
 
-export function createStreamSendWindow(size) {
+export function createStreamSendWindow(size, offset = 0) {
   if (!Number.isSafeInteger(size) || size < 0) throw Error('invalid stream size');
-  let sent = 0, written = 0;
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > size ||
+      (offset !== size && offset % STREAM_CHUNK_BYTES !== 0)) throw Error('invalid stream offset');
+  let sent = offset, written = offset;
   const credit = () => Math.min(STREAM_WINDOW_BYTES - (sent - written), size - sent);
   return {
     get sent() { return sent; },
