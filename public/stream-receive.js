@@ -41,7 +41,10 @@ export function createStreamReceiver({size, writable, onWritten = () => {}, onFa
   function settle(status, reason = null) {
     phase = status;
     if (status === 'saved') cleanupState = 'not-required';
-    resolveResult({status, reason, failure, cleanupState, cleanupFailureCode, accepted, written, peakPending});
+    // Compatibility with existing native fixture consumers: the old
+    // cleanupError field is retained, but never contains exception text.
+    resolveResult({status, reason, failure, cleanupState, cleanupFailureCode,
+      cleanupError:cleanupFailureCode, accepted, written, peakPending});
   }
   async function stop(status, reason, cause = null) {
     if (!active() && phase !== 'committing') return result;

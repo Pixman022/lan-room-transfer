@@ -163,6 +163,7 @@ test('write failure and cleanup failure are distinct, never expose success',asyn
   assert.deepEqual(done.failure,{stage:'write',code:'storage-io'});
   assert.equal(done.cleanupState,'unconfirmed');
   assert.equal(done.cleanupFailureCode,'storage-io');
+  assert.equal(done.cleanupError,'storage-io');
   assert.ok(!JSON.stringify(done).includes('disk full'));
   assert.ok(!JSON.stringify(done).includes('abort unavailable'));
   assert.equal(w.calls.closes,0);
@@ -175,6 +176,7 @@ test('commit rejection reports failure and attempts cleanup',async()=>{
   assert.equal(done.reason,'storage-io');
   assert.deepEqual(done.failure,{stage:'commit',code:'storage-io'});
   assert.equal(done.cleanupState,'confirmed');
+  assert.equal(done.cleanupError,null);
   assert.equal(w.calls.closes,1);assert.equal(w.calls.aborts,1);
 });
 
