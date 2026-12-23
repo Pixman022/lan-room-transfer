@@ -1,0 +1,62 @@
+name: Samewave stream probe feedback regression
+on:
+  push:
+    branches: [qa/samewave-stream-probe-feedback]
+    paths:
+      - public/app.js
+      - tests/reconnect.test.mjs
+      - tests/mixed_version_rtc_browser.py
+      - .github/workflows/samewave-stream-probe-feedback.yml
+permissions:
+  contents: read
+jobs:
+  deterministic-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Require red baseline without timeout feedback
+        shell: bash
+        run: |
+          root="$(mktemp -d)"
+          trap 'git worktree remove --force "$root/original" 2>/dev/null || true; rm -rf "$root"' EXIT
+          git worktree add --detach "$root/original" 817c8494efbcf164b64049ba4de92b24edd1fdc0
+          cp tests/reconnect.test.mjs "$root/original/tests/probe-red.test.mjs"
+          if node --test --test-name-pattern='QA stream probe feedback deduplicates' "$root/original/tests/probe-red.test.mjs" > "$root/red.log" 2>&1; then
+            cat "$root/red.log"
+            echo "Baseline unexpectedly passed"
+            exit 1
+          fi
+          cat "$root/red.log"
+          grep -F 'one manual probe while awaiting a reply' "$root/red.log"
+      - name: Verify the probe, late acceptance, path changes and settled stream fallback
+        run: |
+          node --test --test-name-pattern='QA stream probe feedback|explicit ordinary restart after confirmed stream quota cleanup|actual QA receiver writes one pass' tests/reconnect.test.mjs
+  mixed-native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: |
+          python -m pip install -r requirements.txt "playwright>=1.55,<2"
+          python -m playwright install --with-deps chromium
+      - name: Confirm the visible timeout and native ordinary and QA disk saves
+        shell: bash
+        run: |
+          export PYTHONDONTWRITEBYTECODE=1
+          root="$(mktemp -d)"
+          trap 'git worktree remove --force "$root/formal" 2>/dev/null || true; rmdir "$root" 2>/dev/null || true' EXIT
+          git worktree add --detach "$root/formal" 87e3691775e51048bfca2bcc683503fb595f7f80
+          python -u tests/mixed_version_rtc_browser.py "$GITHUB_SHA" "$root/formal" .

@@ -526,7 +526,8 @@ function roomViewSnapshot() {
       receiveRetryGate: ownerReceiveRetryGate(peer),
       ...(QA_MODE && ownerRoomChannel?.saveChannel && peer.ready && peer.verified && !peer.receiveDrain &&
           peer.channel?.ordered === true && peer.channel.readyState === 'open' && peer.streamChannelId ?
-        {streamChannelId:peer.streamChannelId, streamReceiveVersion:peer.streamReceiveVersion || 0} : {}),
+        {streamChannelId:peer.streamChannelId, streamReceiveVersion:peer.streamReceiveVersion || 0,
+          streamProbePhase:peer.streamProbe?.phase || null} : {}),
     })),
     ownOffers: state.ownOffers.map(offer => ({
       offerId: offer.offerId, ownerTabId: offer.ownerTabId,
@@ -1462,6 +1463,7 @@ function connect(action) {
       rememberClosedTransfer(peer, 'signal-lost');
       clearTimeout(peer.connectTimer);
       clearTimeout(peer.receiveDrain?.timer);
+      clearStreamProbe(peer);
       peer.pc.close();
     }
     // Confirmed socket loss requires a fresh server generation. Keep
@@ -1626,6 +1628,7 @@ function dropPeer(id, generation) {
   if (qaArmed?.peerId === id) qaCancelPlan();
   clearTimeout(peer.connectTimer);
   clearTimeout(peer.receiveDrain?.timer);
+  clearStreamProbe(peer);
   peer.ready = false;
   suspendReceivesForSignalRecovery(peer, true);
   state.peers.delete(id);
@@ -2117,6 +2120,8 @@ function attachChannel(peer, channel) {
   peer.channel = channel;
   // Capability and attempt sequence are scoped to this channel.
   peer.streamVersion = 0;
+  clearStreamProbe(peer);
+  peer.streamHelloRequested = false;
   peer.lastStreamAttempt = 0;
   peer.streamReceiveVersion = 0;
   peer.streamResumeVersion = 0;
@@ -2133,16 +2138,20 @@ function attachChannel(peer, channel) {
   channel.onclose = () => {
     tracePeer(peer, 'datachannel.close');
     if (state.peers.get(peer.id) !== peer) return;
+    const hadProbe = clearStreamProbe(peer);
     peer.ready = false; peer.reason = '文件通道已断开';
     suspendReceivesForSignalRecovery(peer);
     schedulePeerTimeout(peer, 5000); renderPeers();
+    if (hadProbe) renderRoomFiles();
   };
   channel.onerror = event => {
     tracePeer(peer, 'datachannel.error', { eventType: event?.type });
     if (state.peers.get(peer.id) !== peer) return;
+    const hadProbe = clearStreamProbe(peer);
     peer.ready = false; peer.reason = '文件通道错误';
     suspendReceivesForSignalRecovery(peer);
     schedulePeerTimeout(peer, 5000); renderPeers();
+    if (hadProbe) renderRoomFiles();
   };
   channel.onopen = async () => {
     tracePeer(peer, 'datachannel.open');
@@ -2337,10 +2346,12 @@ async function receiveChannel(peer, data) {
           headerBytes: STREAM_HEADER_BYTES, resumeVersion:STREAM_RESUME_VERSION })) peer.streamVersion = STREAM_VERSION;
     }
   } else if (msg.kind === 'stream-capability') {
-    if (QA_MODE && peer.streamHelloRequested && peer.verified && peer.channel?.ordered === true &&
+    if (QA_MODE && peer.streamHelloRequested && !peer.streamReceiveVersion && peer.verified &&
+        peer.channel?.ordered === true && peer.channel.readyState === 'open' &&
         state.peers.get(peer.id) === peer && msg.version === STREAM_VERSION &&
         msg.chunkBytes === STREAM_CHUNK_BYTES && msg.windowBytes === STREAM_WINDOW_BYTES &&
         msg.headerBytes === STREAM_HEADER_BYTES) {
+      clearStreamProbe(peer);
       peer.streamReceiveVersion = STREAM_VERSION;
       peer.streamResumeVersion = msg.resumeVersion === STREAM_RESUME_VERSION ? STREAM_RESUME_VERSION : 0;
       tryResumeStream();
@@ -3011,6 +3022,7 @@ let streamPickerLifecycle = 0;
 let streamWriterSession = null;
 let lastStreamOpenFailure = null;
 const streamOrdinaryRetryOrigins = new WeakMap();
+const STREAM_PROBE_WAIT_MS = 5000;
 function streamPeer(offer) {
   const peer = offer && state.peers.get(offer.peerId);
   return QA_MODE && !mirroredRoom && !state.leaving && peer?.ready && peer.verified && !peer.receiveDrain &&
@@ -3023,19 +3035,59 @@ function streamUiPeer(offer) {
     state.generation && mirroredRoom.view?.streamDelegation &&
     peer?.ready && peer.streamChannelId ? peer : null;
 }
+function clearStreamProbe(peer) {
+  const probe = peer.streamProbe;
+  if (probe?.timer != null) clearTimeout(probe.timer);
+  peer.streamProbe = null;
+  return Boolean(probe);
+}
+function streamProbePhase(peer) {
+  return mirroredRoom ? peer?.streamProbePhase : peer?.streamProbe?.phase;
+}
+function addStreamProbeButton(actions, offer, peer) {
+  const phase = streamProbePhase(peer);
+  const label = phase === 'checking' ? tr('检测中…', 'Checking…') :
+    phase === 'unconfirmed' ? tr('重新检测', 'Check again') : uiText('检测流式支持');
+  const button = addButton(actions,label,()=>detectStreamCapability(offer),'secondary small-button');
+  button.disabled = phase === 'checking';
+}
 function detectStreamCapability(offer) {
+  if (typeof window.showSaveFilePicker !== 'function') return;
   if (mirroredRoom) {
     const peer = streamUiPeer(offer);
-    if (peer) sendMirrorAction({kind:'stream-detect', ownerTabId:mirroredRoom.transportTabId,
-      peerId:offer.peerId,offerId:offer.offerId,streamChannelId:peer.streamChannelId});
+    if (peer && streamProbePhase(peer) !== 'checking' && !peer.streamReceiveVersion) {
+      sendMirrorAction({kind:'stream-detect', ownerTabId:mirroredRoom.transportTabId,
+        peerId:offer.peerId,offerId:offer.offerId,streamChannelId:peer.streamChannelId});
+    }
     return;
   }
   const peer = streamPeer(offer);
-  if (!peer) return;
+  if (!peer || peer.streamReceiveVersion || streamProbePhase(peer) === 'checking' ||
+      state.offers.get(`${offer.peerId}:${offer.offerId}`) !== offer) return;
+  const previousRequest = peer.streamHelloRequested;
+  const probe = {phase:'checking', timer:null};
+  const channel = peer.channel;
+  peer.streamProbe = probe;
   peer.streamHelloRequested = true;
-  if (sendPeer(peer, {kind:'stream-hello', version:STREAM_VERSION})) {
-    notify('已发送流式能力检测，请确认发送端也开启验收模式');
-  } else notify('流式能力检测失败', 'error');
+  if (!sendPeer(peer, {kind:'stream-hello', version:STREAM_VERSION})) {
+    peer.streamHelloRequested = previousRequest;
+    probe.phase = 'unconfirmed';
+  } else if (peer.streamProbe === probe) {
+    probe.timer = setTimeout(() => {
+      if (peer.streamProbe !== probe) return;
+      probe.timer = null;
+      if (streamPeer(offer) !== peer || peer.channel !== channel || peer.streamReceiveVersion) {
+        clearStreamProbe(peer);
+        renderRoomFiles();
+        return;
+      }
+      // A missed reply does not prove the peer lacks support. Retain the
+      // outstanding hello flag so a valid late reply on this channel wins.
+      probe.phase = 'unconfirmed';
+      renderRoomFiles();
+    },STREAM_PROBE_WAIT_MS);
+  }
+  renderRoomFiles();
 }
 function streamTarget(offer, file) {
   const peer = streamPeer(offer);
@@ -4657,7 +4709,8 @@ function renderPeers() {
   if (gates !== renderedReceiveRetryGates) {
     renderedReceiveRetryGates = gates;
     if (state.jobs.some(job => !job.streamMode &&
-        (job.status.startsWith('失败') || job.status === '已取消'))) renderRoomFiles();
+        (job.status.startsWith('失败') || job.status === '已取消')) ||
+        (QA_MODE && [...state.peers.values()].some(peer => peer.streamProbe))) renderRoomFiles();
   }
   const list = $('peer-list');
   list.replaceChildren();
@@ -5413,7 +5466,7 @@ function renderRoomFiles() {
   const shownJobs = new Set();
   let receiveCount = 0, pendingCount = 0;
 
-  function appendFileRow(container, file, offer, job) {
+  function appendFileRow(container, file, offer, job, groupActions) {
     const row = elem('div', job ? 'file-row job-row' : 'file-row');
     row.append(fileDirectionIcon('down'));
     const info = elem('div', 'item-info');
@@ -5475,12 +5528,16 @@ function renderRoomFiles() {
     if (!job && file.status === 'pending') {
       const button = addButton(actions, '接收', () => acceptFile(offer, file));
       button.disabled = mirrorActionsUnavailable() || !state.peers.get(offer.peerId)?.ready;
+      if (!button.disabled) groupActions.ordinary = true;
       if (offer && streamUiPeer(offer) && typeof window.showSaveFilePicker === 'function') {
         const peer = state.peers.get(offer.peerId);
         if (peer.streamReceiveVersion === STREAM_VERSION) {
           const stream = addButton(actions,'接收并保存（测试）',()=>chooseStreamFile(offer,file),'secondary small-button');
           stream.disabled = streamPickerDisabled(offer,file);
-        } else addButton(actions,'检测流式支持',()=>detectStreamCapability(offer),'secondary small-button');
+        } else {
+          addStreamProbeButton(actions, offer, peer);
+          groupActions.probe = true;
+        }
       }
     } else if (job?.streamSaved) {
       // Confirmed save is already described in the row; only record cleanup remains.
@@ -5506,9 +5563,13 @@ function renderRoomFiles() {
           if (peer.streamReceiveVersion === STREAM_VERSION) {
             const button = addButton(actions,'重新选择保存位置',()=>chooseStreamFile(offer,file),'secondary small-button');
             button.disabled = streamPickerDisabled(offer,file);
-          } else addButton(actions,'检测流式支持',()=>detectStreamCapability(offer),'secondary small-button');
+          } else {
+            addStreamProbeButton(actions, offer, peer);
+            groupActions.probe = true;
+          }
         }
         if (streamOrdinaryRetryAvailable) {
+          groupActions.ordinary = true;
           const button = addButton(actions,'改用普通接收',()=>retryStreamAsOrdinary(job,offer,file),'secondary small-button');
           trackReceiveAction(button, job, 'retry-ordinary');
         }
@@ -5553,9 +5614,17 @@ function renderRoomFiles() {
     top.append(elem('strong', '', peer ? peerDisplayName(peer) : uiText('已离线设备')),
       elem('small', '', fileCountText(entries.length)));
     group.append(top);
+    const groupActions = {probe:false, ordinary:false};
     for (const {offer, file, job} of entries) {
-      appendFileRow(group, file, offer, job);
+      appendFileRow(group, file, offer, job, groupActions);
       receiveCount += 1;
+    }
+    if (groupActions.probe && streamProbePhase(peer) === 'unconfirmed') {
+      const hint = elem('div', 'item-info stream-probe-feedback');
+      hint.append(elem('span', '', groupActions.ordinary ?
+        tr('未确认对端支持流式接收，可使用普通接收。', 'Couldn’t confirm streaming support. You can still use Receive.') :
+        tr('未确认对端支持流式接收。', 'Couldn’t confirm streaming support.')));
+      group.append(hint);
     }
     // Retained jobs are not live shares and cannot join Receive all.
     const pending = entries.filter(({offer, file}) => offer && file.status === 'pending');
@@ -5814,6 +5883,7 @@ function leaveRoomLocally() {
   for (const peer of state.peers.values()) {
     clearTimeout(peer.connectTimer);
     clearTimeout(peer.receiveDrain?.timer);
+    clearStreamProbe(peer);
     peer.pc.close();
   }
   state.peers.clear();

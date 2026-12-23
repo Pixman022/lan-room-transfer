@@ -5699,6 +5699,129 @@ test('additional DataChannel cannot replace the verified stream-capable channel 
 });
 
 
+// Observable render/button evidence and controlled controller timers for the probe.
+async function streamProbeTestRoom() {
+  const t = await linkedFilePeers({receiverQa:true});
+  const h = t.receiver;
+  const offer = {peerId:'sender',offerId:'probe-offer',files:[
+    {id:'A',name:'first.txt',size:5,status:'pending'},
+    {id:'B',name:'second.txt',size:5,status:'pending'}
+  ]};
+  h.state.offers.set('sender:probe-offer',offer);
+  const root = h.elements.get('incoming-requests');
+  root.replaceChildren = (...nodes) => {root.rendered=nodes;};
+  h.run(`window.showSaveFilePicker=async()=>{throw Error('probe must not open a picker')};
+    const createNodeForProbeTest=document.createElement;
+    document.createElement=tag=>{
+      const node=createNodeForProbeTest(tag);
+      node.testTag=tag; node.testChildren=[];
+      node.append=(...children)=>node.testChildren.push(...children);
+      return node;
+    };`);
+  const visit = node => [node,...(node.testChildren||[]).flatMap(visit)];
+  const nodes = () => root.rendered.flatMap(visit);
+  const buttons = label => nodes().filter(n=>n.testTag==='button'&&n.textContent===label);
+  const hints = () => nodes().filter(n=>n.className==='item-info stream-probe-feedback')
+    .map(n=>n.testChildren[0].textContent);
+  const render = () => h.run('renderRoomFiles()');
+  const probe = () => h.run("detectStreamCapability(state.offers.get('sender:probe-offer'))");
+  const probes = () => messagesOf(t.receiverMessages,'stream-hello').length;
+  const pendingTimer = () => [...h.timers.entries()].find(([,timer])=>timer.ms===5000);
+  const nowExpires = () => {
+    const timer = pendingTimer();
+    assert.ok(timer,'one bounded probe timer');
+    h.timers.delete(timer[0]);
+    timer[1].cb();
+  };
+  render();
+  return {t,h,offer,render,buttons,hints,probe,probes,pendingTimer,nowExpires};
+}
+
+test('QA stream probe feedback deduplicates, expires once per sender and keeps ordinary receive',async()=>{
+  const s=await streamProbeTestRoom(), {h,t}=s;
+  const probeButton=s.buttons('检测流式支持')[0];
+  probeButton.emit('click');
+  // Imperative mirror/stale clicks also cannot send extra probes during the wait.
+  s.probe();
+  assert.equal(s.probes(),1,'one manual probe while awaiting a reply');
+  assert.equal(s.buttons('检测中…').length,2);
+  assert.ok(s.buttons('检测中…').every(button=>button.disabled));
+  assert.equal(s.hints().length,0);
+  assert.equal(h.state.jobs.length,0);
+  assert.ok(s.buttons('接收').every(button=>button.disabled===false));
+  s.nowExpires();
+  assert.deepEqual(s.hints(),['未确认对端支持流式接收，可使用普通接收。']);
+  assert.ok(s.buttons('重新检测').every(button=>button.disabled===false));
+  assert.equal(s.pendingTimer(),undefined);
+  assert.equal(s.probes(),1,'timeout never re-probes automatically');
+  assert.equal(messagesOf(t.receiverMessages,'request-file').length,0,'timeout never starts an ordinary receive');
+  assert.equal(messagesOf(t.receiverMessages,'stream-request').length,0);
+  h.run('homeEnglish=true;renderRoomFiles()');
+  assert.deepEqual(s.hints(),['Couldn’t confirm streaming support. You can still use Receive.']);
+  assert.equal(s.buttons('Check again').length,2);
+  s.buttons('Check again')[0].emit('click');
+  assert.equal(s.probes(),2,'a manual repeat gets a fresh wait');
+  assert.equal(s.hints().length,0);
+  s.nowExpires();
+  assert.deepEqual(s.hints(),['Couldn’t confirm streaming support. You can still use Receive.']);
+  assert.equal(h.state.jobs.length,0);
+});
+
+test('QA stream probe feedback accepts a verified late capability, not mismatched or duplicate replies',async()=>{
+  const s=await streamProbeTestRoom(), {h,t}=s;
+  s.probe(); s.nowExpires();
+  const type={kind:'stream-capability',version:SV,chunkBytes:SC,windowBytes:SW,
+    headerBytes:streamProtocol.STREAM_HEADER_BYTES};
+  const deliver=msg=>t.b.channel.onmessage({data:JSON.stringify(msg)});
+  deliver({...type,chunkBytes:SC+1});
+  assert.equal(s.hints().length,1);
+  assert.notEqual(t.b.streamReceiveVersion,SV);
+  deliver(type);
+  assert.equal(t.b.streamReceiveVersion,SV);
+  assert.equal(t.b.streamResumeVersion,0);
+  assert.equal(s.hints().length,0);
+  assert.ok(s.buttons('接收并保存（测试）').every(button=>button.disabled===false));
+  assert.equal(s.buttons('接收并保存（测试）').length,2);
+  const timer=h.run('toastTimer');
+  deliver(type);
+  assert.equal(h.run('toastTimer'),timer,'duplicate acknowledgement does not create a new toast');
+  assert.equal(h.state.jobs.length,0);
+});
+
+test('QA stream probe feedback neither offers nor inherits a probe on unavailable or replaced paths',async()=>{
+  const s=await streamProbeTestRoom(), {h,t}=s;
+  h.run('delete window.showSaveFilePicker;renderRoomFiles()');
+  assert.equal(s.buttons('检测流式支持').length,0);
+  s.probe();
+  assert.equal(s.probes(),0);
+  h.run('window.showSaveFilePicker=async()=>null');
+  t.b.verified=false;
+  s.render(); s.probe();
+  assert.equal(s.buttons('检测流式支持').length,0);
+  assert.equal(s.probes(),0);
+  t.b.verified=true;
+  s.probe();
+  const old=s.pendingTimer();
+  assert.ok(old);
+  // Transport invalidation must clear the timer even without an active receive.
+  t.b.channel.onclose();
+  assert.equal(h.timers.has(old[0]),false);
+  assert.equal(s.hints().length,0);
+  assert.equal(s.buttons('检测中…').length,0);
+  h.run("dropPeer('sender','sender-generation')");
+  await h.run("createPeer('sender','Desktop',false,'next-sender-generation',4)");
+  const newPeer=h.state.peers.get('sender');
+  const replacement={label:'room-files',ordered:true,readyState:'open',bufferedAmount:0,send(){}};
+  newPeer.pc.ondatachannel({channel:replacement});
+  newPeer.ready=true;newPeer.verified=true;newPeer.remoteReady=true;
+  h.state.offers.set('sender:probe-offer',s.offer);
+  s.render();
+  old[1].cb();
+  assert.equal(s.hints().length,0,'retired callbacks cannot mark a new channel unconfirmed');
+  assert.equal(s.buttons('检测流式支持').length,2);
+  assert.equal(newPeer.streamHelloRequested,false);
+});
+
 // Both endpoints now use actual app.js controllers. Only the DataChannel
 // and authorized writer are simulated; no native picker or real LAN claim.
 async function actualStreamPeers({size=SW+SC+19,holdWrite=false,receiverQa=true}={}) {
@@ -5717,6 +5840,7 @@ async function actualStreamPeers({size=SW+SC+19,holdWrite=false,receiverQa=true}
     async close(){closes++;},async abort(){aborts++;}};
   t.receiver.state.testWritable=writable;
   const start=()=>t.receiver.run("startStreamReceive(state.offers.get('sender:stream-offer'),state.offers.get('sender:stream-offer').files[0],state.testWritable)");
+  t.receiver.run("window.showSaveFilePicker=async()=>{throw Error('capability probe must not invoke a picker')}");
   t.receiver.run("detectStreamCapability(state.offers.get('sender:stream-offer'))");
   if(receiverQa)await flushUntil(()=>t.b.streamReceiveVersion===SV);
   return {t,source,offer,start,release,writable,sink,get writes(){return writes;},get closes(){return closes;},get aborts(){return aborts;}};
