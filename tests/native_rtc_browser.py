@@ -1129,6 +1129,9 @@ def stream_quota_ordinary_attempt(a, b):
         assert metrics["cleanupState"]=="confirmed" and not metrics["channelBarrierPending"] and not failed["url"],failed
         assert other_link.get_attribute("href")==prior_url
         b.set_viewport_size({"width":390,"height":844})
+        # Mobile opens on Share; activate the actual Receive tab after resizing.
+        b.locator("#receive-tab").click(timeout=10000)
+        assert b.locator("#receive-tab").get_attribute("aria-selected")=="true"
         zh_hint=row.get_by_text("将从头接收，可能占用更多内存。",exact=True)
         zh_hint.wait_for(state="visible",timeout=10000)
         b.locator("#room-language").click(timeout=10000)
