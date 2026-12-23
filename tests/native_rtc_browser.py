@@ -160,6 +160,27 @@ window.__rtcPickerFixture=async()=>{
   };
   window.__rtcRemove=()=>root.removeEntry(name);
 };
+window.__rtcPinStream=()=>{
+  const job=state.active, s=job?.streamSession;
+  if(!s?.started) throw Error('stream not started');
+  window.__rtcStreamPin={job,s,peer:s.peer,channel:s.channel,ws:state.ws};
+};
+window.__rtcStreamResumeEvidence=name=>{
+  const p=window.__rtcStreamPin, job=state.jobs.find(j=>j.name===name);
+  const peer=job && state.peers.get(job.peerId);
+  return {sameJob:job===p.job, sameWriter:p.s.done?.status==='saved',
+    newSocket:state.ws!==p.ws,newPeer:peer!==p.peer,newChannel:peer?.channel!==p.channel,
+    verified:!!peer?.ready&&!!peer.verified,native:peer?.channel instanceof RTCDataChannel,
+    resumedBytes:job?.resumedBytes,resumeCount:job?.resumeCount,saved:job?.streamSaved,
+    recovering:job?.recovering,phase:p.s.receiver.phase};
+};
+window.__rtcSeedDestination=async()=>{
+  const root=await navigator.storage.getDirectory();
+  const handle=await root.getFileHandle('rtc-app-fixture.bin',{create:true});
+  const w=await handle.createWritable();
+  await w.write('prior committed contents');
+  await w.close();
+};
 window.__rtcWatchStreamSource=name=>{
   const file=[...state.outbound.values()].flatMap(files=>[...files.values()])
     .find(f=>f.name===name);
@@ -1036,6 +1057,48 @@ def ordinary_buffer_benchmark(a, b):
     # Restore the production limits after the test.
     a.evaluate("window.__rtcBenchConfigure([512,384]); window.__rtcBenchResult()")
 
+def stream_resume_attempt(a, b):
+    # Use native RTC, actual signaling reconnect and one authorized OPFS
+    # transaction. No prefix reread or Blob retention on the receiver.
+    name = "native-stream-resume.bin"
+    offset = 4 * 1024 * 1024
+    payload = bytes(range(251)) * 28000 + b"!"
+    a.locator("#send-files").set_input_files(
+        [{"name":name,"mimeType":"application/octet-stream","buffer":payload}])
+    a.locator("#sent-files").get_by_text(name, exact=True).wait_for(timeout=8000)
+    a.evaluate("([name,offset])=>window.__rtcGateSource(name,offset)", [name,offset])
+    b.evaluate("window.__rtcPickerFixture()")
+    b.evaluate("window.__rtcSeedDestination()")
+    row = b.locator("#incoming-requests .file-row").filter(has_text=name)
+    row.wait_for(timeout=15000)
+    detect = row.get_by_role("button", name="检测流式支持", exact=True)
+    if detect.count(): detect.click(timeout=8000)
+    row.get_by_role("button", name="接收并保存（测试）", exact=True).click()
+    a.wait_for_function("() => window.__rtcSourceHeld()", timeout=30000)
+    b.wait_for_function("offset => window.__rtcReceiveEvidence().received===offset",arg=offset,timeout=30000)
+    b.evaluate("window.__rtcPinStream()")
+    original = b.evaluate("name=>window.__rtcSaved(name)",name)
+    assert original["digest"]==hashlib.sha256(b"prior committed contents").hexdigest(),original
+    try:
+        b.evaluate("window.__rtcCloseSignal()")
+        b.wait_for_function("""name => {
+          const e=window.__rtcStreamResumeEvidence(name);
+          return e.recovering && e.phase==='paused';
+        }""",arg=name,timeout=8000)
+    finally:
+        a.evaluate("window.__rtcReleaseSource()")
+    row.locator(".transfer-status.saved").filter(has_text="已保存").wait_for(timeout=100000)
+    result = b.evaluate("name=>window.__rtcSaved(name)",name)
+    evidence = b.evaluate("name=>window.__rtcStreamResumeEvidence(name)",name)
+    assert all(evidence[k] for k in ("sameJob","sameWriter","newSocket","newPeer","newChannel","verified","native","saved")),evidence
+    assert evidence["resumedBytes"]==offset and evidence["resumeCount"]==1,evidence
+    assert result["bytes"]==len(payload) and result["digest"]==hashlib.sha256(payload).hexdigest(),result
+    assert result["metrics"]["peakPendingBytes"]<=512*1024 and result["chunks"]==0 and result["url"] is None,result
+    b.evaluate("window.__rtcRemove()")
+    print("STREAM_RESUME_NATIVE",json.dumps({"evidence":evidence,"result":result}),flush=True)
+    return "passed"
+
+
 def large_stream_attempt(a, b):
     # Real application sender, native verified RTC and transactional OPFS.
     # The OS picker is replaced only by an authorized temporary OPFS handle.
@@ -1172,6 +1235,7 @@ def app_attempt(browser, *, midpath=None):
         with b.expect_download(timeout=30000) as info:
             link.click(timeout=30000)
         assert Path(info.value.path()).read_bytes() == b"native normal"
+        stream_resume_attempt(a, b)
         heartbeat_fault_attempt(a, b)
         signal_close_attempt(a, b)
         interrupted_batch_attempt(a, b)
@@ -1190,6 +1254,10 @@ def app_attempt(browser, *, midpath=None):
 with sync_playwright() as p:
     binary = os.getenv("CHROMIUM_BINARY")
     browser = p.chromium.launch(headless=True, **({"executable_path": binary} if binary else {}))
+    if os.getenv("SAMEWAVE_STREAM_RESUME_ONLY"):
+        print("STREAM_RESUME_RTC_RESULT", app_attempt(browser, midpath=stream_resume_attempt), flush=True)
+        browser.close()
+        raise SystemExit(0)
     if os.getenv("SAMEWAVE_MIDPATH_BIDIRECTIONAL_ONLY"):
         print("MIDPATH_BIDIRECTIONAL_RTC_RESULT", app_attempt(browser, midpath=midpath_bidirectional_attempt), flush=True)
         browser.close()

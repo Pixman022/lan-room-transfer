@@ -46,3 +46,13 @@ test('wire frames bind a valid connection attempt and reject wrong magic/attempt
   for(const extra of [{version:2},{attempt:2},{offerId:'c'},{fileId:'d'}])
     assert.equal(sameStreamAttempt({...scope,version:STREAM_VERSION,...extra},scope),false);
 });
+
+test('resume send window starts at acknowledged offset and rejects invalid checkpoints',()=>{
+  const r=createStreamSendWindow(600000,16384);
+  assert.equal(r.sent,16384);assert.equal(r.written,16384);
+  assert.equal(r.acknowledge(16384),false);
+  r.recordSent(16384);
+  assert.equal(r.acknowledge(32768),true);
+  assert.equal(createStreamSendWindow(19,19).credit,0);
+  for (const offset of [-1,1,1.5,600001,NaN]) assert.throws(()=>createStreamSendWindow(600000,offset));
+});

@@ -1,7 +1,7 @@
 // EXPERIMENTAL: used only by explicitly negotiated QA-mode receives.
 // Caller must supply a newly opened, uncommitted FileSystemWritableFileStream
 // (keepExistingData:false) and negotiate receiver credit before accepting bytes.
-import { createIncrementalSha256, isSha256Hex } from './checksum.js';
+import { createIncrementalSha256, snapshotSha256Hex, isSha256Hex } from './checksum.js';
 
 import { STREAM_CHUNK_BYTES, STREAM_WINDOW_BYTES } from './stream-protocol.js';
 export { STREAM_CHUNK_BYTES, STREAM_WINDOW_BYTES };
@@ -18,7 +18,8 @@ export function createStreamReceiver({size, writable, onWritten = () => {}}) {
   const queue = [];
   let resolveResult;
   const result = new Promise(resolve => { resolveResult = resolve; });
-  const active = () => phase === 'receiving' || phase === 'draining';
+  let pausePromise = null, resolvePause = null, checkpoint = null;
+  const active = () => ['receiving','draining','pausing','paused'].includes(phase);
   const pending = () => accepted - written;
   const credit = () => phase === 'receiving'
     ? Math.min(STREAM_WINDOW_BYTES - pending(), size - accepted) : 0;
@@ -29,6 +30,9 @@ export function createStreamReceiver({size, writable, onWritten = () => {}}) {
   async function stop(status, reason) {
     if (!active() && phase !== 'committing') return result;
     phase = 'aborting';
+    resolvePause?.(null);
+    resolvePause = null;
+    checkpoint = null;
     queue.length = 0;
     hash = null;
     let cleanupError = null;
@@ -51,7 +55,13 @@ export function createStreamReceiver({size, writable, onWritten = () => {}}) {
         // Absolute acknowledged bytes; never grant credit for queued bytes.
         onWritten(written);
       }
-      if (phase === 'draining') {
+      if (phase === 'pausing') {
+        if (accepted !== written) throw Error('incomplete pause');
+        checkpoint = Object.freeze({offset:written, prefixSha256:snapshotSha256Hex(hash)});
+        phase = 'paused';
+        resolvePause(checkpoint);
+        resolvePause = null;
+      } else if (phase === 'draining') {
         if (written !== size) throw Error('incomplete write');
         // Commit is a one-way boundary. Once close has been invoked, a
         // concurrent cancel must wait for its true result, not claim rollback.
@@ -87,6 +97,23 @@ export function createStreamReceiver({size, writable, onWritten = () => {}}) {
       return false;
     }
   }
+  // Freeze input immediately, finish only already accepted writes, then
+  // attest the exact disk prefix. No write, credit or close while paused.
+  function pause() {
+    if (phase === 'paused') return Promise.resolve(checkpoint);
+    if (phase === 'pausing') return pausePromise;
+    if (phase !== 'receiving') return Promise.resolve(null);
+    phase = 'pausing';
+    pausePromise = new Promise(resolve => { resolvePause = resolve; });
+    void drain();
+    return pausePromise;
+  }
+  function resume() {
+    if (phase !== 'paused' || accepted !== written) return false;
+    phase = 'receiving';
+    checkpoint = pausePromise = null;
+    return true;
+  }
   function finish(expectedHash) {
     if (phase !== 'receiving') return result;
     try {
@@ -104,7 +131,7 @@ export function createStreamReceiver({size, writable, onWritten = () => {}}) {
   function cancel(reason = 'cancelled') {
     return active() ? stop('cancelled', reason) : result;
   }
-  return {push, finish, cancel, result, get phase() {return phase;},
+  return {push, pause, resume, finish, cancel, result, get phase() {return phase;},
     get credit() {return credit();},
     get stats() {return {accepted, written, pendingBytes:active() ? pending() : 0, peakPending};}};
 }

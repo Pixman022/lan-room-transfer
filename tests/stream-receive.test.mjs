@@ -171,3 +171,47 @@ test('commit rejection reports failure and attempts cleanup',async()=>{
   assert.equal(done.reason,'permission revoked');
   assert.equal(w.calls.closes,1);assert.equal(w.calls.aborts,1);
 });
+
+test('pause drains accepted frames, advertises zero credit, and resumes the same transaction',async()=>{
+  const held=deferred(), w=writer({write:()=>held.promise});
+  const prefix=new Uint8Array(WINDOW).fill(23), tail=new Uint8Array(19).fill(187);
+  const r=createStreamReceiver({size:prefix.length+tail.length,writable:w.writable});
+  for(let i=0;i<WINDOW;i+=CHUNK) assert.ok(r.push(prefix.subarray(i,i+CHUNK)));
+  const pausing=r.pause();
+  assert.equal(r.phase,'pausing');
+  assert.equal(r.credit,0);
+  assert.equal(r.push(tail),false);
+  assert.equal(r.resume(),false);
+  assert.equal(r.stats.written,0);
+  held.resolve();
+  const checkpoint=await pausing;
+  assert.deepEqual(checkpoint,{offset:WINDOW,prefixSha256:digest(prefix)});
+  assert.equal(r.phase,'paused');
+  assert.equal(r.stats.pendingBytes,0);
+  assert.equal(w.calls.closes,0);
+  assert.deepEqual(await r.pause(),checkpoint);
+  assert.equal(r.resume(),true);
+  assert.ok(r.push(tail));
+  assert.deepEqual(await r.pause(),{offset:WINDOW+19,
+    prefixSha256:createHash('sha256').update(prefix).update(tail).digest('hex')});
+  assert.equal(r.resume(),true);
+  assert.equal((await r.finish(createHash('sha256').update(prefix).update(tail).digest('hex'))).status,'saved');
+  assert.equal(w.calls.bytes,WINDOW+19);
+  assert.equal(w.calls.closes,1);
+  assert.equal(w.calls.aborts,0);
+});
+
+for (const fault of ['cancel','write-error']) {
+  test('pause is invalidated by '+fault,async()=>{
+    const held=deferred(), w=writer({write:()=>held.promise});
+    const r=createStreamReceiver({size:CHUNK,writable:w.writable});
+    assert.ok(r.push(new Uint8Array(CHUNK)));
+    const p=r.pause();
+    if(fault==='cancel') { void r.cancel(); held.resolve(); }
+    else held.reject(Error('disk unavailable'));
+    assert.equal(await p,null);
+    assert.equal((await r.result).status,fault==='cancel'?'cancelled':'failed');
+    assert.equal(r.resume(),false);
+    assert.equal(w.calls.closes,0);assert.equal(w.calls.aborts,1);
+  });
+}

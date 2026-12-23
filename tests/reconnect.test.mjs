@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { readFileSync } from 'node:fs';
 import { isHostCandidateLine, inspectSelectedPath as inspectRealPath } from '../public/route-policy.js';
-import { sha256Hex as realSha256Hex, isSha256Hex as realIsSha256Hex, verifySha256 as realVerifySha256, WEBCRYPTO_BLOB_LIMIT, createIncrementalSha256 } from '../public/checksum.js';
+import { sha256Hex as realSha256Hex, isSha256Hex as realIsSha256Hex, verifySha256 as realVerifySha256, WEBCRYPTO_BLOB_LIMIT, createIncrementalSha256, snapshotSha256Hex } from '../public/checksum.js';
 
 import { createRoomShareLink, parseRoomShareHash, normalizeRoomCode } from '../public/room-code.js';
 import * as streamProtocol from '../public/stream-protocol.js';
@@ -143,7 +143,7 @@ function harness({debug = false, realRoutePolicy = false, realChecksum = false, 
     navigator: {userAgent: 'TestBrowser'}, crypto: {randomUUID: () => 'test-uuid'},
     Blob, ArrayBuffer, Map, Set, Date, Promise, console: testConsole,
     URL: {createObjectURL: blob => { savedBlobs.push(blob); return 'blob:test-file'; }, revokeObjectURL(url) { revokedUrls.push(url); }},
-    WEBCRYPTO_BLOB_LIMIT, createIncrementalSha256, performance, ...streamProtocol, createStreamReceiver,
+    WEBCRYPTO_BLOB_LIMIT, createIncrementalSha256, snapshotSha256Hex, performance, ...streamProtocol, createStreamReceiver,
     sha256Hex: realChecksum ? realSha256Hex : async () => 'a'.repeat(64),
     isSha256Hex: realChecksum ? realIsSha256Hex : value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value),
     verifySha256: realChecksum ? realVerifySha256 : async (blob, hash) => blob.size === 5 && hash === 'a'.repeat(64),
@@ -5541,7 +5541,7 @@ test('QA stream transport negotiates, bounds source reads, writes exact large fi
     }
   }});
   assert.deepEqual(s.controls.find(x=>x.kind==='stream-capability'),{
-    kind:'stream-capability',version:SV,chunkBytes:SC,windowBytes:SW,headerBytes:SH});
+    kind:'stream-capability',version:SV,chunkBytes:SC,windowBytes:SW,headerBytes:SH,resumeVersion:1});
   sendStreamControl(s.t,'stream-request');
   await flushUntil(()=>s.bytes===SW&&[...s.t.sender.transportTimers.values()].some(x=>x.ms===45));
   assert.equal(s.reads,2,'two 256 KiB batches fill the initial window');
@@ -5830,6 +5830,7 @@ for(const abortFails of [false,true]){
 
 test('stream signal recovery discards the writer and never auto-receives a Blob',async()=>{
   const s=await actualStreamPeers({holdWrite:true});
+  s.t.b.streamResumeVersion=0; // Legacy v1 peer, no resume extension.
   assert.equal(s.start(),true);
   const job=s.t.receiver.state.active,session=job.streamSession;
   await flushUntil(()=>session.receiver.stats.pendingBytes===SW);
@@ -5994,6 +5995,7 @@ test('stream diagnostics report only bounded numeric storage metrics and confirm
 
 test('unsettled writer blocks a new stream until actual abort result after recovery',async()=>{
   const s=await actualStreamPeers({holdWrite:true});
+  s.t.b.streamResumeVersion=0; // Legacy v1 peer, no resume extension.
   const h=s.t.receiver;
   let finishAbort;
   s.writable.abort=()=>new Promise(resolve=>{finishAbort=resolve;});
@@ -6675,4 +6677,130 @@ test('invalid names and file selection use localized temporary toasts', () => {
   assert.equal(t.elements.get('toast').hidden, true);
   assert.equal(t.elements.get('toast-message').textContent, '');
   assert.equal(t.run('lastToastText'), '');
+});
+
+async function freshStreamPeers(s, {legacy=false, wrongCatalog=false, ignorePayload=false, intercept=()=>false}={}) {
+  const t=s.t;
+  const a=await t.sender.run('createPeer("receiver","Phone",true,"receiver-generation",1,true)');
+  const b=await t.receiver.run('createPeer("sender","Desktop",false,"sender-generation",1,true)');
+  b.pc.ondatachannel({channel:{label:'room-files',ordered:true,readyState:'open',bufferedAmount:0,send(){}}});
+  for(const peer of [a,b]) {
+    peer.channel.ordered=true;peer.channel.readyState='open';
+    peer.ready=peer.verified=peer.remoteReady=true;
+    peer.pc.connectionState=peer.pc.iceConnectionState='connected';
+  }
+  const payload=[],requests=[];
+  a.channel.send=data=>{
+    if(data instanceof ArrayBuffer) {
+      payload.push(data.byteLength-SH);
+      if(ignorePayload)return;
+    } else {
+      let msg=JSON.parse(data);
+      if(legacy && msg.kind==='stream-capability') {delete msg.resumeVersion;data=JSON.stringify(msg);}
+      if(intercept(msg))return;
+    }
+    setImmediate(()=>b.channel.onmessage({data}));
+  };
+  b.channel.send=data=>{
+    const msg=JSON.parse(data);
+    if(msg.kind==='stream-request')requests.push(msg);
+    setImmediate(()=>a.channel.onmessage({data}));
+  };
+  t.sender.state.ownOffers=[{offerId:'stream-offer',files:s.offer.files.map(f=>({id:f.id,
+    name:wrongCatalog?'other.bin':f.name,size:f.size}))}];
+  t.sender.run('syncSharedOffers(state.peers.get("receiver"))');
+  return {a,b,payload,requests};
+}
+
+for (const fault of ['none','source-changed','legacy','wrong-catalog','wrong-start','cancel','timeout']) {
+  test('stream same-page recovery: '+fault,async()=>{
+    const s=await actualStreamPeers({holdWrite:true});
+    assert.equal(s.start(),true);
+    const h=s.t.receiver,job=h.state.active,session=job.streamSession;
+    await flushUntil(()=>session.receiver.stats.pendingBytes===SW);
+    const oldChannel=s.t.b.channel;
+    h.FakeWebSocket.sockets[0].close();
+    assert.equal(h.state.active,job);
+    assert.equal(job.recovering,true);
+    assert.equal(session.receiver.phase,'pausing');
+    assert.equal(session.receiver.credit,0);
+    assert.equal(job.received,0);
+    assert.equal(s.closes,0);
+    oldChannel.onmessage({data:new ArrayBuffer(SC)});
+    s.release();
+    await flushUntil(()=>session.checkpoint?.offset===SW);
+    assert.equal(session.receiver.phase,'paused');
+    assert.equal(job.received,SW);
+    assert.equal(s.aborts,0);
+    if(fault==='source-changed')s.t.sender.state.outbound.get('stream-offer').set('stream-file',new Blob([new Uint8Array(s.source.size).fill(68)]));
+    if(fault==='cancel'){
+      h.run('cancelJob(state.active)');
+      await flushUntil(()=>!job.streamSession);
+      assert.equal(job.cancelled,true);assert.equal(s.aborts,1);assert.equal(s.closes,0);
+      return;
+    }
+    const next=await freshStreamPeers(s,{legacy:fault==='legacy',wrongCatalog:fault==='wrong-catalog',
+      intercept:msg=>{
+        if(fault==='wrong-start'&&msg.kind==='stream-start'){
+          setImmediate(()=>next.b.channel.onmessage({data:JSON.stringify({...msg,offset:0})}));
+          return true;
+        }
+        return fault==='timeout'&&msg.kind==='stream-start';
+      }});
+    if(fault==='wrong-catalog'||fault==='timeout'){
+      if(fault==='timeout')await flushUntil(()=>job.streamSession?.resumePending);
+      else await flushUntil(()=>h.state.offers.has('sender:stream-offer'));
+      // Actual expiry callback, no restarted wait budget.
+      const timer=h.timers.get(job.timer);
+      assert.ok(timer.ms<=90000);
+      h.timers.delete(job.timer);timer.cb();
+    }
+    if(fault==='none'){
+      await flushUntil(()=>job.streamSaved);
+      assert.equal(h.state.jobs[0],job);assert.equal(job.resumeCount,1);assert.equal(job.resumedBytes,SW);
+      assert.equal(s.closes,1);assert.equal(s.aborts,0);
+      assert.equal(s.sink.digest('hex'),await realSha256Hex(s.source));
+      assert.equal(next.requests.length,1);
+      assert.equal(next.requests[0].offset,SW);
+      assert.equal(next.requests[0].prefixSha256,await realSha256Hex(s.source.slice(0,SW)));
+      assert.equal(next.payload.reduce((a,b)=>a+b,0),s.source.size-SW);
+      assert.equal(job.streamMetrics.peakPendingBytes,SW);
+    } else {
+      await flushUntil(()=>!job.streamSession);
+      assert.equal(s.aborts,1);assert.equal(s.closes,0);assert.equal(job.streamSaved,false);
+      if(fault==='source-changed')assert.match(job.status,/不一致/);
+      if(fault==='wrong-catalog'||fault==='legacy')assert.equal(next.requests.length,0);
+      if(fault==='source-changed')assert.equal(next.payload.length,0);
+      if(fault==='timeout')assert.match(job.status,/恢复超时/);
+    }
+    assert.equal(h.savedBlobs.length,0);
+  });
+}
+
+test('stream recovery repeats without extending the initial pending deadline or replacing the writer',async()=>{
+  const s=await actualStreamPeers({holdWrite:true});
+  assert.equal(s.start(),true);
+  const h=s.t.receiver, job=h.state.active, session=job.streamSession;
+  await flushUntil(()=>session.receiver.stats.pendingBytes===SW);
+  h.run('dropPeer("sender")');
+  s.release();
+  await flushUntil(()=>session.checkpoint?.offset===SW);
+  const deadline=session.recoveryUntil;
+  const next=await freshStreamPeers(s,{ignorePayload:true,intercept:m=>['stream-start','stream-end'].includes(m.kind)});
+  await flushUntil(()=>session.resumePending && next.requests.length===1);
+  assert.equal(session.receiver.phase,'paused');
+  // Raw ordinary controls on the replacement cannot finish the disk job.
+  next.b.channel.onmessage({data:JSON.stringify({kind:'file-error',fileId:'stream-file',message:'unrelated'})});
+  assert.equal(h.state.active,job);
+  assert.equal(session.stopStatus,null);
+  h.run('dropPeer("sender")');
+  await flushUntil(()=>job.recovering && session.checkpoint?.offset===SW);
+  assert.equal(session.recoveryUntil,deadline);
+  const last=await freshStreamPeers(s);
+  await flushUntil(()=>job.streamSaved);
+  assert.equal(job.peerRecoveryCount,2);
+  assert.equal(job.resumeCount,1);
+  assert.equal(s.closes,1);assert.equal(s.aborts,0);
+  assert.equal(last.requests[0].offset,SW);
+  assert.equal(s.sink.digest('hex'),await realSha256Hex(s.source));
 });
