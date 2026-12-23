@@ -9,6 +9,7 @@ import { generateRandomRoomCode, normalizeRoomCode, createRoomShareLink, parseRo
 // Advisory only: the receiver still buffers complete files in browser memory.
 const LARGE_FILE_WARNING_BYTES = 32 * 1024 * 1024;
 const CHUNK_SIZE = 16 * 1024;
+const RECEIVE_SEGMENT_FRAMES = 64; // At most 1 MiB of raw frames per Blob.
 const PATH_CHECK_CHUNKS = 16;
 // Read at most one path-check interval at a time, but keep the wire
 // frames at 16 KiB. QA stream credit still governs its own per-frame reads.
@@ -231,6 +232,7 @@ const englishMessages = {
   "文件校验超时": "Verification timed out",
   "文件 SHA-256 校验失败，已丢弃数据": "SHA-256 verification failed. Data discarded.",
   "文件校验失败": "File verification failed",
+  "无法缓存文件，已停止接收": "Could not buffer the file. Receiving stopped.",
   "发送方读取失败": "Sender could not read the file",
   "数据块超过允许大小": "Invalid data chunk size",
   "设备直连状态已改变，已停止发送": "Direct connection changed. Transfer stopped.",
@@ -2448,6 +2450,17 @@ async function receiveChannel(peer, data) {
     } else countTransfer(peer, 'error-ignored-mismatch');
   }
 }
+// Keep completed segments and a short tail in the same list so existing
+// cancel, retry and teardown paths release both. Only copy the new tail.
+// Blob storage still grows with file size until the download is cleared.
+function appendLargeReceiveFrame(parts, data) {
+  parts.push(data);
+  const start = parts.length - RECEIVE_SEGMENT_FRAMES;
+  if (start < 0 || !(parts[start] instanceof ArrayBuffer)) return;
+  const segment = new Blob(parts.slice(start));
+  parts.splice(start, RECEIVE_SEGMENT_FRAMES, segment);
+}
+
 function handleBinary(peer, data) {
   const job = state.active;
   if (job?.streamSession?.peer === peer) {
@@ -2475,8 +2488,17 @@ function handleBinary(peer, data) {
       } catch (err) {
         failActive('文件校验失败'); return;
       }
+      try {
+        appendLargeReceiveFrame(job.chunks, data);
+      } catch {
+        // Keep the ordered channel occupied until the old send terminates.
+        cancelJob(job);
+        showToast('无法缓存文件，已停止接收', 'error');
+        return;
+      }
+    } else {
+      job.chunks.push(data);
     }
-    job.chunks.push(data);
   }
   if (QA_MODE && data.byteLength > 0) {
     if (job.wireFirstByteAt === undefined) job.wireFirstByteAt = Date.now();
@@ -3250,8 +3272,11 @@ function validResumeOffset(offset, size) {
 function canRetainReceivePrefix(job) {
   return Boolean(job.resumeEligible && !job.cancelled && !job.url &&
     validResumeOffset(job.received, job.size) && Array.isArray(job.chunks) &&
-    job.chunks.every(chunk => chunk instanceof ArrayBuffer) &&
-    job.chunks.reduce((n, chunk) => n + chunk.byteLength, 0) === job.received &&
+    job.chunks.reduce((total, part) => {
+      if (part instanceof ArrayBuffer && part.byteLength > 0) return total + part.byteLength;
+      if (job.size > WEBCRYPTO_BLOB_LIMIT && part instanceof Blob && part.size > 0) return total + part.size;
+      return NaN;
+    }, 0) === job.received &&
     (job.size <= WEBCRYPTO_BLOB_LIMIT || job.receiveHash));
 }
 function discardReceivePrefix(job) {
