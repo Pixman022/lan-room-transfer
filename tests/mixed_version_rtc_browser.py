@@ -51,7 +51,8 @@ window.__interopPin = () => {
     if (typeof event.data !== 'string') return;
     const data = JSON.parse(event.data);
     if (data.kind?.startsWith('stream-') || data.kind === 'request-file') {
-      messages.push({kind:data.kind,version:data.version,resumeVersion:data.resumeVersion,offset:data.offset});
+      messages.push({kind:data.kind,version:data.version,
+        hasResumeVersion:Object.hasOwn(data,'resumeVersion'), hasOffset:Object.hasOwn(data,'offset')});
     }
   });
   window.__interopOnOriginal = () => ({messages, same:
@@ -297,7 +298,7 @@ def older_qa_stream(a,b,folder):
     status = evidence(b)
     assert status["receiveStream"] == 1 and status["receiveResume"] == 0 and status["jobs"] == [],status
     cap = [m for m in original(b) if m["kind"] == "stream-capability"]
-    assert len(cap) == 1 and cap[0]["version"] == 1 and "resumeVersion" not in cap[0], cap
+    assert len(cap) == 1 and cap[0]["version"] == 1 and not cap[0]["hasResumeVersion"],cap
     stream.click(timeout=15000)
     row.locator(".transfer-status.saved").wait_for(timeout=45000)
     file = b.evaluate("window.__interopRead()")
@@ -310,7 +311,7 @@ def older_qa_stream(a,b,folder):
     controls = original(a)
     assert not any(m["kind"] == "request-file" for m in controls),controls
     requests = [m for m in controls if m["kind"] == "stream-request"]
-    assert len(requests) == 1 and "resumeVersion" not in requests[0] and "offset" not in requests[0],requests
+    assert len(requests) == 1 and not requests[0]["hasResumeVersion"] and not requests[0]["hasOffset"],requests
     original(b)
     return {**file,"negotiatedStreamVersion":1,"negotiatedResumeVersion":0}
 
