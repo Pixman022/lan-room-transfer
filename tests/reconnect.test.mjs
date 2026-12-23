@@ -9,7 +9,7 @@ import { sha256Hex as realSha256Hex, isSha256Hex as realIsSha256Hex, verifySha25
 
 import { createRoomShareLink, parseRoomShareHash, normalizeRoomCode } from '../public/room-code.js';
 import * as streamProtocol from '../public/stream-protocol.js';
-import { createStreamReceiver } from '../public/stream-receive.js';
+import { createStreamReceiver, streamStorageErrorCode } from '../public/stream-receive.js';
 
 const appSource = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
   .split('\n').filter(line => !line.startsWith('import ')).join('\n');
@@ -143,7 +143,7 @@ function harness({debug = false, realRoutePolicy = false, realChecksum = false, 
     navigator: {userAgent: 'TestBrowser'}, crypto: {randomUUID: () => 'test-uuid'},
     Blob, ArrayBuffer, Map, Set, Date, Promise, console: testConsole,
     URL: {createObjectURL: blob => { savedBlobs.push(blob); return 'blob:test-file'; }, revokeObjectURL(url) { revokedUrls.push(url); }},
-    WEBCRYPTO_BLOB_LIMIT, createIncrementalSha256, snapshotSha256Hex, performance, ...streamProtocol, createStreamReceiver,
+    WEBCRYPTO_BLOB_LIMIT, createIncrementalSha256, snapshotSha256Hex, performance, ...streamProtocol, createStreamReceiver, streamStorageErrorCode,
     sha256Hex: realChecksum ? realSha256Hex : async () => 'a'.repeat(64),
     isSha256Hex: realChecksum ? realIsSha256Hex : value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value),
     verifySha256: realChecksum ? realVerifySha256 : async (blob, hash) => blob.size === 5 && hash === 'a'.repeat(64),
@@ -5820,7 +5820,16 @@ for(const abortFails of [false,true]){
     assert.equal(job.url,null);
     assert.equal(job.chunks.length,0);
     assert.equal(job.streamMetrics.cleanupUncertain,abortFails);
-    assert.match(job.status,abortFails?/未确认写入清理/:/流式写入失败/);
+    assert.match(job.status,abortFails?/未确认写入清理/:/空间或配额不足/);
+    const outcome=s.t.receiver.run('diagnosticsSnapshot().receive.recent[0]');
+    assert.equal(outcome.failure,abortFails?'stream-cleanup-unconfirmed':'storage-quota');
+    assert.equal(outcome.stream.localFailure.stage,'write');
+    assert.equal(outcome.stream.localFailure.code,'storage-quota');
+    assert.equal(outcome.stream.cleanupState,abortFails?'unconfirmed':'confirmed');
+    assert.equal(outcome.stream.cleanupFailureCode,abortFails?'storage-io':null);
+    assert.equal(outcome.stream.writtenBytes,0);
+    assert.equal(outcome.stream.pendingBytes,0);
+    assert.ok(!JSON.stringify(outcome).includes('private cleanup error'));
     assert.equal(s.closes,0);
     assert.equal(s.t.receiver.savedBlobs.length,0);
     assert.equal(messagesOf(s.t.receiverMessages,'request-file').length,0);
@@ -5990,6 +5999,11 @@ test('stream diagnostics report only bounded numeric storage metrics and confirm
   assert.equal(outcome.stream.writtenBytes,19);
   assert.equal(outcome.stream.peakPendingBytes,19);
   assert.equal(outcome.stream.saved,true);assert.equal(outcome.stream.cleanupUncertain,false);
+  assert.equal(outcome.stream.writerPhase,'saved');
+  assert.equal(outcome.stream.cleanupState,'not-required');
+  assert.equal(outcome.stream.localFailure,null);
+  assert.equal(outcome.stream.acceptedBytes,19);
+  assert.equal(outcome.stream.pendingBytes,0);
   assert.equal(JSON.stringify(outcome).includes('stream.bin'),false);
 });
 
@@ -6723,6 +6737,10 @@ for (const fault of ['none','source-changed','legacy','wrong-catalog','wrong-sta
     assert.equal(h.state.active,job);
     assert.equal(job.recovering,true);
     assert.equal(session.receiver.phase,'pausing');
+    const draining=h.run('diagnosticsSnapshot().receive.recent[0].stream');
+    assert.equal(draining.recovery.stage,'draining');
+    assert.equal(draining.recovery.checkpointBytes,null);
+    assert.equal(draining.pendingBytes,SW);
     assert.equal(session.receiver.credit,0);
     assert.equal(job.received,0);
     assert.equal(s.closes,0);
@@ -6730,6 +6748,12 @@ for (const fault of ['none','source-changed','legacy','wrong-catalog','wrong-sta
     s.release();
     await flushUntil(()=>session.checkpoint?.offset===SW);
     assert.equal(session.receiver.phase,'paused');
+    const waiting=h.run('diagnosticsSnapshot().receive.recent[0].stream');
+    assert.equal(waiting.recovery.stage,'waiting-peer');
+    assert.equal(waiting.recovery.checkpointBytes,SW);
+    assert.ok(waiting.recovery.remainingMs<=90000);
+    assert.equal(waiting.pendingBytes,0);
+    assert.equal(waiting.writtenBytes,SW);
     assert.equal(job.received,SW);
     assert.equal(s.aborts,0);
     if(fault==='source-changed')s.t.sender.state.outbound.get('stream-offer').set('stream-file',new Blob([new Uint8Array(s.source.size).fill(68)]));
@@ -6765,11 +6789,18 @@ for (const fault of ['none','source-changed','legacy','wrong-catalog','wrong-sta
       assert.equal(next.requests[0].prefixSha256,await realSha256Hex(s.source.slice(0,SW)));
       assert.equal(next.payload.reduce((a,b)=>a+b,0),s.source.size-SW);
       assert.equal(job.streamMetrics.peakPendingBytes,SW);
+      assert.equal(job.streamMetrics.recovery.stage,'resumed');
+      assert.equal(job.streamMetrics.recovery.checkpointBytes,SW);
+      assert.equal(job.streamMetrics.recovery.remainingMs,null);
     } else {
       await flushUntil(()=>!job.streamSession);
       assert.equal(s.aborts,1);assert.equal(s.closes,0);assert.equal(job.streamSaved,false);
       if(fault==='source-changed')assert.match(job.status,/不一致/);
       if(fault==='wrong-catalog'||fault==='legacy')assert.equal(next.requests.length,0);
+      if(fault==='wrong-catalog')assert.equal(job.streamMetrics.recovery.stage,'waiting-catalog');
+      if(fault==='legacy')assert.equal(job.streamMetrics.recovery.stage,'unsupported');
+      if(fault==='source-changed'||fault==='wrong-start'||fault==='timeout')
+        assert.equal(job.streamMetrics.recovery.stage,'verifying-prefix');
       if(fault==='source-changed')assert.equal(next.payload.length,0);
       if(fault==='timeout')assert.match(job.status,/恢复超时/);
     }
@@ -6803,4 +6834,133 @@ test('stream recovery repeats without extending the initial pending deadline or 
   assert.equal(s.closes,1);assert.equal(s.aborts,0);
   assert.equal(last.requests[0].offset,SW);
   assert.equal(s.sink.digest('hex'),await realSha256Hex(s.source));
+});
+
+for (const [name,code,notice] of [
+  ['QuotaExceededError','storage-quota',/空间或配额不足/],
+  ['NotAllowedError','storage-permission',/写入权限不足/],
+  ['NoModificationAllowedError','storage-locked',/被占用/],
+  ['NotFoundError','storage-missing',/已不可用/],
+  ['AbortError','storage-aborted',/浏览器中止/],
+  ['UnknownError','storage-io',/无法打开流式保存文件/],
+]) {
+  test('opening stream destination fails safely with '+name,async()=>{
+    const s=await actualStreamPeers({size:19});
+    const h=s.t.receiver;
+    let opens=0;
+    h.state.testHandle={async createWritable(){
+      opens++;
+      throw Object.assign(Error('secret local path'),{name});
+    }};
+    h.run('window.showSaveFilePicker=async()=>state.testHandle');
+    await h.run("chooseStreamFile(state.offers.get('sender:stream-offer'),state.offers.get('sender:stream-offer').files[0])");
+    assert.equal(opens,1);
+    assert.match(h.elements.get('toast-message').textContent,notice);
+    assert.equal(h.run('streamPickerPending'),false);
+    assert.equal(h.state.active,null);
+    assert.equal(h.state.jobs.length,0);
+    assert.equal(h.savedBlobs.length,0);
+    assert.equal(messagesOf(s.t.receiverMessages,'request-file').length,0);
+    assert.equal(messagesOf(s.t.receiverMessages,'stream-request').length,0);
+    const report=h.run('diagnosticsSnapshot()');
+    assert.equal(report.qa.streamOpenFailure.stage,'open');
+    assert.equal(report.qa.streamOpenFailure.code,code);
+    assert.ok(!JSON.stringify(report).includes('secret local path'));
+  });
+}
+
+test('cancel during native commit reports actual permission failure, not a cancelled save',async()=>{
+  const s=await actualStreamPeers({size:19}), h=s.t.receiver;
+  let rejectCommit, commits=0;
+  s.writable.close=()=>{commits++;return new Promise((_,reject)=>{rejectCommit=reject;});};
+  assert.equal(s.start(),true);
+  const job=h.state.active;
+  await flushUntil(()=>job.streamSession?.receiver.phase==='committing');
+  h.run('cancelJob(state.active)');
+  assert.equal(job.status,'正在提交文件');
+  assert.equal(s.aborts,0);
+  rejectCommit(Object.assign(Error('private destination'),{name:'NotAllowedError'}));
+  await flushUntil(()=>!job.streamSession);
+  assert.equal(job.streamSaved,false);
+  assert.equal(job.cancelled,false);
+  assert.match(job.status,/写入权限不足/);
+  assert.equal(commits,1);
+  assert.equal(s.aborts,1);
+  const result=h.run('diagnosticsSnapshot().receive.recent[0]');
+  assert.equal(result.failure,'storage-permission');
+  assert.equal(result.stream.localFailure.stage,'commit');
+  assert.equal(result.stream.cleanupState,'confirmed');
+  assert.equal(result.stream.writtenBytes,19);
+  assert.ok(!JSON.stringify(result).includes('private destination'));
+});
+
+test('disk failure while draining after signal loss preserves the local cause, never resumes',async()=>{
+  const s=await actualStreamPeers({size:SW+SC}), h=s.t.receiver;
+  let rejectWrite;
+  s.writable.write=()=>new Promise((_,reject)=>{rejectWrite=reject;});
+  assert.equal(s.start(),true);
+  const job=h.state.active, session=job.streamSession;
+  await flushUntil(()=>session.receiver.stats.pendingBytes===SW);
+  h.FakeWebSocket.sockets[0].close();
+  assert.equal(session.receiver.phase,'pausing');
+  rejectWrite(Object.assign(Error('private destination'),{name:'QuotaExceededError'}));
+  await flushUntil(()=>!job.streamSession);
+  assert.equal(job.streamSaved,false);
+  assert.equal(job.recovering,false);
+  assert.match(job.status,/空间或配额不足/);
+  assert.equal(s.aborts,1);
+  const result=h.run('diagnosticsSnapshot().receive.recent[0]');
+  assert.equal(result.failure,'storage-quota');
+  assert.equal(result.stream.localFailure.stage,'write');
+  assert.equal(result.stream.recovery.stage,'draining');
+  assert.equal(result.stream.recovery.checkpointBytes,null);
+  assert.equal(result.stream.recovery.remainingMs,null);
+  assert.equal(result.stream.pendingBytes,0);
+  assert.ok(!JSON.stringify(result).includes('private destination'));
+});
+
+test('after a failed destination open, explicit picker retry clears the old issue and saves once',async()=>{
+  const s=await actualStreamPeers({size:19}), h=s.t.receiver;
+  let opens=0;
+  h.state.testHandle={async createWritable(){
+    if(++opens===1)throw Object.assign(Error('private path'),{name:'NotAllowedError'});
+    return s.writable;
+  }};
+  h.run('window.showSaveFilePicker=async()=>state.testHandle');
+  const choose=()=>h.run("chooseStreamFile(state.offers.get('sender:stream-offer'),state.offers.get('sender:stream-offer').files[0])");
+  await choose();
+  assert.equal(h.run('diagnosticsSnapshot().qa.streamOpenFailure.code'),'storage-permission');
+  assert.equal(h.state.jobs.length,0);
+  await choose();
+  await flushUntil(()=>h.state.jobs[0]?.streamSaved===true);
+  assert.equal(opens,2);
+  assert.equal(s.closes,1);
+  assert.equal(h.run('diagnosticsSnapshot().qa.streamOpenFailure'),null);
+  assert.equal(messagesOf(s.t.receiverMessages,'stream-request').length,1);
+  assert.equal(messagesOf(s.t.receiverMessages,'request-file').length,0);
+});
+
+test('stream disk failure sends cancel before slow native cleanup settles and blocks the next writer',async()=>{
+  const s=await actualStreamPeers({size:SW+SC}), h=s.t.receiver;
+  let rejectWrite, releaseAbort, aborts=0;
+  s.writable.write=()=>new Promise((_,reject)=>{rejectWrite=reject;});
+  s.writable.abort=()=>{aborts++;return new Promise(resolve=>{releaseAbort=resolve;});};
+  assert.equal(s.start(),true);
+  const job=h.state.active, session=job.streamSession;
+  await flushUntil(()=>session.receiver.stats.pendingBytes===SW);
+  rejectWrite(Object.assign(Error('private path'),{name:'QuotaExceededError'}));
+  await flushUntil(()=>aborts===1&&messagesOf(s.t.receiverMessages,'stream-cancel').length===1);
+  assert.equal(session.receiver.phase,'aborting');
+  assert.equal(h.run('diagnosticsSnapshot().receive.recent[0].stream.cleanupState'),'pending');
+  assert.equal(h.run('Boolean(streamWriterSession)'),true);
+  assert.equal(h.run("streamTarget(state.offers.get('sender:stream-offer'),state.offers.get('sender:stream-offer').files[1])"),null);
+  await flushUntil(()=>{pumpStreamWait(s.t);return session.terminal;});
+  assert.equal(job.streamSaved,false);
+  assert.equal(h.state.active,job);
+  releaseAbort();
+  await flushUntil(()=>job.streamSession===null);
+  assert.equal(job.status,'失败：目标存储空间或配额不足，请释放空间后重试');
+  assert.equal(h.run('diagnosticsSnapshot().receive.recent[0].stream.cleanupState'),'confirmed');
+  assert.equal(h.run('Boolean(streamWriterSession)'),false);
+  assert.equal(s.closes,0);
 });

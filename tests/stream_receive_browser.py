@@ -56,11 +56,40 @@ with sync_playwright() as p:
           n=>n.toString(16).padStart(2,'0')).join('');
         return {done,preservedBefore,bytes:saved.size,digest};
       };
+      // Real Chromium writer and old target; inject only the error
+      // at the application writer boundary, not a genuine OS disk-full
+      // or permission dialog. Confirm native abort preserves the target.
+      const failedWrite = async (mode) => {
+        const native = await file.createWritable({keepExistingData:false,mode:'exclusive'});
+        let writes=0,closeCalls=0,abortCalls=0;
+        const writer={
+          async write(bytes){
+            if(mode==='quota' && writes===1) throw new DOMException('private-path-fixture','QuotaExceededError');
+            await native.write(bytes); writes++;
+          },
+          async close(){
+            closeCalls++;
+            if(mode==='commit-permission') throw new DOMException('private-path-fixture','NotAllowedError');
+            await native.close();
+          },
+          async abort(){ abortCalls++; await native.abort(); }
+        };
+        const bytes=new Uint8Array(2*chunk).fill(81);
+        const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),
+          n=>n.toString(16).padStart(2,'0')).join('');
+        const receiver=createStreamReceiver({size:bytes.length,writable:writer});
+        if(!receiver.push(bytes.subarray(0,chunk)) || !receiver.push(bytes.subarray(chunk)))
+          throw Error('fixture push unexpectedly rejected');
+        const done=await receiver.finish(hash);
+        return {done,preserved:(await original())==='original',writes,closeCalls,abortCalls};
+      };
       try {
         const cancelled=await run('cancel');
         const bad=await run('bad');
+        const quota=await failedWrite('quota');
+        const permission=await failedWrite('commit-permission');
         const good=await run('good');
-        return {cancelled,bad,good,windowBytes};
+        return {cancelled,bad,quota,permission,good,windowBytes};
       } finally { await root.removeEntry(name); }
     }""", {"size": size, "expected": expected})
     assert result["cancelled"]["done"]["status"] == "cancelled", result
@@ -69,6 +98,20 @@ with sync_playwright() as p:
     assert result["bad"]["done"]["status"] == "failed", result
     assert result["bad"]["done"]["cleanupError"] is None, result
     assert result["bad"]["preservedBefore"] and result["bad"]["preserved"], result
+    for key, stage, code, writes, close_calls in [
+        ("quota", "write", "storage-quota", 1, 0),
+        ("permission", "commit", "storage-permission", 2, 1),
+    ]:
+        fault = result[key]
+        done = fault["done"]
+        assert done["status"] == "failed", fault
+        assert done["failure"] == {"stage": stage, "code": code}, fault
+        assert done["cleanupState"] == "confirmed" and done["cleanupError"] is None, fault
+        assert done["cleanupFailureCode"] is None and fault["preserved"], fault
+        assert fault["writes"] == writes and fault["closeCalls"] == close_calls and fault["abortCalls"] == 1, fault
+        assert done["written"] == writes * 16384, fault
+        assert "private-path-fixture" not in str(fault), fault
+    print("PASS: real OPFS writer preserves old target after injected quota and commit-permission failures")
     assert result["good"]["done"]["status"] == "saved", result
     assert result["good"]["preservedBefore"], result
     assert result["good"]["bytes"] == size and result["good"]["digest"] == expected, result

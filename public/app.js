@@ -1,7 +1,7 @@
 import { inspectSelectedPath, isHostCandidateLine } from './route-policy.js';
 import { sha256Hex, isSha256Hex, verifySha256, WEBCRYPTO_BLOB_LIMIT, createIncrementalSha256, snapshotSha256Hex } from './checksum.js';
 import { STREAM_VERSION, STREAM_RESUME_VERSION, STREAM_CHUNK_BYTES, STREAM_WINDOW_BYTES, STREAM_HEADER_BYTES, validStreamAttempt, sameStreamAttempt, encodeStreamFrame, decodeStreamFrame, createStreamSendWindow } from './stream-protocol.js';
-import { createStreamReceiver } from './stream-receive.js';
+import { createStreamReceiver, streamStorageErrorCode } from './stream-receive.js';
 import { DEVICE_NAME_KEY, deviceAvatar, generateDeviceName, getOrCreateDeviceName } from './device-name.js';
 import { generateRandomRoomCode, normalizeRoomCode, createRoomShareLink, parseRoomShareHash } from './room-code.js';
 
@@ -257,6 +257,13 @@ const englishMessages = {
   "未确认写入清理，请检查目标文件": "Cleanup not confirmed. Check the destination file.",
   "文件 SHA-256 或大小校验失败": "Checksum or file size verification failed",
   "流式写入失败": "Streaming write failed",
+  "目标存储空间或配额不足，请释放空间后重试": "Not enough storage space or quota. Free space and retry.",
+  "目标文件写入权限不足，请重新选择保存位置": "Destination write permission denied. Choose another location.",
+  "目标文件已不可用，请重新选择保存位置": "Destination unavailable. Choose another location.",
+  "目标文件不可修改或被占用，请重新选择保存位置": "Destination may be read-only or locked. Choose another location.",
+  "目标文件写入被浏览器中止，请重新选择保存位置": "The browser aborted the destination write. Choose another location.",
+  "文件提交失败，请检查目标文件后重试": "File commit failed. Check the destination before retrying.",
+  "无法打开流式保存文件，请检查保存位置后重试": "Could not open the destination file. Check the location and retry.",
   "流式传输超时，请重新连接设备": "Streaming timed out. Reconnect the device.",
   "流式写入超时": "Streaming write timed out",
   "连接中断，请重新选择保存位置": "Connection interrupted. Choose a save location again.",
@@ -2888,6 +2895,7 @@ let streamPickerPending = false;
 let streamPickerRevision = 0;
 let streamPickerLifecycle = 0;
 let streamWriterSession = null;
+let lastStreamOpenFailure = null;
 function streamPeer(offer) {
   const peer = offer && state.peers.get(offer.peerId);
   return QA_MODE && !mirroredRoom && !state.leaving && peer?.ready && peer.verified && !peer.receiveDrain &&
@@ -2949,9 +2957,28 @@ function streamPickerDisabled(offer,file) {
 }
 function setStreamPickerPending(value) {
   streamPickerPending = value;
-  if (value && !mirroredRoom) streamPickerRevision++;
+  if (value && !mirroredRoom) { streamPickerRevision++; lastStreamOpenFailure = null; }
   renderRoomFiles();
   broadcastRoomView();
+}
+// Use the same fixed error taxonomy for opening, writing and committing.
+// Unknown exceptions are deliberately generic: browsers do not always
+// distinguish quota, OS errors and permission revocation.
+function streamStorageMessage(code, stage) {
+  return ({
+    'storage-quota':'目标存储空间或配额不足，请释放空间后重试',
+    'storage-permission':'目标文件写入权限不足，请重新选择保存位置',
+    'storage-missing':'目标文件已不可用，请重新选择保存位置',
+    'storage-locked':'目标文件不可修改或被占用，请重新选择保存位置',
+    'storage-aborted':'目标文件写入被浏览器中止，请重新选择保存位置',
+  })[code] || (stage === 'open' ? '无法打开流式保存文件，请检查保存位置后重试' :
+    stage === 'commit' ? '文件提交失败，请检查目标文件后重试' : '流式写入失败');
+}
+function streamLocalFailureMessage(failure) {
+  if (!failure) return null;
+  if (failure.stage === 'write' || failure.stage === 'commit') return streamStorageMessage(failure.code,failure.stage);
+  return failure.code === 'checksum-or-size' ? '文件 SHA-256 或大小校验失败' :
+    failure.code === 'invalid-frame' ? '流式数据块或写入额度无效' : '流式写入失败';
 }
 async function openStreamWriter(handle, offer, file, current) {
   let writable;
@@ -2961,13 +2988,20 @@ async function openStreamWriter(handle, offer, file, current) {
     if (current() && startStreamReceive(offer,file,writable)) return true;
   } catch (err) {
     if (!writable) {
-      if (err?.name !== 'AbortError') notify('无法打开流式保存文件，请检查权限或选择普通接收', 'error');
+      if (current()) {
+        const code = streamStorageErrorCode(err);
+        lastStreamOpenFailure = {stage:'open',code};
+        notify(streamStorageMessage(code,'open'), 'error');
+      }
       return false;
     }
   }
   if (writable) {
     try { await writable.abort(); }
-    catch { notify('无法确认写入清理，请检查目标文件', 'error'); return false; }
+    catch (err) {
+      lastStreamOpenFailure = {stage:'cleanup',code:streamStorageErrorCode(err)};
+      notify('无法确认写入清理，请检查目标文件', 'error'); return false;
+    }
   }
   notify('文件来源或接收队列已改变，请重新选择', 'error');
   return false;
@@ -3034,12 +3068,19 @@ async function acceptDelegatedStreamSave(owner, message) {
     // Never request permission from a background tab, and never silently
     // use a different save mode. The initiating tab supplied the grant.
     if (await handle.queryPermission({mode:'readwrite'}) !== 'granted') {
-      notify('当前浏览器未授予跨标签写入权限，请重新选择或在传输标签页接收', 'error'); return;
+      if (current()) {
+        lastStreamOpenFailure = {stage:'permission',code:'storage-permission'};
+        notify('当前浏览器未授予跨标签写入权限，请重新选择或在传输标签页接收', 'error');
+      }
+      return;
     }
     if (!current()) { notify('保存请求已失效，请重新选择保存位置', 'error'); return; }
     await openStreamWriter(handle,offer,file,current);
-  } catch {
-    notify('无法验证跨标签写入权限，请重新选择保存位置', 'error');
+  } catch (err) {
+    if (current()) {
+      lastStreamOpenFailure = {stage:'permission',code:streamStorageErrorCode(err)};
+      notify('无法验证跨标签写入权限，请重新选择保存位置', 'error');
+    }
   } finally {
     setStreamPickerPending(false);
   }
@@ -3078,13 +3119,16 @@ function finishStreamReceive(job) {
   job.recovering = false;
   // A native close already in progress can succeed even after cancellation.
   job.streamSaved = s.done.status === 'saved';
-  job.streamMetrics = {writtenBytes:s.done.written, peakPendingBytes:s.done.peakPending,
-    cleanupUncertain:Boolean(s.done.cleanupError)};
-  job.cancelled = !job.streamSaved && s.stopStatus === '已取消' && !s.done.cleanupError;
+  job.streamMetrics = streamOutcomeSnapshot(s);
+  job.cancelled = s.done.status === 'cancelled' && s.stopStatus === '已取消' &&
+    s.done.cleanupState === 'confirmed';
+  const cause = s.done.failure;
+  // Cancellation during a native close does not change the actual close
+  // result: surface a commit failure, or success if close really succeeded.
+  const actualFailure = streamLocalFailureMessage(cause);
   job.status = job.streamSaved ? '校验通过，已保存到设备' :
-    s.done.cleanupError ? '失败：未确认写入清理，请检查目标文件' :
-    s.stopStatus || (s.done.reason === 'file size or SHA-256 mismatch' ?
-      '失败：文件 SHA-256 或大小校验失败' : '失败：流式写入失败');
+    s.done.cleanupState === 'unconfirmed' ? '失败：未确认写入清理，请检查目标文件' :
+    actualFailure ? '失败：'+actualFailure : s.stopStatus || '失败：流式写入失败';
   if (job.streamSaved) job.received = job.size;
   if (!state.jobs.includes(job)) return;
   const offer = state.offers.get(`${job.peerId}:${job.offerId}`);
@@ -3132,8 +3176,11 @@ function startStreamReceive(offer, file, writable) {
   const s = {peer, channel:peer.channel, scope, terminal:false, started:false,
     done:null, stopStatus:null, cancelSent:false, receiver:null, creditWritten:0, creditAt:performance.now(),
     resumeSupported:peer.streamResumeVersion === STREAM_RESUME_VERSION,
-    checkpoint:null, resumePending:null, recoveryUntil:null};
-  s.receiver = createStreamReceiver({size:file.size,writable,onWritten:written=>{
+    checkpoint:null, resumePending:null, recoveryUntil:null, recoveryStage:null, checkpointBytes:null};
+  s.receiver = createStreamReceiver({size:file.size,writable,onFailure:failure=>{
+    if (job.streamSession !== s) return;
+    stopStreamReceive(job,'失败：'+streamLocalFailureMessage(failure));
+  },onWritten:written=>{
     if (state.active !== job || job.streamSession !== s || s.stopStatus) return;
     job.received = written;
     if (job.recovering) { renderReceiveProgress(job); return; }
@@ -3200,6 +3247,7 @@ function handleStreamReceiveControl(peer, msg) {
       }
       job.resumedBytes = checkpoint.offset;
       job.resumeCount += 1;
+      s.recoveryStage = 'resumed';
       s.resumePending = s.checkpoint = s.recoveryUntil = null;
     } else if (msg.offset !== undefined || msg.prefixSha256 !== undefined || msg.resumeVersion !== undefined) {
       stopStreamReceive(job,'失败：流式文件启动信息不匹配'); return;
@@ -3287,6 +3335,11 @@ function recoveryElapsedMs(trace) {
   return Math.min(300000, Math.floor(Math.max(0, performance.now() - trace.started) / 100) * 100);
 }
 function noteRecoveryPeerReady(peer) {
+  const job = state.active, stream = job?.streamSession;
+  if (job?.recovering && stream?.recoveryStage === 'waiting-peer' && stream.checkpoint &&
+      peer.id === job.peerId && peer !== stream.peer && peer.channel !== stream.channel && streamPeer({peerId:peer.id})) {
+    stream.recoveryStage = 'waiting-catalog';
+  }
   for (const job of state.jobs) {
     const trace = receiveRecoveryEvidence.get(job);
     if (job.peerId === peer.id && trace &&
@@ -3422,6 +3475,8 @@ function trySuspendStream(job, onlyPeer, closing) {
   s.terminal = true;
   s.started = false;
   s.checkpoint = s.resumePending = null;
+  s.recoveryStage = 'draining';
+  s.checkpointBytes = null;
   s.recoveryUntil ??= Date.now()+PEER_RECEIVE_RECOVERY_MS;
   armStreamRecoveryTimer(job);
   // If ICE merely disconnected while the ordered channel survived, force
@@ -3436,6 +3491,8 @@ function trySuspendStream(job, onlyPeer, closing) {
     if (state.active !== job || job.streamSession !== s || !job.recovering) return;
     if (!checkpoint) { stopStreamReceive(job,'失败：流式写入失败',true); return; }
     s.checkpoint = checkpoint;
+    s.checkpointBytes = checkpoint.offset;
+    s.recoveryStage = 'waiting-peer';
     job.received = checkpoint.offset;
     renderRoomFiles();
     broadcastRoomView();
@@ -3450,11 +3507,16 @@ function tryResumeStream() {
     stopStreamReceive(job,'失败：连接恢复超时，请手动重试',true); return;
   }
   const offer = state.offers.get(`${job.peerId}:${job.offerId}`);
-  const peer = streamPeer(offer);
-  if (!peer || peer === s.peer || peer.channel === s.channel || peer.id !== job.peerId) return;
-  const file = offer.files.find(f=>f.id===job.fileId && f.name===job.name && f.size===job.size);
-  if (!file || !['pending','queued'].includes(file.status)) return;
+  const peer = streamPeer({peerId:job.peerId});
+  if (!peer || peer === s.peer || peer.channel === s.channel || peer.id !== job.peerId) {
+    s.recoveryStage = 'waiting-peer'; return;
+  }
+  const file = offer?.files.find(f=>f.id===job.fileId && f.name===job.name && f.size===job.size);
+  if (!file || !['pending','queued'].includes(file.status)) {
+    s.recoveryStage = 'waiting-catalog'; return;
+  }
   if (peer.streamReceiveVersion !== STREAM_VERSION) {
+    s.recoveryStage = 'waiting-capability';
     if (!peer.streamHelloRequested) {
       peer.streamHelloRequested = true;
       if (!sendPeer(peer,{kind:'stream-hello',version:STREAM_VERSION}))
@@ -3463,6 +3525,7 @@ function tryResumeStream() {
     return;
   }
   if (peer.streamResumeVersion !== STREAM_RESUME_VERSION) {
+    s.recoveryStage = 'unsupported';
     stopStreamReceive(job,'失败：连接中断，请重新选择保存位置',true); return;
   }
   const attempt = peer.nextReceiveAttempt+1;
@@ -3474,6 +3537,7 @@ function tryResumeStream() {
   s.channel = peer.channel;
   s.scope = {attempt,offerId:job.offerId,fileId:job.fileId};
   s.resumePending = s.checkpoint;
+  s.recoveryStage = 'verifying-prefix';
   s.terminal = s.started = s.cancelSent = false;
   s.creditWritten = s.checkpoint.offset;
   s.creditAt = performance.now();
@@ -4411,11 +4475,47 @@ function renderPeers() {
   renderSentFiles();
   qaRender();
 }
+function streamOutcomeSnapshot(s) {
+  const stats = s.done || s.receiver.stats;
+  return {
+    acceptedBytes:stats.accepted,
+    writtenBytes:stats.written,
+    pendingBytes:s.done ? 0 : stats.pendingBytes,
+    peakPendingBytes:stats.peakPending,
+    writerPhase:s.done?.status || s.receiver.phase,
+    saved:s.done?.status === 'saved',
+    localFailure:stats.failure ? {...stats.failure} : null,
+    cleanupState:stats.cleanupState,
+    cleanupFailureCode:stats.cleanupFailureCode,
+    cleanupUncertain:stats.cleanupState === 'unconfirmed',
+    channelBarrierPending:Boolean(s.stopStatus && !s.terminal),
+    ...(s.recoveryStage ? {recovery:{
+      stage:s.recoveryStage,checkpointBytes:s.checkpointBytes,
+      remainingMs:!s.stopStatus && !s.done && s.recoveryUntil !== null ?
+        Math.min(PEER_RECEIVE_RECOVERY_MS,Math.max(0,s.recoveryUntil-Date.now())) : null,
+    }} : {}),
+  };
+}
 // Ordinary diagnostics never echo a sender-supplied error string or file
 // metadata. Use fixed codes to distinguish post-file-end failure stages.
 function receiveFailureCode(job) {
   const status = String(job.status || '');
   if (!status.startsWith('失败')) return null;
+  if (job.streamMode) {
+    if (job.streamMetrics?.cleanupUncertain) return 'stream-cleanup-unconfirmed';
+    if (job.streamMetrics?.localFailure) return job.streamMetrics.localFailure.code;
+    const code = ({
+      '失败：流式传输超时，请重新连接设备':'stream-transfer-timeout',
+      '失败：流式写入超时':'stream-write-timeout',
+      '失败：流式文件启动信息不匹配':'stream-start-invalid',
+      '失败：发送端流式传输失败':'stream-sender-failed',
+      '失败：流式数据块或写入额度无效':'invalid-frame',
+      '失败：流式请求发送失败':'request-failed',
+      '失败：写入确认发送失败':'stream-credit-send-failed',
+      '失败：文件 SHA-256 或大小校验失败':'checksum-or-size',
+    })[status];
+    if (code) return code;
+  }
   if (status.includes('文件大小不匹配')) return 'size-mismatch';
   if (status.includes('文件 SHA-256 校验失败')) return 'checksum-mismatch';
   if (status.includes('发送端缺少有效校验值')) return 'invalid-digest';
@@ -4476,11 +4576,11 @@ function receiveJobOutcome(job) {
     resumedBytes: job.resumedBytes || 0,
     resumeCount: job.resumeCount || 0,
     ...(recovery ? { recovery } : {}),
-    ...(job.streamMode ? {stream:{
-      writtenBytes:job.streamMetrics?.writtenBytes ?? job.streamSession?.receiver.stats.written ?? job.received,
-      peakPendingBytes:job.streamMetrics?.peakPendingBytes ?? job.streamSession?.receiver.stats.peakPending ?? null,
-      saved:job.streamSaved===true,cleanupUncertain:job.streamMetrics?.cleanupUncertain===true,
-    }} : {}),
+    ...(job.streamMode ? {stream:job.streamMetrics || (job.streamSession ?
+      streamOutcomeSnapshot(job.streamSession) : {
+        writtenBytes:job.received, peakPendingBytes:null,
+        saved:job.streamSaved===true, cleanupUncertain:false,
+      })} : {}),
   };
 }
 // Keep a complete six-file recovery run visible without exporting file identities.
@@ -4526,6 +4626,7 @@ function diagnosticsSnapshot() {
     ...(QA_MODE ? { qa: {
       enabled: true, armed: Boolean(qaArmed), countdownPending: qaTimer !== null,
       triggered: qaTriggerAt !== null, lastOutcome: qaLastOutcome,
+      streamOpenFailure:lastStreamOpenFailure,
       // Relative time to the locally received P2P start notification;
       // filename, member ID, room code and address are intentionally omitted.
       receiveWindows: state.jobs.filter(job => job.qaTriggerAt !== undefined).slice(-6).map(job => ({
@@ -5436,6 +5537,7 @@ function leaveRoomLocally() {
   }
   if (!state.code && !ownerRoomChannel) return;
   state.leaving = true;
+  lastStreamOpenFailure = null;
   stopReconnect();
   stopSignalKeepalive();
   signalRecover = null;

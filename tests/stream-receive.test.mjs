@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { createStreamReceiver, STREAM_CHUNK_BYTES as CHUNK,
+import { createStreamReceiver, streamStorageErrorCode, STREAM_CHUNK_BYTES as CHUNK,
   STREAM_WINDOW_BYTES as WINDOW } from '../public/stream-receive.js';
 
 import { encodeStreamFrame, decodeStreamFrame } from '../public/stream-protocol.js';
@@ -159,8 +159,13 @@ test('write failure and cleanup failure are distinct, never expose success',asyn
   r.push(new ArrayBuffer(5));
   const done=await r.result;
   assert.equal(done.status,'failed');
-  assert.equal(done.reason,'disk full');
-  assert.equal(done.cleanupError,'abort unavailable');
+  assert.equal(done.reason,'storage-io');
+  assert.deepEqual(done.failure,{stage:'write',code:'storage-io'});
+  assert.equal(done.cleanupState,'unconfirmed');
+  assert.equal(done.cleanupFailureCode,'storage-io');
+  assert.equal(done.cleanupError,'storage-io');
+  assert.ok(!JSON.stringify(done).includes('disk full'));
+  assert.ok(!JSON.stringify(done).includes('abort unavailable'));
   assert.equal(w.calls.closes,0);
 });
 test('commit rejection reports failure and attempts cleanup',async()=>{
@@ -168,7 +173,10 @@ test('commit rejection reports failure and attempts cleanup',async()=>{
   const r=createStreamReceiver({size:0,writable:w.writable});
   const done=await r.finish(digest(Buffer.alloc(0)));
   assert.equal(done.status,'failed');
-  assert.equal(done.reason,'permission revoked');
+  assert.equal(done.reason,'storage-io');
+  assert.deepEqual(done.failure,{stage:'commit',code:'storage-io'});
+  assert.equal(done.cleanupState,'confirmed');
+  assert.equal(done.cleanupError,null);
   assert.equal(w.calls.closes,1);assert.equal(w.calls.aborts,1);
 });
 
@@ -215,3 +223,53 @@ for (const fault of ['cancel','write-error']) {
     assert.equal(w.calls.closes,0);assert.equal(w.calls.aborts,1);
   });
 }
+
+test('storage error classification is name-only and bounded, including unknowns',()=>{
+  for(const [name,code] of [
+    ['QuotaExceededError','storage-quota'],
+    ['NotAllowedError','storage-permission'],
+    ['SecurityError','storage-permission'],
+    ['NotFoundError','storage-missing'],
+    ['NoModificationAllowedError','storage-locked'],
+    ['AbortError','storage-aborted'],
+    ['UnknownError','storage-io'],
+    ['private-location','storage-io'],
+  ]) {
+    const error=Object.assign(Error('private/file/path; disk full'),{name});
+    assert.equal(streamStorageErrorCode(error),code);
+  }
+  assert.equal(streamStorageErrorCode(Error('QuotaExceededError')), 'storage-io');
+  assert.equal(streamStorageErrorCode(null), 'storage-io');
+});
+
+test('pending abort exposes the cause but never claims cleanup or grants credit',async()=>{
+  const held=deferred();
+  const w=writer({write:()=>{throw Object.assign(Error('/private/path'),{name:'QuotaExceededError'});},
+    abort:()=>held.promise});
+  const r=createStreamReceiver({size:CHUNK*2,writable:w.writable});
+  r.push(new ArrayBuffer(CHUNK));
+  await tick();
+  assert.equal(r.phase,'aborting');
+  assert.equal(r.stats.cleanupState,'pending');
+  assert.deepEqual(r.stats.failure,{stage:'write',code:'storage-quota'});
+  assert.equal(r.credit,0);
+  assert.equal(r.push(new ArrayBuffer(CHUNK)),false);
+  assert.equal(r.cancel(),r.result);
+  held.reject(Object.assign(Error('/other/path'),{name:'NotAllowedError'}));
+  const done=await r.result;
+  assert.deepEqual(done.failure,{stage:'write',code:'storage-quota'});
+  assert.equal(done.cleanupState,'unconfirmed');
+  assert.equal(done.cleanupFailureCode,'storage-permission');
+  assert.equal(w.calls.closes,0);
+  assert.ok(!JSON.stringify(done).includes('/private/'));
+});
+
+test('invalid checksum is distinct from disk failures even when abort is successful',async()=>{
+  const w=writer();
+  const r=createStreamReceiver({size:0,writable:w.writable});
+  const done=await r.finish('0'.repeat(64));
+  assert.deepEqual(done.failure,{stage:'integrity',code:'checksum-or-size'});
+  assert.equal(done.cleanupState,'confirmed');
+  assert.equal(done.status,'failed');
+  assert.equal(w.calls.closes,0);
+});
