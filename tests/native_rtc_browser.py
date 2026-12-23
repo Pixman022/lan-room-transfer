@@ -160,6 +160,31 @@ window.__rtcPickerFixture=async()=>{
   };
   window.__rtcRemove=()=>root.removeEntry(name);
 };
+
+window.__rtcQuotaPicker=async()=>{
+  const root=await navigator.storage.getDirectory(), name='rtc-quota-prior.bin';
+  const handle=await root.getFileHandle(name,{create:true});
+  const initial=await handle.createWritable();
+  await initial.write(new TextEncoder().encode('prior destination'));
+  await initial.close();
+  let successfulWrites=0, aborted=0;
+  window.showSaveFilePicker=async()=>({createWritable:async options=>{
+    const writable=await handle.createWritable(options);
+    return {async write(bytes){
+      if(successfulWrites)throw new DOMException('fixture quota','QuotaExceededError');
+      await writable.write(bytes);
+      successfulWrites++;
+    }, close:()=>writable.close(),async abort(){await writable.abort();aborted++;}};
+  }});
+  window.__rtcQuotaReport=async(name)=>{
+    const job=state.jobs.find(j=>j.name===name);
+    return {metrics:job?.streamMetrics,streamMode:!!job?.streamMode,
+      status:job?.status,url:job?.url,
+      prior:await (await handle.getFile()).text(),successfulWrites,aborted};
+  };
+  window.__rtcQuotaRemove=()=>root.removeEntry(name);
+  renderRoomFiles();
+};
 window.__rtcPinStream=()=>{
   const job=state.active, s=job?.streamSession;
   if(!s?.started) throw Error('stream not started');
@@ -1075,6 +1100,48 @@ def ordinary_buffer_benchmark(a, b):
     # Restore the production limits after the test.
     a.evaluate("window.__rtcBenchConfigure([512,384]); window.__rtcBenchResult()")
 
+
+def stream_quota_ordinary_attempt(a, b):
+    name, other_name = "quota-ordinary.bin", "unrelated-copy.txt"
+    payload, other = b"S"*(1024*1024+18)+b"{", b"unrelated retained download"
+    a.locator("#send-files").set_input_files([
+        {"name":name,"mimeType":"application/octet-stream","buffer":payload},
+        {"name":other_name,"mimeType":"text/plain","buffer":other},
+    ])
+    incoming=b.locator("#incoming-requests .file-row")
+    row=incoming.filter(has=b.get_by_text(name,exact=True))
+    other_row=incoming.filter(has=b.get_by_text(other_name,exact=True))
+    button=other_row.get_by_role("button",name="接收",exact=True)
+    button.click(timeout=15000)
+    other_link=other_row.locator("a.download-link")
+    other_link.wait_for(timeout=15000)
+    prior_url=other_link.get_attribute("href")
+    b.evaluate("window.__rtcQuotaPicker()")
+    try:
+        row.get_by_role("button",name="检测流式支持",exact=True).click(timeout=15000)
+        row.get_by_role("button",name="接收并保存（测试）",exact=True).click(timeout=15000)
+        retry=row.get_by_role("button",name="改用普通接收",exact=True)
+        retry.wait_for(timeout=30000)
+        failed=b.evaluate("name=>window.__rtcQuotaReport(name)",name)
+        assert failed["prior"]=="prior destination" and failed["successfulWrites"]==1 and failed["aborted"]==1,failed
+        metrics=failed["metrics"]
+        assert metrics["localFailure"]=={"stage":"write","code":"storage-quota"} and metrics["writtenBytes"]>0,failed
+        assert metrics["cleanupState"]=="confirmed" and not metrics["channelBarrierPending"] and not failed["url"],failed
+        assert other_link.get_attribute("href")==prior_url
+        retry.click(timeout=15000)
+        row.locator("a.download-link").wait_for(timeout=30000)
+        result=b.evaluate("name=>window.__rtcQuotaReport(name)",name)
+        assert not result["streamMode"] and result["prior"]=="prior destination"
+        assert other_link.get_attribute("href")==prior_url
+        verify_ordinary_download(b,row,name,payload)
+        verify_ordinary_download(b,other_row,other_name,other)
+        print("STREAM_QUOTA_ORDINARY_NATIVE",json.dumps({"writtenBeforeFailure":metrics["writtenBytes"],
+              "cleanupConfirmed":True,"priorDestinationPreserved":True,"unrelatedDownloadPreserved":True,
+              "ordinaryBytes":len(payload),"ordinarySha256":hashlib.sha256(payload).hexdigest()}),flush=True)
+        return "passed"
+    finally:
+        b.evaluate("window.__rtcQuotaRemove()")
+
 def stream_resume_attempt(a, b):
     # Use native RTC, actual signaling reconnect and one authorized OPFS
     # transaction. No prefix reread or Blob retention on the receiver.
@@ -1397,6 +1464,12 @@ with sync_playwright() as p:
     if os.getenv("SAMEWAVE_LARGE_STREAM_ONLY"):
         isolated_large_stream_attempts(p,browser,binary)
         browser.close()
+        raise SystemExit(0)
+    if os.getenv("SAMEWAVE_STREAM_QUOTA_FALLBACK_ONLY"):
+        result=app_attempt(browser, midpath=stream_quota_ordinary_attempt)
+        print("STREAM_QUOTA_ORDINARY_RTC_RESULT",result,flush=True)
+        browser.close()
+        assert result=="passed", "quota fallback native acceptance did not run on a verified channel"
         raise SystemExit(0)
     if os.getenv("SAMEWAVE_STREAM_STALL_ONLY"):
         print("STREAM_STALL_RTC_RESULT", app_attempt(browser, midpath=stream_end_stall_attempt), flush=True)

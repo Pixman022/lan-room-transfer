@@ -5721,6 +5721,52 @@ async function actualStreamPeers({size=SW+SC+19,holdWrite=false,receiverQa=true}
   if(receiverQa)await flushUntil(()=>t.b.streamReceiveVersion===SV);
   return {t,source,offer,start,release,writable,sink,get writes(){return writes;},get closes(){return closes;},get aborts(){return aborts;}};
 }
+
+test('explicit ordinary restart after confirmed stream quota cleanup preserves unrelated saved data and starts at zero once',async()=>{
+  const s=await actualStreamPeers({size:SW+SC+19}), h=s.t.receiver;
+  const otherBefore=h.savedBlobs.length;
+  h.run("acceptFile(state.offers.get('sender:stream-offer'),state.offers.get('sender:stream-offer').files[1])");
+  await flushUntil(()=>h.state.jobs[0]?.url);
+  const other=h.state.jobs[0], otherUrl=other.url;
+  let realWrites=0;
+  s.writable.write=async()=>{
+    if (realWrites++) throw Object.assign(Error('fixture quota'),{name:'QuotaExceededError'});
+  };
+  assert.ok(s.start());
+  const failed=h.state.active;
+  await flushUntil(()=>{pumpStreamWait(s.t);return !failed.streamSession;});
+  const requests=()=>messagesOf(s.t.receiverMessages,'request-file').filter(m=>m.fileId==='stream-file');
+  assert.equal(failed.streamMetrics.localFailure.code,'storage-quota');
+  assert.ok(failed.streamMetrics.writtenBytes>0);
+  assert.equal(requests().length,0);
+  const call="retryStreamAsOrdinary(state.testFailed,state.testOffer,state.testOffer.files[0])";
+  Object.assign(h.state,{testFailed:failed,testOffer:s.offer});
+  for (const [before,after] of [
+    ["state.testFailed.streamMetrics.cleanupState='unconfirmed'","state.testFailed.streamMetrics.cleanupState='confirmed'"],
+    ["state.testFailed.streamMetrics.channelBarrierPending=true","state.testFailed.streamMetrics.channelBarrierPending=false"],
+    ["state.peers.get('sender').receiveDrain={}","state.peers.get('sender').receiveDrain=null"],
+    ["state.peers.get('sender').ready=false","state.peers.get('sender').ready=true"],
+    ["state.peers.delete('sender')","state.peers.set('sender',state.testPeer)"],
+    ["state.offers.set('sender:stream-offer',{...state.testOffer})","state.offers.set('sender:stream-offer',state.testOffer)"],
+  ]) {
+    h.state.testPeer=s.t.b;
+    h.run(before); h.run(call);
+    assert.equal(requests().length,0,before);
+    assert.ok(h.state.jobs.includes(failed),before);
+    h.run(after);
+  }
+  h.run(call); h.run(call); // An obsolete UI callback cannot duplicate the new attempt.
+  assert.equal(requests().length,1);
+  assert.equal(requests()[0].offset,undefined);
+  await flushUntil(()=>{pumpStreamWait(s.t);return h.state.jobs.find(job=>job.fileId==='stream-file')?.url;});
+  assert.equal(h.state.jobs.filter(job=>job.fileId==='stream-file').length,1);
+  assert.ok(h.state.jobs.includes(other));
+  assert.equal(other.url,otherUrl);
+  assert.equal(h.revokedUrls.length,0);
+  assert.equal(h.savedBlobs.length,otherBefore+2);
+  assert.equal(await realSha256Hex(h.savedBlobs.at(-1)),await realSha256Hex(s.source));
+});
+
 test('actual QA receiver writes one pass, then normal queued receive remains compatible',async()=>{
   const s=await actualStreamPeers({size:33*1024*1024+19,holdWrite:true});
   assert.equal(s.start(),true);

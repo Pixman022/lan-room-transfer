@@ -1,0 +1,35 @@
+name: Samewave stream-to-ordinary failure gate
+on:
+  push:
+    branches: [qa/samewave-stream-ordinary-fallback]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  quota-fallback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test --test-name-pattern='explicit ordinary restart' tests/reconnect.test.mjs
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: |
+          pip install -r requirements.txt 'playwright>=1.55,<2'
+          python -m playwright install --with-deps chromium
+      - name: Require native quota failure, same-file ordinary Save, and original data preservation
+        run: |
+          python server.py &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8765/health >/dev/null; then break; fi
+            sleep .3
+          done
+          SAMEWAVE_STREAM_QUOTA_FALLBACK_ONLY=1 python -u tests/native_rtc_browser.py

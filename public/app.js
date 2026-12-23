@@ -328,6 +328,7 @@ const englishMessages = {
   "已发送流式能力检测，请确认发送端也开启验收模式": "Streaming support check sent. Enable QA mode on the sender as well.",
   "流式能力检测失败": "Streaming support check failed.",
   "无法打开流式保存文件，请检查权限或选择普通接收": "Could not open the destination file. Check permissions or use ordinary Receive.",
+  "改用普通接收": "Use ordinary Receive instead",
   "无法确认写入清理，请检查目标文件": "Cleanup could not be confirmed. Check the destination file.",
   "文件来源或接收队列已改变，请重新选择": "The source or receive queue changed. Select the file again.",
   "已发送保存请求，请查看接收状态": "Save request sent. Check receive status.",
@@ -3008,6 +3009,7 @@ let streamPickerRevision = 0;
 let streamPickerLifecycle = 0;
 let streamWriterSession = null;
 let lastStreamOpenFailure = null;
+const streamOrdinaryRetryOrigins = new WeakMap();
 function streamPeer(offer) {
   const peer = offer && state.peers.get(offer.peerId);
   return QA_MODE && !mirroredRoom && !state.leaving && peer?.ready && peer.verified && !peer.receiveDrain &&
@@ -3367,6 +3369,7 @@ function startStreamReceive(offer, file, writable) {
     received:0, cancelled:false, recovering:false, status:'等待发送端', chunks:[], url:null,
     peerRecoveryCount:0,resumedBytes:0,resumeCount:0,stallRecoveryCount:0,lastStallOrigin:null});
   if (!old) state.jobs.push(job);
+  streamOrdinaryRetryOrigins.set(job, {offer, file});
   file.status = 'queued';
   state.active = job;
   void s.receiver.result.then(done => {
@@ -4135,6 +4138,27 @@ function settledReceiveRecord(job) {
 function canClearReceiveRecord(job) {
   return settledReceiveRecord(job) && !job.url && (job.streamSaved === true ||
     job.status.startsWith('失败') || ['已取消','已撤回','发送设备已离线'].includes(job.status));
+}
+function canRetryStreamAsOrdinary(job, offer, file) {
+  const origin = streamOrdinaryRetryOrigins.get(job), metrics = job.streamMetrics;
+  return Boolean(job.streamMode && !job.streamSaved && !job.url && !job.cancelled &&
+    job.status.startsWith('失败') && settledReceiveRecord(job) &&
+    metrics?.localFailure?.stage === 'write' && metrics.cleanupState === 'confirmed' &&
+    metrics.channelBarrierPending === false &&
+    !streamPickerPending && !streamWriterSession && state.code && streamPeer(offer) &&
+    origin?.offer === offer && origin.file === file &&
+    state.offers.get(`${job.peerId}:${job.offerId}`) === offer &&
+    offer.files.includes(file) && file.status === 'failed' &&
+    file.id === job.fileId && file.name === job.name && file.size === job.size);
+}
+function retryStreamAsOrdinary(job, offer, file) {
+  // Recheck on click: the previous render cannot authorize a changed channel or offer.
+  if (!canRetryStreamAsOrdinary(job, offer, file)) { renderRoomFiles(); return; }
+  // Replace only this settled stream record. Do not preserve its partial bytes
+  // or its writer state, and do not release any other verified copy.
+  state.jobs.splice(state.jobs.indexOf(job), 1);
+  file.status = 'pending';
+  acceptFile(offer, file);
 }
 function forgetReceiveRecord(job, message) {
   // No access to the destination filesystem. Only browser-local receive
@@ -5478,6 +5502,10 @@ function renderRoomFiles() {
             const button = addButton(actions,'重新选择保存位置',()=>chooseStreamFile(offer,file),'secondary small-button');
             button.disabled = streamPickerDisabled(offer,file);
           } else addButton(actions,'检测流式支持',()=>detectStreamCapability(offer),'secondary small-button');
+        }
+        if (canRetryStreamAsOrdinary(job, offer, file)) {
+          const button = addButton(actions,'改用普通接收',()=>retryStreamAsOrdinary(job,offer,file),'secondary small-button');
+          trackReceiveAction(button, job, 'retry-ordinary');
         }
       } else if (retryAvailable) {
         const button = elem('button', 'secondary small-button', uiText('重试'));
