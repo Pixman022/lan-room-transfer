@@ -163,7 +163,8 @@ def open_context(browser, root, use_candidate, qa):
     page.on("websocket",watch_socket)
     page.on("requestfailed",lambda req: network.append({"event":"requestfailed", "detail":req.failure}))
     page_response = page.goto(BASE + ("/?qa=1" if qa else "/"))
-    page.wait_for_function("typeof window.__interopEvidence === 'function'",timeout=15000)
+    until(lambda:page.evaluate("typeof window.__interopEvidence === 'function'"),
+          timeout=15, stage="pinned application observer")
     assert page_response.ok and page_response.body() == (root/"public/index.html").read_bytes()
     assert loaded == [True],loaded
     for asset in ("stream-protocol.js","stream-receive.js","checksum.js","route-policy.js"):
@@ -171,6 +172,15 @@ def open_context(browser, root, use_candidate, qa):
         assert fetched.ok and fetched.body() == (root/"public"/asset).read_bytes(),asset
     assert page.evaluate("window.__interopEvidence().qa") is qa
     return context,page,errors,network
+
+
+def until(predicate, *, timeout, stage):
+    deadline = time.monotonic()+timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(.15)
+    raise TimeoutError(stage)
 
 
 def evidence(page):
@@ -201,10 +211,12 @@ def enter_room(a,b,diagnostics):
                 ensure_ascii=False),flush=True)
             raise
     for page in (a,b):
+        def ready():
+            state = evidence(page)
+            return state["signal"] and state["peerCount"] == 1 and state["ready"]
         try:
-            page.wait_for_function("""(() => {const s=window.__interopEvidence();
-              return s.signal && s.peerCount===1 && s.ready;})()""", timeout=50000)
-        except BrowserTimeout:
+            until(ready,timeout=50,stage="verified native RTC")
+        except TimeoutError:
             print("MIXED_RTC_ROUTE_BLOCKED",json.dumps([evidence(a),evidence(b)]),flush=True)
             raise
         page.evaluate("window.__interopPin()")
@@ -250,7 +262,8 @@ def normal_mixed(a,b,folder):
     a.locator("#send-files").set_input_files(str(stable_file))
     candidate_row = row_for(b,stable_file.name)
     candidate_row.get_by_role("button",name="检测流式支持",exact=True).click(timeout=15000)
-    a.wait_for_function("""window.__interopOnOriginal().messages.some(x=>x.kind==='stream-hello')""")
+    until(lambda: any(x["kind"] == "stream-hello" for x in original(a)),
+          timeout=15,stage="stable endpoint received explicit capability probe")
     a.locator("#qa-panel").wait_for(state="hidden")
     assert_no_stream_entry(candidate_row)
     assert evidence(a)["jobs"] == evidence(b)["jobs"] == []
