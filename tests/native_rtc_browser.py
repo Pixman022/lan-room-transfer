@@ -149,15 +149,35 @@ window.__rtcPickerFixture=async()=>{
   const handle=await root.getFileHandle(name,{create:true});
   window.showSaveFilePicker=async()=>handle;
   renderRoomFiles();
-  window.__rtcSaved=async()=>{
+  window.__rtcSaved=async jobName=>{
     const saved=await handle.getFile();
-    const job=state.jobs.find(j=>j.streamSaved);
-    return {bytes:saved.size,
-      digest:Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await saved.arrayBuffer())),
-        n=>n.toString(16).padStart(2,'0')).join(''),
-      saved:!!job?.streamSaved,metrics:job?.streamMetrics||null,url:job?.url||null};
+    const job=state.jobs.find(j=>j.streamSaved && (!jobName || j.name===jobName));
+    // Bounded readback from the actual OPFS file; Python hashlib computes
+    // the expected digest from the independently generated source.
+    const digest=await sha256Hex(saved);
+    return {bytes:saved.size,digest,saved:!!job?.streamSaved,
+      metrics:job?.streamMetrics||null,url:job?.url||null,chunks:job?.chunks.length};
   };
   window.__rtcRemove=()=>root.removeEntry(name);
+};
+window.__rtcWatchStreamSource=name=>{
+  const file=[...state.outbound.values()].flatMap(files=>[...files.values()])
+    .find(f=>f.name===name);
+  const peer=[...state.peers.values()][0], channel=peer.channel;
+  if (!file || !peer.ready || !peer.verified) throw Error('stream probe needs verified peer and source');
+  const slice=file.slice.bind(file);
+  const before=peer.transferEvents?.['stream-credit:received']||0;
+  let reads=0,bytes=0,maxRead=0;
+  file.slice=(start,end)=>{
+    const part=slice(start,end);
+    reads++;bytes+=part.size;maxRead=Math.max(maxRead,part.size);
+    return part;
+  };
+  window.__rtcStreamSourceResult=()=>{
+    file.slice=slice;
+    return {reads,bytes,maxRead,credits:(peer.transferEvents?.['stream-credit:received']||0)-before,
+      sameChannel:state.peers.get(peer.id)===peer && peer.channel===channel && peer.ready && peer.verified};
+  };
 };
 """
 
@@ -1016,6 +1036,65 @@ def ordinary_buffer_benchmark(a, b):
     # Restore the production limits after the test.
     a.evaluate("window.__rtcBenchConfigure([512,384]); window.__rtcBenchResult()")
 
+def large_stream_attempt(a, b):
+    # Real application sender, native verified RTC and transactional OPFS.
+    # The OS picker is replaced only by an authorized temporary OPFS handle.
+    # Generate and verify large files in bounded chunks; never materialize a
+    # whole 1 GiB file in the Playwright or readback process.
+    sizes = [int(x) for x in os.getenv("SAMEWAVE_NATIVE_STREAM_MIB", "100,500,1024").split(",")]
+    assert all(size in (100, 500, 1024) for size in sizes), sizes
+    block = bytes(range(256)) * 4096
+    with tempfile.TemporaryDirectory(prefix="samewave-stream-native-") as directory:
+        for size_mib in sizes:
+            size = size_mib * len(block) + 19
+            name = f"native-stream-{size_mib}MiB.bin"
+            fixture = Path(directory) / name
+            expected = hashlib.sha256()
+            with fixture.open("wb") as source:
+                for i in range(size_mib):
+                    # Distinguish block offsets and the final partial frame.
+                    piece = bytes([i % 251]) + block[1:]
+                    source.write(piece)
+                    expected.update(piece)
+                tail = b"stream-tail-fixture"
+                assert len(tail) == 19
+                source.write(tail)
+                expected.update(tail)
+            a.locator("#send-files").set_input_files(str(fixture))
+            b.evaluate("window.__rtcPickerFixture()")
+            row = b.locator("#incoming-requests .file-row").filter(has_text=name)
+            row.wait_for(timeout=15000)
+            detect = row.get_by_role("button", name="检测流式支持", exact=True)
+            if detect.count():
+                detect.click(timeout=15000)
+            a.evaluate("name=>window.__rtcWatchStreamSource(name)", name)
+            receive = row.get_by_role("button", name="接收并保存（测试）", exact=True)
+            receive.wait_for(timeout=15000)
+            started = time.monotonic()
+            try:
+                receive.click(timeout=15000)
+                row.locator(".transfer-status.saved").filter(has_text="已保存").wait_for(timeout=240000)
+                elapsed = time.monotonic() - started
+                counters = a.evaluate("window.__rtcStreamSourceResult()")
+                saved = b.evaluate("name=>window.__rtcSaved(name)", name)
+                assert saved["saved"] and saved["bytes"] == size and saved["digest"] == expected.hexdigest(), saved
+                assert saved["url"] is None and saved["chunks"] == 0, saved
+                assert saved["metrics"]["peakPendingBytes"] <= 512 * 1024, saved
+                frames = (size + 16383) // 16384
+                assert counters["sameChannel"] and counters["bytes"] == size, counters
+                assert 0 < counters["maxRead"] <= 256 * 1024 and counters["reads"] < frames, counters
+                assert 0 < counters["credits"] <= (frames + 3) // 4 + int(elapsed * 4) + 2, counters
+                print("LARGE_NATIVE_STREAM", json.dumps({
+                    "sizeMiB": size_mib, "sourceBytes": size, "elapsedMs": round(elapsed * 1000),
+                    "MiBps": round(size / 1048576 / elapsed, 3), "frames": frames,
+                    "peakPending": saved["metrics"]["peakPendingBytes"],
+                    "readback": True, **counters,
+                }), flush=True)
+            finally:
+                b.evaluate("window.__rtcRemove()")
+                fixture.unlink()
+
+
 def app_attempt(browser, *, midpath=None):
     contexts = [browser.new_context(accept_downloads=True) for _ in range(2)]
     pages = []
@@ -1099,6 +1178,7 @@ def app_attempt(browser, *, midpath=None):
         receive_stall_attempt(a, b)
         unanswered_drain_attempt(a, b)
         ordinary_buffer_benchmark(a, b)
+        large_stream_attempt(a, b)
         assert not errors, errors
         print("PASS: actual app signalling, verified native RTC, streamed OPFS commit and normal download", json.dumps(result))
         return "passed"

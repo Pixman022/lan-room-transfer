@@ -12,8 +12,12 @@ const CHUNK_SIZE = 16 * 1024;
 const RECEIVE_SEGMENT_FRAMES = 64; // At most 1 MiB of raw frames per Blob.
 const PATH_CHECK_CHUNKS = 16;
 // Read at most one path-check interval at a time, but keep the wire
-// frames at 16 KiB. QA stream credit still governs its own per-frame reads.
+// frames at 16 KiB. QA stream reads also respect granted writer credit.
 const ORDINARY_READ_BATCH_BYTES = CHUNK_SIZE * PATH_CHECK_CHUNKS;
+// Cumulative credits for completed disk writes. Four frames per message
+// under load, with prompt feedback whenever a slow writer makes progress.
+const STREAM_CREDIT_BATCH_BYTES = 4 * STREAM_CHUNK_BYTES;
+const STREAM_CREDIT_MAX_SILENCE_MS = 250;
 const ORDINARY_SEND_BUFFER_MAX = 512 * 1024;
 const ORDINARY_SEND_BUFFER_LOW = 384 * 1024;
 const MAX_FILES = 20;
@@ -485,7 +489,7 @@ function roomViewSnapshot() {
     peers: [...state.peers.values()].map(peer => ({
       id: peer.id, name: peer.name, ready: peer.ready, reason: peer.reason,
       receiveRetryGate: ownerReceiveRetryGate(peer),
-      ...(QA_MODE && ownerRoomChannel?.saveChannel && peer.ready && peer.verified &&
+      ...(QA_MODE && ownerRoomChannel?.saveChannel && peer.ready && peer.verified && !peer.receiveDrain &&
           peer.channel?.ordered === true && peer.channel.readyState === 'open' && peer.streamChannelId ?
         {streamChannelId:peer.streamChannelId, streamReceiveVersion:peer.streamReceiveVersion || 0} : {}),
     })),
@@ -2080,7 +2084,7 @@ function attachChannel(peer, channel) {
   peer.nextReceiveAttempt = 0;
   channel.binaryType = 'arraybuffer';
   // Wake the ordinary sender as soon as there is useful buffer headroom.
-  // The QA streaming window and its polling remain unchanged.
+  // Both ordinary and experimental streaming sends can wake on this event.
   channel.bufferedAmountLowThreshold = ORDINARY_SEND_BUFFER_LOW;
   channel.onmessage = event => {
     if (state.peers.get(peer.id) === peer && peer.channel === channel) receiveChannel(peer, event.data);
@@ -2314,6 +2318,7 @@ async function receiveChannel(peer, data) {
     if (sending?.stream && sending.channel === peer.channel && sameStreamAttempt(msg, sending.stream)) {
       if (msg.kind === 'stream-cancel') sending.cancel();
       else if (!sending.stream.window.acknowledge(msg.written)) countTransfer(peer, 'stream-credit-rejected');
+      else sending.stream.wake?.();
     }
   } else if (msg.kind === 'request-file') {
     void startSendingFile(peer, msg);
@@ -2643,15 +2648,19 @@ async function startSendingFile(peer, request) {
       message: '上一笔传输尚未结束，请稍后重试' });
     return;
   }
-  const token = { cancelled: false, sentPayload: false, cancel() { this.cancelled = true; }, channel, resumeAttempt,
-    stream: stream ? { ...scope, window: createStreamSendWindow(file.size) } : null };
+  const token = { cancelled: false, sentPayload: false, cancel() {
+    this.cancelled = true;
+    this.stream?.wake?.();
+  }, channel, resumeAttempt,
+    stream: stream ? { ...scope, window: createStreamSendWindow(file.size), wake:null } : null };
   peer.sending.set(request.fileId, token);
   const isCurrentSend = () => !token.cancelled && state.peers.get(peer.id) === peer &&
     peer.ready && peer.channel === channel && channel?.readyState === 'open' &&
     peer.pc.connectionState === 'connected' &&
     ['connected', 'completed'].includes(peer.pc.iceConnectionState);
   // A slow receiver cannot cause unbounded reads or network buffering.
-  // Poll only while blocked, with the existing no-progress deadline.
+  // Wake on actual completed-write credit or low network buffer. Keep the
+  // bounded poll fallback for a missed event, channel change or deadline.
   async function waitForStreamCapacity(bytes) {
     const started = Date.now();
     let waited = false;
@@ -2660,7 +2669,18 @@ async function startSendingFile(peer, request) {
       if (!isCurrentSend()) throw Error('设备直连状态已改变，已停止发送');
       if (Date.now() - started >= TRANSFER_IDLE_MS) throw Error('等待接收端写入额度超时');
       waited = true;
-      await new Promise(resolve => setTimeout(resolve, 45));
+      await new Promise(resolve => {
+        const wake = () => {
+          clearTimeout(timer);
+          channel.removeEventListener?.('bufferedamountlow', wake);
+          if (token.stream.wake === wake) token.stream.wake = null;
+          resolve();
+        };
+        const timer = setTimeout(wake, 45);
+        token.stream.wake = wake;
+        if (typeof channel.removeEventListener === 'function')
+          channel.addEventListener?.('bufferedamountlow', wake);
+      });
     }
     return waited;
   }
@@ -2704,7 +2724,7 @@ async function startSendingFile(peer, request) {
     }
     if (!sendControl('file-start', { offerId: request.offerId, fileId: request.fileId, size: file.size,
         ...(resume ? {offset:offsetStart,prefixSha256:request.prefixSha256} : {}) })) throw new Error('设备连接断开');
-    let readBatch = null;
+    let readBatch = null, streamReadStart = 0;
     for (let offset = offsetStart, block = 0; offset < file.size; offset += CHUNK_SIZE, block += 1) {
       if (token.cancelled) break;
       const length = Math.min(CHUNK_SIZE, file.size - offset);
@@ -2715,7 +2735,21 @@ async function startSendingFile(peer, request) {
       if (!isCurrentSend()) throw Error('设备直连状态已改变，已停止发送');
       let chunk;
       if (stream) {
-        chunk = await file.slice(offset, offset + CHUNK_SIZE).arrayBuffer();
+        if (!readBatch || offset >= streamReadStart + readBatch.byteLength || batchStart) {
+          // Batch only already-granted credit, and never read ahead of the
+          // next mandatory path check. Keep at most 256 KiB of source data.
+          readBatch = null;
+          streamReadStart = offset;
+          const remainingInInterval = (PATH_CHECK_CHUNKS - block % PATH_CHECK_CHUNKS) * CHUNK_SIZE;
+          const end = offset + Math.min(file.size - offset, remainingInInterval, token.stream.window.credit);
+          readBatch = await file.slice(offset, end).arrayBuffer();
+          if (token.cancelled) break;
+          if (!isCurrentSend()) throw Error('设备直连状态已改变，已停止发送');
+          if (readBatch.byteLength !== end - offset) throw Error('文件数据块大小不匹配');
+        }
+        const start = offset - streamReadStart;
+        chunk = start === 0 && length === readBatch.byteLength
+          ? readBatch : readBatch.slice(start, start + length);
       } else {
         // Do not prefetch the next batch before its fresh path approval.
         // Keep only one bounded read buffer, including a partial final batch.
@@ -2839,7 +2873,7 @@ let streamPickerLifecycle = 0;
 let streamWriterSession = null;
 function streamPeer(offer) {
   const peer = offer && state.peers.get(offer.peerId);
-  return QA_MODE && !mirroredRoom && !state.leaving && peer?.ready && peer.verified &&
+  return QA_MODE && !mirroredRoom && !state.leaving && peer?.ready && peer.verified && !peer.receiveDrain &&
     peer.channel?.ordered === true && peer.channel.readyState === 'open' ? peer : null;
 }
 function streamUiPeer(offer) {
@@ -3072,16 +3106,23 @@ function startStreamReceive(offer, file, writable) {
     name:file.name, size:file.size, chunks:[], url:null};
   const scope = {attempt, offerId:offer.offerId, fileId:file.id};
   const s = {peer, channel:peer.channel, scope, terminal:false, started:false,
-    done:null, stopStatus:null, cancelSent:false, receiver:null};
+    done:null, stopStatus:null, cancelSent:false, receiver:null, creditWritten:0, creditAt:performance.now()};
   s.receiver = createStreamReceiver({size:file.size,writable,onWritten:written=>{
     if (state.active !== job || job.streamSession !== s || s.stopStatus) return;
     job.received = written;
     if (job.status === '传输中') recordReceiveProgress(job);
-    if (!s.terminal && !streamControl(s,'stream-credit',{written})) {
-      stopStreamReceive(job,'失败：写入确认发送失败'); return;
+    const now = performance.now();
+    if (!s.terminal && (written === job.size ||
+        written - s.creditWritten >= STREAM_CREDIT_BATCH_BYTES ||
+        now - s.creditAt >= STREAM_CREDIT_MAX_SILENCE_MS)) {
+      if (!streamControl(s,'stream-credit',{written})) {
+        stopStreamReceive(job,'失败：写入确认发送失败'); return;
+      }
+      s.creditWritten = written;
+      s.creditAt = now;
     }
     armStreamReceiveTimer(job);
-    renderRoomFiles();
+    renderReceiveProgress(job);
   }});
   peer.nextReceiveAttempt = attempt;
   streamWriterSession = s;

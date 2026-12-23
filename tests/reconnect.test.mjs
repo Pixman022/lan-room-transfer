@@ -5482,13 +5482,21 @@ function pumpStreamWait(t) {
   const found=[...t.sender.transportTimers.entries()].find(([,timer])=>timer.ms===45);
   if(found){t.sender.timers.delete(found[0]);found[1].cb();}
 }
-async function streamingSender({qa=true,size=SW+SC,adapter}={}) {
+async function streamingSender({qa=true,size=SW+SC,adapter,read}={}) {
   const t=await linkedFilePeers({senderQa:qa,captureBinary:false,compactDom:true});
   t.a.channel.ordered=true;
   const source=new Blob([new Uint8Array(size).fill(71)]);
-  let reads=0,readBytes=0;
+  let reads=0,readBytes=0,maxRead=0;
   t.sender.state.outbound.set('stream-offer',new Map([['stream-file',{
-    size, slice(start,end){reads++;const part=source.slice(start,end);readBytes+=part.size;return part;},
+    size, slice(start,end){
+      const window=t.a.sending.get('stream-file').stream.window;
+      const part=source.slice(start,end);
+      assert.equal(start,window.sent,'read only the next unsent source range');
+      assert.ok(end<=window.sent+window.credit,'source read is within granted credit');
+      assert.ok(part.size<=256*1024,'bounded source read');
+      reads++;readBytes+=part.size;maxRead=Math.max(maxRead,part.size);
+      return read ? read(part) : part;
+    },
     arrayBuffer(){throw Error('stream source may not be reread');}
   }]]));
   const controls=[];
@@ -5501,7 +5509,7 @@ async function streamingSender({qa=true,size=SW+SC,adapter}={}) {
   sendStreamControl(t,'stream-hello');
   if(qa)await flushUntil(()=>controls.some(x=>x.kind==='stream-capability'));
   return {t,controls,source,get bytes(){return payloadBytes;},get frames(){return frames;},
-    get reads(){return reads;},get readBytes(){return readBytes;}};
+    get reads(){return reads;},get readBytes(){return readBytes;},get maxRead(){return maxRead;}};
 }
 
 test('QA stream transport negotiates, bounds source reads, writes exact large file and ignores stale controls',async()=>{
@@ -5536,7 +5544,8 @@ test('QA stream transport negotiates, bounds source reads, writes exact large fi
     kind:'stream-capability',version:SV,chunkBytes:SC,windowBytes:SW,headerBytes:SH});
   sendStreamControl(s.t,'stream-request');
   await flushUntil(()=>s.bytes===SW&&[...s.t.sender.transportTimers.values()].some(x=>x.ms===45));
-  assert.equal(s.reads,SW/SC,'do not read beyond credit');
+  assert.equal(s.reads,2,'two 256 KiB batches fill the initial window');
+  assert.equal(s.readBytes,SW,'no read beyond credit');
   assert.equal(receiver.stats.pendingBytes,SW);
   assert.equal(writes,1);
   // None of these messages can grant credit or cancel the current attempt.
@@ -5548,18 +5557,80 @@ test('QA stream transport negotiates, bounds source reads, writes exact large fi
   await new Promise(resolve=>setImmediate(resolve));
   pumpStreamWait(s.t);
   await flushUntil(()=>[...s.t.sender.transportTimers.values()].some(x=>x.ms===45));
-  assert.equal(s.bytes,SW);assert.equal(s.reads,SW/SC);
+  assert.equal(s.bytes,SW);assert.equal(s.reads,2);assert.equal(s.readBytes,SW);
   assert.equal(s.t.a.sending.get('stream-file').cancelled,false);
   release();
-  await flushUntil(()=>{pumpStreamWait(s.t);return receiver.phase==='saved';},30000);
+  // No fallback timer is fired. Fresh credits alone wake the sender.
+  await flushUntil(()=>receiver.phase==='saved',30000);
   const done=await receiver.result;
   assert.equal(done.written,size);assert.equal(done.peakPending,SW);
-  assert.equal(s.bytes,size);assert.equal(s.readBytes,size);assert.equal(s.reads,Math.ceil(size/SC));
+  assert.equal(s.bytes,size);assert.equal(s.readBytes,size);
+  assert.equal(s.maxRead,256*1024);assert.ok(s.reads<Math.ceil(size/SC));
+  assert.equal(s.frames,Math.ceil(size/SC));
+  assert.ok(![...s.t.sender.transportTimers.values()].some(timer=>timer.ms===45),'no stale wait timer');
   assert.equal(independent.digest('hex'),digest);assert.equal(closed,1);assert.equal(aborted,0);
   assert.equal(s.t.receiver.savedBlobs.length,0,'no fallback Blob was created');
   assert.ok(s.controls.some(x=>x.kind==='stream-end'));
   console.log('STREAM_WIRE_BASELINE '+JSON.stringify({bytes:size,frames:s.frames,peakPending:done.peakPending,scope:'production QA sender and prototype receiver; fake DataChannel'}));
 });
+
+test('stream credit wakes a partial source batch and rejects ungranted reads',async()=>{
+  const s=await streamingSender({size:SW+SC+19});
+  sendStreamControl(s.t,'stream-request');
+  await flushUntil(()=>s.bytes===SW&&[...s.t.sender.transportTimers.values()].some(x=>x.ms===45));
+  assert.equal(s.readBytes,SW);
+  sendStreamControl(s.t,'stream-credit',{written:SC});
+  await flushUntil(()=>s.bytes===SW+SC&&[...s.t.sender.transportTimers.values()].some(x=>x.ms===45));
+  assert.equal(s.readBytes,SW+SC);
+  assert.equal(s.reads,3);
+  sendStreamControl(s.t,'stream-credit',{written:SC}); // duplicate
+  sendStreamControl(s.t,'stream-credit',{written:SC+1}); // unaligned
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(s.readBytes,SW+SC);
+  sendStreamControl(s.t,'stream-credit',{written:2*SC});
+  await flushUntil(()=>s.controls.some(x=>x.kind==='stream-end'));
+  assert.equal(s.readBytes,SW+SC+19);
+  assert.equal(s.bytes,SW+SC+19);
+  assert.equal(s.reads,4);
+  assert.equal(s.controls.find(x=>x.kind==='stream-end').sha256,await realSha256Hex(s.source));
+});
+
+test('stream buffer wait wakes on native low-water event and cleans up on cancel',async()=>{
+  const s=await streamingSender();
+  const listeners=new Set(), channel=s.t.a.channel;
+  channel.addEventListener=(kind,wake)=>{assert.equal(kind,'bufferedamountlow');listeners.add(wake);};
+  channel.removeEventListener=(kind,wake)=>listeners.delete(wake);
+  channel.bufferedAmount=SW;
+  sendStreamControl(s.t,'stream-request');
+  await flushUntil(()=>listeners.size===1);
+  assert.equal(s.readBytes,0);
+  channel.bufferedAmount=0;
+  for(const wake of [...listeners])wake();
+  await flushUntil(()=>s.bytes===SW&&listeners.size===1);
+  sendStreamControl(s.t,'stream-cancel');
+  await flushUntil(()=>s.controls.some(x=>x.kind==='stream-canceled'));
+  assert.equal(s.readBytes,SW);
+  assert.equal(listeners.size,0);
+  assert.ok(![...s.t.sender.transportTimers.values()].some(timer=>timer.ms===45));
+});
+
+for(const outcome of ['short read','cancel during read']){
+  test('stream '+outcome+' never sends a partial batch',async()=>{
+    let release;
+    const s=await streamingSender({read:part=>({arrayBuffer:()=>new Promise(resolve=>{release=resolve;})})});
+    sendStreamControl(s.t,'stream-request');
+    await flushUntil(()=>typeof release==='function');
+    if(outcome==='cancel during read'){
+      sendStreamControl(s.t,'stream-cancel');
+      await flushUntil(()=>s.t.a.sending.get('stream-file').cancelled);
+    }
+    release(new ArrayBuffer(5));
+    await flushUntil(()=>s.controls.some(x=>x.kind===(outcome==='short read'?'stream-error':'stream-canceled')));
+    assert.equal(s.bytes,0);
+    assert.equal(s.t.a.sending.size,0);
+    assert.equal(s.controls.some(x=>x.kind==='stream-end'),false);
+  });
+}
 
 test('unnegotiated and normal-mode peers cannot request a stream',async()=>{
   const s=await streamingSender({qa:false,size:5});
@@ -5668,6 +5739,61 @@ test('actual QA receiver writes one pass, then normal queued receive remains com
   assert.equal((await session.receiver.result).peakPending,SW);
   console.log('STREAM_CONTROLLER_BASELINE '+JSON.stringify({bytes:job.size,peakPending:SW,scope:'actual controllers, fake channel and sink'}));
 });
+test('slow writes still return credit promptly; fast writes share cumulative ACKs',async()=>{
+  const s=await actualStreamPeers({size:SW+19,holdWrite:true});
+  s.t.receiver.run("window.writeClock=0;performance={now:()=>window.writeClock}");
+  assert.equal(s.start(),true);
+  const job=s.t.receiver.state.active,session=job.streamSession;
+  await flushUntil(()=>session.receiver.stats.pendingBytes===SW);
+  assert.equal(messagesOf(s.t.receiverMessages,'stream-credit').length,0);
+  s.t.receiver.run('window.writeClock=300');
+  s.release();
+  await flushUntil(()=>job.streamSaved);
+  const credits=messagesOf(s.t.receiverMessages,'stream-credit').map(m=>m.written);
+  assert.equal(credits[0],SC,'slow partial write immediately returns its credit');
+  const middle=credits.slice(1).filter(n=>n<job.size);
+  assert.ok(middle.length>0&&middle.every((n,i)=>n-(i?middle[i-1]:credits[0])===4*SC));
+  assert.ok(credits.length<=Math.ceil(job.size/(4*SC))+1);
+  assert.ok(credits.every((n,i)=>n<=(i===credits.length-1?job.size:credits[i+1])));
+  assert.equal(s.sink.digest('hex'),await realSha256Hex(s.source));
+  assert.equal(session.receiver.stats.peakPending,SW);
+});
+
+// Opt-in comparison on the same host, one isolated process per run.
+// Fake ordered channel and mock asynchronous sink; no LAN/disk speed claim.
+if(process.env.SAMEWAVE_STREAM_MIB) {
+  test('stream controller performance probe',async()=>{
+    const sizeMiB=Number(process.env.SAMEWAVE_STREAM_MIB);
+    assert.ok([33,100].includes(sizeMiB));
+    const size=sizeMiB*1024*1024+19;
+    const s=await actualStreamPeers({size});
+    const file=s.t.sender.state.outbound.get('stream-offer').get('stream-file');
+    const slice=file.slice.bind(file);
+    let sourceReads=0,sourceBytes=0,maxRead=0;
+    file.slice=(start,end)=>{
+      const part=slice(start,end);
+      sourceReads++;sourceBytes+=part.size;maxRead=Math.max(maxRead,part.size);
+      return part;
+    };
+    s.t.receiver.run("window.streamPaints=0;{const render=renderRoomFiles;renderRoomFiles=()=>{window.streamPaints++;return render();};}");
+    const started=performance.now();
+    const pump=setInterval(()=>pumpStreamWait(s.t),45);
+    try {
+      assert.equal(s.start(),true);
+      await flushUntil(()=>s.t.receiver.state.jobs[0].streamSaved,180000);
+      const elapsedMs=Math.round(performance.now()-started);
+      const job=s.t.receiver.state.jobs[0];
+      file.slice=slice; // exclude independent readback from source statistics
+      assert.equal(sourceBytes,size);
+      assert.equal(s.sink.digest('hex'),await realSha256Hex(s.source));
+      assert.equal(job.streamMetrics.peakPendingBytes<=SW,true);
+      console.log('STREAM_CONTROLLER_PROBE '+JSON.stringify({sizeMiB,elapsedMs,sourceReads,maxRead,
+        credits:messagesOf(s.t.receiverMessages,'stream-credit').length,paints:s.t.receiver.run('window.streamPaints'),
+        peakPending:job.streamMetrics.peakPendingBytes,readback:true}));
+    } finally {clearInterval(pump);}
+  });
+}
+
 test('stream cancel waits for ordered terminal before starting ordinary queued receive',async()=>{
   const s=await actualStreamPeers({holdWrite:true});
   assert.equal(s.start(),true);
@@ -5682,6 +5808,26 @@ test('stream cancel waits for ordered terminal before starting ordinary queued r
   assert.equal(job.status,'已取消');assert.equal(s.closes,0);
   assert.equal(await s.t.receiver.savedBlobs[0].text(),'hello');
 });
+for(const abortFails of [false,true]){
+  test('app disk write failure reports rollback accurately and never falls back (abort failure: '+abortFails+')',async()=>{
+    const s=await actualStreamPeers({size:SW+SC});
+    s.writable.write=async()=>{const err=Error('private disk location');err.name='QuotaExceededError';throw err;};
+    if(abortFails)s.writable.abort=async()=>{throw Error('private cleanup error');};
+    assert.equal(s.start(),true);
+    const job=s.t.receiver.state.active;
+    await flushUntil(()=>!job.streamSession);
+    assert.equal(job.streamSaved,false);
+    assert.equal(job.url,null);
+    assert.equal(job.chunks.length,0);
+    assert.equal(job.streamMetrics.cleanupUncertain,abortFails);
+    assert.match(job.status,abortFails?/未确认写入清理/:/流式写入失败/);
+    assert.equal(s.closes,0);
+    assert.equal(s.t.receiver.savedBlobs.length,0);
+    assert.equal(messagesOf(s.t.receiverMessages,'request-file').length,0);
+    assert.ok(!JSON.stringify(s.t.receiver.run('diagnosticsSnapshot()')).includes('private disk location'));
+  });
+}
+
 test('stream signal recovery discards the writer and never auto-receives a Blob',async()=>{
   const s=await actualStreamPeers({holdWrite:true});
   assert.equal(s.start(),true);
@@ -5715,6 +5861,15 @@ test('picker returning after room exit aborts opened writer and cannot request a
   assert.equal(s.aborts,1);assert.equal(s.t.receiver.state.jobs.length,0);
   assert.equal(s.t.receiverMessages.some(x=>JSON.parse(x).kind==='stream-request'),false);
 });
+test('unconfirmed ordinary drain blocks selecting or starting a disk stream',async()=>{
+  const s=await actualStreamPeers({size:19});
+  s.t.b.receiveDrain={failed:true};
+  assert.equal(s.t.receiver.run('streamPickerDisabled(state.offers.get("sender:stream-offer"),state.offers.get("sender:stream-offer").files[0])'),true);
+  assert.equal(s.start(),false);
+  assert.equal(s.writes,0);
+  assert.equal(s.t.receiverMessages.some(x=>JSON.parse(x).kind==='stream-request'),false);
+});
+
 test('normal receiver cannot start a stream even with a supplied writable',async()=>{
   const s=await actualStreamPeers({receiverQa:false});
   assert.equal(s.start(),false);
