@@ -1074,14 +1074,14 @@ def stream_resume_attempt(a, b):
     detect = row.get_by_role("button", name="检测流式支持", exact=True)
     if detect.count(): detect.click(timeout=8000)
     row.get_by_role("button", name="接收并保存（测试）", exact=True).click()
-    a.wait_for_function("window.__rtcSourceHeld()", timeout=30000)
-    b.wait_for_function("offset=>window.__rtcReceiveEvidence().received===offset",arg=offset,timeout=30000)
+    a.wait_for_function("() => window.__rtcSourceHeld()", timeout=30000)
+    b.wait_for_function("offset => window.__rtcReceiveEvidence().received===offset",arg=offset,timeout=30000)
     b.evaluate("window.__rtcPinStream()")
     original = b.evaluate("name=>window.__rtcSaved(name)",name)
     assert original["digest"]==hashlib.sha256(b"prior committed contents").hexdigest(),original
     try:
         b.evaluate("window.__rtcCloseSignal()")
-        b.wait_for_function("""name=>{
+        b.wait_for_function("""name => {
           const e=window.__rtcStreamResumeEvidence(name);
           return e.recovering && e.phase==='paused';
         }""",arg=name,timeout=8000)
@@ -1235,13 +1235,13 @@ def app_attempt(browser, *, midpath=None):
         with b.expect_download(timeout=30000) as info:
             link.click(timeout=30000)
         assert Path(info.value.path()).read_bytes() == b"native normal"
+        stream_resume_attempt(a, b)
         heartbeat_fault_attempt(a, b)
         signal_close_attempt(a, b)
         interrupted_batch_attempt(a, b)
         receive_stall_attempt(a, b)
         unanswered_drain_attempt(a, b)
         ordinary_buffer_benchmark(a, b)
-        stream_resume_attempt(a, b)
         large_stream_attempt(a, b)
         assert not errors, errors
         print("PASS: actual app signalling, verified native RTC, streamed OPFS commit and normal download", json.dumps(result))
