@@ -5,6 +5,8 @@ import { createIncrementalSha256, snapshotSha256Hex, isSha256Hex } from './check
 
 import { STREAM_CHUNK_BYTES, STREAM_WINDOW_BYTES } from './stream-protocol.js';
 export { STREAM_CHUNK_BYTES, STREAM_WINDOW_BYTES };
+// Local write optimization only: unchanged wire frame and credit window.
+export const STREAM_WRITE_BATCH_BYTES = 128 * 1024;
 
 // Browser storage exceptions are not consistent across platforms. Classify
 // only known DOMException names; never infer disk-full from localized text
@@ -29,7 +31,10 @@ export function createStreamReceiver({size, writable, onWritten = () => {}, onFa
   }
   let phase = 'receiving', accepted = 0, written = 0, peakPending = 0;
   let hash = createIncrementalSha256(), running = false;
-  const queue = [];
+  const stagingCapacityBytes = Math.min(size, STREAM_WINDOW_BYTES);
+  let ring = null, writeCalls = 0, maxWriteBytes = 0;
+  const writeMetrics = () => ({writeCalls, maxWriteBytes, stagingCapacityBytes,
+    stagingOwnedBytes:ring?.byteLength ?? 0});
   let resolveResult;
   const result = new Promise(resolve => { resolveResult = resolve; });
   let pausePromise = null, resolvePause = null, checkpoint = null;
@@ -40,11 +45,13 @@ export function createStreamReceiver({size, writable, onWritten = () => {}, onFa
     ? Math.min(STREAM_WINDOW_BYTES - pending(), size - accepted) : 0;
   function settle(status, reason = null) {
     phase = status;
+    ring = null;
+    hash = null;
     if (status === 'saved') cleanupState = 'not-required';
     // Compatibility with existing native fixture consumers: the old
     // cleanupError field is retained, but never contains exception text.
     resolveResult({status, reason, failure, cleanupState, cleanupFailureCode,
-      cleanupError:cleanupFailureCode, accepted, written, peakPending});
+      cleanupError:cleanupFailureCode, accepted, written, peakPending, ...writeMetrics()});
   }
   async function stop(status, reason, cause = null) {
     if (!active() && phase !== 'committing') return result;
@@ -54,7 +61,8 @@ export function createStreamReceiver({size, writable, onWritten = () => {}, onFa
     resolvePause?.(null);
     resolvePause = null;
     checkpoint = null;
-    queue.length = 0;
+    // An in-flight writer may still own its view until that write settles.
+    ring = null;
     hash = null;
     // Signal the transport immediately; a native abort can take much longer.
     // A failed observer must not prevent an abort or change its result.
@@ -71,12 +79,18 @@ export function createStreamReceiver({size, writable, onWritten = () => {}, onFa
     running = true;
     let stage = 'write';
     try {
-      while (active() && queue.length) {
+      while (active() && pending() > 0) {
         stage = 'write';
-        const chunk = queue.shift();
+        // Never reuse any byte until the write promise resolves. Credit
+        // includes this in-flight range, so push cannot overwrite its view.
+        const start = written % stagingCapacityBytes;
+        const length = Math.min(pending(), stagingCapacityBytes - start, STREAM_WRITE_BATCH_BYTES);
+        const chunk = ring.subarray(start, start + length);
+        writeCalls++;
+        maxWriteBytes = Math.max(maxWriteBytes, length);
         await writable.write(chunk);
         if (!active()) return;
-        written += chunk.byteLength;
+        written += length;
         // Absolute acknowledged bytes; never grant credit for queued bytes.
         stage = 'controller';
         onWritten(written);
@@ -107,7 +121,7 @@ export function createStreamReceiver({size, writable, onWritten = () => {}, onFa
   }
   function push(buffer) {
     if (phase !== 'receiving') return false;
-    // Exact frame sizes bound both bytes AND the count of queued objects.
+    // Exact frame sizes bound both bytes and protocol processing work.
     // No zero-byte frames, no unnegotiated over-window traffic.
     const expected = Math.min(STREAM_CHUNK_BYTES, size - accepted);
     if (!(buffer instanceof ArrayBuffer || buffer instanceof Uint8Array) || expected <= 0 ||
@@ -116,12 +130,20 @@ export function createStreamReceiver({size, writable, onWritten = () => {}, onFa
       return false;
     }
     try {
-      // Own a bounded copy: the caller cannot mutate the bytes later written.
-      const bytes = new Uint8Array(buffer instanceof ArrayBuffer ? buffer.slice(0) : buffer);
-      hash.update(bytes);
+      // Allocate lazily so an empty receive allocates no ring. Copy once
+      // into a reusable private staging buffer, independent of caller views.
+      ring ??= new Uint8Array(stagingCapacityBytes);
+      const bytes = buffer instanceof ArrayBuffer ? new Uint8Array(buffer) : buffer;
+      const start = accepted % stagingCapacityBytes;
+      const first = Math.min(bytes.byteLength, stagingCapacityBytes - start);
+      ring.set(bytes.subarray(0, first), start);
+      hash.update(ring.subarray(start, start + first));
+      if (first < bytes.byteLength) {
+        ring.set(bytes.subarray(first), 0);
+        hash.update(ring.subarray(0, bytes.byteLength - first));
+      }
       accepted += bytes.byteLength;
       peakPending = Math.max(peakPending, pending());
-      queue.push(bytes);
       void drain();
       return true;
     } catch (err) {
@@ -165,5 +187,5 @@ export function createStreamReceiver({size, writable, onWritten = () => {}, onFa
   }
   return {push, pause, resume, finish, cancel, result, get phase() {return phase;},
     get credit() {return credit();},
-    get stats() {return {accepted, written, pendingBytes:active() ? pending() : 0, peakPending, failure, cleanupState, cleanupFailureCode};}};
+    get stats() {return {accepted, written, pendingBytes:active() ? pending() : 0, peakPending, failure, cleanupState, cleanupFailureCode, ...writeMetrics()};}};
 }

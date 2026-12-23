@@ -9,7 +9,7 @@ import { sha256Hex as realSha256Hex, isSha256Hex as realIsSha256Hex, verifySha25
 
 import { createRoomShareLink, parseRoomShareHash, normalizeRoomCode } from '../public/room-code.js';
 import * as streamProtocol from '../public/stream-protocol.js';
-import { createStreamReceiver, streamStorageErrorCode } from '../public/stream-receive.js';
+import { createStreamReceiver, streamStorageErrorCode, STREAM_WRITE_BATCH_BYTES } from '../public/stream-receive.js';
 
 const appSource = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
   .split('\n').filter(line => !line.startsWith('import ')).join('\n');
@@ -5752,7 +5752,10 @@ test('slow writes still return credit promptly; fast writes share cumulative ACK
   const credits=messagesOf(s.t.receiverMessages,'stream-credit').map(m=>m.written);
   assert.equal(credits[0],SC,'slow partial write immediately returns its credit');
   const middle=credits.slice(1).filter(n=>n<job.size);
-  assert.ok(middle.length>0&&middle.every((n,i)=>n-(i?middle[i-1]:credits[0])===4*SC));
+  assert.ok(middle.length>0&&middle.every((n,i)=>{
+    const delta=n-(i?middle[i-1]:credits[0]);
+    return delta>=4*SC && delta<=STREAM_WRITE_BATCH_BYTES+3*SC;
+  }));
   assert.ok(credits.length<=Math.ceil(job.size/(4*SC))+1);
   assert.ok(credits.every((n,i)=>n<=(i===credits.length-1?job.size:credits[i+1])));
   assert.equal(s.sink.digest('hex'),await realSha256Hex(s.source));

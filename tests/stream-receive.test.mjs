@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createStreamReceiver, streamStorageErrorCode, STREAM_CHUNK_BYTES as CHUNK,
-  STREAM_WINDOW_BYTES as WINDOW } from '../public/stream-receive.js';
+  STREAM_WINDOW_BYTES as WINDOW, STREAM_WRITE_BATCH_BYTES as BATCH } from '../public/stream-receive.js';
 
 import { encodeStreamFrame, decodeStreamFrame } from '../public/stream-protocol.js';
 
@@ -271,5 +271,71 @@ test('invalid checksum is distinct from disk failures even when abort is success
   assert.deepEqual(done.failure,{stage:'integrity',code:'checksum-or-size'});
   assert.equal(done.cleanupState,'confirmed');
   assert.equal(done.status,'failed');
+  assert.equal(w.calls.closes,0);
+});
+
+test('ring wraps with one in-flight view, batches queued frames, reuses storage, and preserves every byte',async()=>{
+  const holds=[], views=[], credits=[], expected=createHash('sha256');
+  const w=writer({write:bytes=>{
+    const hold=deferred();
+    holds.push(hold);
+    views.push({bytes, snapshot:Buffer.from(bytes)});
+    return hold.promise;
+  }});
+  const size=3*WINDOW+19;
+  const r=createStreamReceiver({size,writable:w.writable,onWritten:n=>credits.push(n)});
+  let sent=0;
+  function fill(){
+    while(sent<size && r.credit>=Math.min(CHUNK,size-sent)){
+      const frame=new Uint8Array(Math.min(CHUNK,size-sent)).fill((sent/CHUNK)%251);
+      expected.update(frame);
+      assert.ok(r.push(frame));
+      sent+=frame.length;
+      frame.fill(255);
+    }
+  }
+  while(sent<size || r.stats.pendingBytes){
+    fill();
+    assert.ok(r.stats.pendingBytes<=WINDOW);
+    assert.equal(r.stats.stagingCapacityBytes,WINDOW);
+    assert.equal(r.stats.stagingOwnedBytes,WINDOW);
+    const view=views.at(-1);
+    assert.deepEqual(Buffer.from(view.bytes),view.snapshot,'in-flight storage must not be overwritten');
+    assert.equal(view.bytes.buffer,views[0].bytes.buffer,'one reused backing buffer');
+    assert.ok(view.bytes.byteLength<=BATCH);
+    const prior=r.stats.written;
+    holds.at(-1).resolve();
+    await tick();
+    assert.equal(r.stats.written,prior+view.bytes.byteLength);
+    assert.equal(credits.at(-1),r.stats.written);
+  }
+  const sha=expected.digest('hex');
+  const done=await r.finish(sha);
+  assert.equal(done.status,'saved');
+  assert.equal(done.written,size);
+  assert.equal(done.stagingOwnedBytes,0);
+  assert.equal(r.stats.stagingOwnedBytes,0);
+  assert.equal(done.writeCalls,w.calls.writes);
+  assert.equal(done.maxWriteBytes,BATCH);
+  assert.ok(done.writeCalls<Math.ceil(size/CHUNK)/3,'writes coalesced');
+  assert.equal(w.calls.closes,1);
+  assert.equal(w.sink.digest('hex'),sha);
+});
+
+test('empty and small receives allocate only needed ring bytes; cancellation drops ownership',async()=>{
+  const empty=createStreamReceiver({size:0,writable:writer().writable});
+  assert.equal(empty.stats.stagingCapacityBytes,0);
+  assert.equal((await empty.finish(digest(Buffer.alloc(0)))).writeCalls,0);
+  const hold=deferred(), w=writer({write:()=>hold.promise});
+  const r=createStreamReceiver({size:19,writable:w.writable});
+  assert.equal(r.stats.stagingOwnedBytes,0,'lazy allocation');
+  assert.ok(r.push(new Uint8Array(19)));
+  assert.equal(r.stats.stagingOwnedBytes,19);
+  const done=await r.cancel();
+  assert.equal(done.stagingOwnedBytes,0);
+  assert.equal(done.writeCalls,1);
+  assert.equal(done.maxWriteBytes,19);
+  hold.resolve();await tick();
+  assert.equal(w.calls.aborts,1);
   assert.equal(w.calls.closes,0);
 });

@@ -1,0 +1,51 @@
+name: Large stream stress
+# Expensive opt-in tests. A PR introducing/changing this workflow runs it once
+# per update; subsequent unrelated PRs retain the normal 100/500/1024 MiB suite.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/large-stream-stress.yml'
+permissions:
+  contents: read
+jobs:
+  native-large-stream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - size: 100
+            repeat: 3
+          - size: 2048
+            repeat: 1
+          - size: 4096
+            repeat: 1
+    env:
+      SAMEWAVE_LARGE_STREAM_ONLY: '1'
+      SAMEWAVE_REQUIRE_LARGE_STREAM_PASS: '1'
+      SAMEWAVE_NATIVE_STREAM_MIB: ${{ matrix.size }}
+      SAMEWAVE_LARGE_STREAM_REPEAT: ${{ matrix.repeat }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install native browser harness
+        run: |
+          python -m pip install -r requirements.txt 'playwright>=1.55,<2'
+          python -m playwright install --with-deps chromium
+      - name: Run isolated loopback native stress
+        run: |
+          df -h .
+          df -h "${TMPDIR:-/tmp}"
+          python server.py > stress-server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for attempt in {1..30}; do
+            curl --fail --silent http://127.0.0.1:8765/health && break
+            sleep 1
+          done
+          curl --fail --silent http://127.0.0.1:8765/health
+          python -u tests/native_rtc_browser.py
