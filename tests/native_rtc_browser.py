@@ -1128,6 +1128,17 @@ def stream_quota_ordinary_attempt(a, b):
         assert metrics["localFailure"]=={"stage":"write","code":"storage-quota"} and metrics["writtenBytes"]>0,failed
         assert metrics["cleanupState"]=="confirmed" and not metrics["channelBarrierPending"] and not failed["url"],failed
         assert other_link.get_attribute("href")==prior_url
+        b.set_viewport_size({"width":390,"height":844})
+        zh_hint=row.get_by_text("将从头接收，可能占用更多内存。",exact=True)
+        zh_hint.wait_for(state="visible",timeout=10000)
+        b.locator("#room-language").click(timeout=10000)
+        en_hint=row.get_by_text("Starts from the beginning and may use more memory.",exact=True)
+        en_hint.wait_for(state="visible",timeout=10000)
+        row.get_by_role("button",name="Use ordinary Receive instead",exact=True).wait_for(state="visible",timeout=10000)
+        assert row.evaluate("node=>node.scrollWidth <= node.clientWidth + 2"), "390 px row overflows in English"
+        b.locator("#room-language").click(timeout=10000)
+        zh_hint.wait_for(state="visible",timeout=10000)
+        assert row.evaluate("node=>node.scrollWidth <= node.clientWidth + 2"), "390 px row overflows in Chinese"
         retry.click(timeout=15000)
         row.locator("a.download-link").wait_for(timeout=30000)
         result=b.evaluate("name=>window.__rtcQuotaReport(name)",name)

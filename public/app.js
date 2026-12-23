@@ -329,6 +329,7 @@ const englishMessages = {
   "流式能力检测失败": "Streaming support check failed.",
   "无法打开流式保存文件，请检查权限或选择普通接收": "Could not open the destination file. Check permissions or use ordinary Receive.",
   "改用普通接收": "Use ordinary Receive instead",
+  "将从头接收，可能占用更多内存。": "Starts from the beginning and may use more memory.",
   "无法确认写入清理，请检查目标文件": "Cleanup could not be confirmed. Check the destination file.",
   "文件来源或接收队列已改变，请重新选择": "The source or receive queue changed. Select the file again.",
   "已发送保存请求，请查看接收状态": "Save request sent. Check receive status.",
@@ -5420,6 +5421,7 @@ function renderRoomFiles() {
     const ordinaryFailed = job && !job.streamMode && job.status.startsWith('失败');
     const retryGate = job && !job.streamMode ? receiveRetryGate(state.peers.get(job.peerId)) : null;
     const retryAvailable = retryGate === 'ready' && Boolean(offer && originalRetryFile(job));
+    const streamOrdinaryRetryAvailable = job?.streamMode && offer && canRetryStreamAsOrdinary(job, offer, file);
     if (job) {
       const tone = job.status.startsWith('失败') ? ' failed' : job.streamSaved ? ' saved' : '';
       const showProgress = !job.cancelled && !job.url && !job.streamSaved &&
@@ -5441,6 +5443,9 @@ function renderRoomFiles() {
           'Original file unavailable. Ask the sender to share it again.');
       }
       info.append(elem('span', 'transfer-status' + tone, `${statusText} · ${size}`));
+      if (streamOrdinaryRetryAvailable) {
+        info.append(elem('span', '', uiText('将从头接收，可能占用更多内存。')));
+      }
       if (showProgress) {
         const progress = elem('div', 'progress');
         const percent = job.size ? Math.min(100, job.received / job.size * 100) : 0;
@@ -5503,7 +5508,7 @@ function renderRoomFiles() {
             button.disabled = streamPickerDisabled(offer,file);
           } else addButton(actions,'检测流式支持',()=>detectStreamCapability(offer),'secondary small-button');
         }
-        if (canRetryStreamAsOrdinary(job, offer, file)) {
+        if (streamOrdinaryRetryAvailable) {
           const button = addButton(actions,'改用普通接收',()=>retryStreamAsOrdinary(job,offer,file),'secondary small-button');
           trackReceiveAction(button, job, 'retry-ordinary');
         }
