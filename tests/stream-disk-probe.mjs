@@ -77,7 +77,8 @@ try {
   assert.equal(actual.digest('hex'), sha);
   assert.equal(checkpoints.length,pauseOffsets.size);
   sampleMemory();
-  console.log(JSON.stringify({ sizeMiB, bytes:size, peakPending:done.peakPending, checkpoints,
+  console.log(JSON.stringify({ sizeMiB, bytes:size, peakPending:done.peakPending, writeCalls:done.writeCalls, maxWriteBytes:done.maxWriteBytes,
+    stagingCapacityBytes:done.stagingCapacityBytes, stagingOwnedBytes:done.stagingOwnedBytes, checkpoints,
     elapsedMs:Math.round(performance.now()-started),sha256:sha,readback:true,
     sampledRssStartMiB:Math.round(initial.rss/1048576),sampledRssPeakMiB:Math.round(peakRss/1048576),
     sampledArrayBuffersStartMiB:Math.round(initial.arrayBuffers/1048576),

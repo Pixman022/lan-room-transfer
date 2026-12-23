@@ -1202,15 +1202,15 @@ def large_stream_attempt(a, b, *, sizes):
     # whole 1 GiB file in the Playwright or readback process.
     block = bytes(range(256)) * 4096
     with tempfile.TemporaryDirectory(prefix="samewave-stream-native-") as directory:
-        for size_mib in sizes:
+        for sequence, size_mib in enumerate(sizes):
             size = size_mib * len(block) + 19
-            name = f"native-stream-{size_mib}MiB.bin"
+            name = f"native-stream-{size_mib}MiB-{sequence+1}.bin"
             fixture = Path(directory) / name
             expected = hashlib.sha256()
             with fixture.open("wb") as source:
                 for i in range(size_mib):
                     # Distinguish block offsets and the final partial frame.
-                    piece = bytes([i % 251]) + block[1:]
+                    piece = bytes([(i+sequence) % 251]) + block[1:]
                     source.write(piece)
                     expected.update(piece)
                 tail = b"stream-tail-fixture"
@@ -1241,13 +1241,19 @@ def large_stream_attempt(a, b, *, sizes):
                 assert saved["url"] is None and saved["chunks"] == 0, saved
                 assert saved["metrics"]["peakPendingBytes"] <= 512 * 1024, saved
                 frames = (size + 16383) // 16384
+                metrics = saved["metrics"]
+                assert metrics["stagingCapacityBytes"] == 512 * 1024 and metrics["stagingOwnedBytes"] == 0, saved
+                assert 0 < metrics["maxWriteBytes"] <= 128 * 1024, saved
+                assert 0 < metrics["writeCalls"] <= frames, saved
                 assert counters["sameChannel"] and counters["bytes"] == size, counters
                 assert 0 < counters["maxRead"] <= 256 * 1024 and counters["reads"] < frames, counters
                 assert 0 < counters["credits"] <= (frames + 3) // 4 + int(elapsed * 4) + 2, counters
                 print("LARGE_NATIVE_STREAM", json.dumps({
                     "sizeMiB": size_mib, "sourceBytes": size, "elapsedMs": round(elapsed * 1000),
                     "MiBps": round(size / 1048576 / elapsed, 3), "frames": frames,
-                    "peakPending": saved["metrics"]["peakPendingBytes"],
+                    "peakPending": metrics["peakPendingBytes"], "sequence": sequence+1,
+                    "writeCalls": metrics["writeCalls"], "maxWriteBytes": metrics["maxWriteBytes"],
+                    "stagingOwnedBytes": metrics["stagingOwnedBytes"],
                     "readback": True, **counters,
                 }), flush=True)
                 log_large_stream_storage(b, size_mib, "after")
@@ -1367,6 +1373,8 @@ def isolated_large_stream_attempts(playwright, browser, binary):
     # disposable receiver profile per size, not the user's actual profile
     # and not an artificially increased quota. Keep earlier ordinary
     # receive Blobs, previous offers and storage files out of this test.
+    repeat = int(os.getenv("SAMEWAVE_LARGE_STREAM_REPEAT", "1"))
+    assert 1 <= repeat <= 4, repeat
     for size_mib in requested_large_stream_sizes():
         with tempfile.TemporaryDirectory(prefix="samewave-normal-profile-") as profile:
             receiver_context = playwright.chromium.launch_persistent_context(
@@ -1374,9 +1382,11 @@ def isolated_large_stream_attempts(playwright, browser, binary):
                 **({"executable_path":binary} if binary else {}))
             try:
                 result = app_attempt(browser,
-                    midpath=lambda a,b:large_stream_attempt(a,b,sizes=[size_mib]),
+                    midpath=lambda a,b:large_stream_attempt(a,b,sizes=[size_mib]*repeat),
                     receiver_context=receiver_context)
                 print("LARGE_NATIVE_STREAM_RTC_RESULT",size_mib,result,flush=True)
+                if os.getenv("SAMEWAVE_REQUIRE_LARGE_STREAM_PASS"):
+                    assert result == "passed", "Large-stream acceptance blocked; no verified native transfer"
             finally:
                 receiver_context.close()
 
