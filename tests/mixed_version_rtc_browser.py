@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import subprocess
@@ -29,6 +30,10 @@ window.__interopEvidence = () => {
   return {
     qa: QA_MODE,
     signal: state.ws?.readyState === WebSocket.OPEN,
+    signalState: state.ws?.readyState ?? null,
+    signalEntered: !!state.code,
+    lastSignalError: state.lastSignalError || null,
+    signalTransitions: signalHistory.map(e=>({event:e.event,value:e.value})).slice(-6),
     peerCount: state.peers.size,
     ready: !!(peer?.ready && peer.verified && peer.remoteReady &&
       peer.channel?.readyState === 'open' && peer.channel.ordered &&
@@ -127,14 +132,24 @@ def open_context(browser, root, origin, qa):
             route.fulfill(response=response,body=source+b"\n"+OBSERVE.encode())
         else:
             route.fulfill(response=response)
-    context.route(BASE+"/**",fetch_frontend)
+    context.route(re.compile(re.escape(BASE)+r"/static/"),fetch_frontend)
+    if origin != BASE:
+        context.route(re.compile(re.escape(BASE)+r"/(?:\?qa=1)?$"),fetch_frontend)
     page = context.new_page()
     page.on("pageerror",lambda exc: errors.append(str(exc)))
+    network = []
+    def watch_socket(socket):
+        network.append({"event":"websocket", "url":socket.url})
+        socket.on("socketerror",lambda error: network.append({"event":"socketerror", "detail":str(error)}))
+        socket.on("close",lambda _: network.append({"event":"websocket-close"}))
+    page.on("websocket",watch_socket)
+    page.on("requestfailed",lambda req: network.append({"event":"requestfailed", "detail":req.failure}))
     page.goto(BASE + ("/?qa=1" if qa else "/"))
     page.wait_for_function("typeof window.__interopEvidence === 'function'",timeout=15000)
-    assert {"/","/static/app.js","/static/stream-protocol.js","/static/stream-receive.js"} <= loaded, loaded
+    assets = {"/static/app.js","/static/stream-protocol.js","/static/stream-receive.js"}
+    assert assets <= loaded and (origin == BASE or "/" in loaded),loaded
     assert page.evaluate("window.__interopEvidence().qa") is qa
-    return context,page,errors
+    return context,page,errors,network
 
 
 def evidence(page):
@@ -147,12 +162,23 @@ def original(page):
     return row["messages"]
 
 
-def enter_room(a,b):
-    code = "MIX"+secrets.token_hex(5).upper()
-    for page in (a,b):
-        page.locator("#room-code-input").fill(code)
+def enter_room(a,b,diagnostics):
+    code = str(secrets.randbelow(9000)+1000)
+    for page,(name,errors,network) in zip((a,b),diagnostics):
+        pairing = page.locator("#room-code-input")
+        pairing.fill(code)
+        assert pairing.input_value() == code
         page.locator("#enter-room").click()
-        page.locator("#room-screen").wait_for(state="visible",timeout=15000)
+        try:
+            page.locator("#room-screen").wait_for(state="visible",timeout=15000)
+        except BrowserTimeout:
+            print("MIXED_RTC_ENTRY_FAILED",json.dumps({"side":name,
+                "sameCode":pairing.input_value()==code, "invalid":pairing.get_attribute("aria-invalid"),
+                "feedback":page.locator("#feedback").text_content(),
+                "toast":page.locator("#toast-message").text_content(),
+                "network":network, "pageErrors":errors, "state":evidence(page)},
+                ensure_ascii=False),flush=True)
+            raise
     for page in (a,b):
         try:
             page.wait_for_function("""(() => {const s=window.__interopEvidence();
@@ -265,10 +291,10 @@ def main():
         browser = p.chromium.launch(headless=True)
         try:
             for legacy_qa,scenario in ((False, normal_mixed),(True,older_qa_stream)):
-                ac,a,ae = open_context(browser,before,BASE,legacy_qa)
-                bc,b,be = open_context(browser,candidate,ASSETS,True)
+                ac,a,ae,an = open_context(browser,before,BASE,legacy_qa)
+                bc,b,be,bn = open_context(browser,candidate,ASSETS,True)
                 try:
-                    routes = enter_room(a,b)
+                    routes = enter_room(a,b,(("formal",ae,an),("candidate",be,bn)))
                     with tempfile.TemporaryDirectory() as d:
                         result = scenario(a,b,Path(d))
                     assert not ae and not be,(ae,be)
