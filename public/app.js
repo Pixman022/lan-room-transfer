@@ -35,6 +35,14 @@ const RECEIVE_DRAIN_RETRY_MS = 5000;
 const RECEIVE_DRAIN_MAX = 3;
 const RESUME_VERSION = 1;
 const RESUME_PREFIX_TIMEOUT_MS = 90000;
+// Large stream prefixes still require a fresh, complete source scan. Allow
+// bounded extra verification time only with scoped, monotonic scan progress.
+const STREAM_PREFIX_PROGRESS_MIN_BYTES = 64 * 1024 * 1024;
+const STREAM_PREFIX_PROGRESS_STEP_BYTES = 16 * 1024 * 1024;
+const STREAM_PREFIX_PROGRESS_INTERVAL_MS = 1000;
+const STREAM_PREFIX_PROGRESS_GRACE_MS = 30000;
+const STREAM_PREFIX_EXTRA_MAX_MS = 300000;
+const STREAM_PREFIX_BUDGET_BYTES_PER_SECOND = 8 * 1024 * 1024;
 const RECONNECT_MAX_DELAY_MS = 15000;
 const SIGNAL_KEEPALIVE_MS = 20000;
 let reconnectTimer = null;
@@ -1145,7 +1153,7 @@ function sendSignal(to, signal) {
 const TRANSFER_CONTROLS = new Set(['request-file', 'file-request-ack', 'file-start', 'file-end', 'file-error',
   'cancel-file', 'file-canceled', 'file-drain-request', 'file-drain-ack', 'route-proof-request', 'route-proof',
   'file-list', 'file-list-request', 'stream-hello', 'stream-capability', 'stream-request',
-  'stream-request-ack', 'stream-start', 'stream-credit', 'stream-cancel', 'stream-canceled', 'stream-end', 'stream-error']);
+  'stream-request-ack', 'stream-prefix-progress', 'stream-start', 'stream-credit', 'stream-cancel', 'stream-canceled', 'stream-end', 'stream-error']);
 function countTransfer(peer, event) {
   if (!peer) return;
   peer.transferEvents ??= {};
@@ -2319,7 +2327,7 @@ async function receiveChannel(peer, data) {
       renderRoomFiles();
       notify('对端支持流式接收，可选择接收并保存');
     }
-  } else if (['stream-request-ack', 'stream-start', 'stream-end', 'stream-error', 'stream-canceled'].includes(msg.kind)) {
+  } else if (['stream-request-ack', 'stream-prefix-progress', 'stream-start', 'stream-end', 'stream-error', 'stream-canceled'].includes(msg.kind)) {
     handleStreamReceiveControl(peer, msg);
   } else if (msg.kind === 'stream-request') {
     if (!QA_MODE || !peer.verified || peer.streamVersion !== STREAM_VERSION ||
@@ -2727,7 +2735,13 @@ async function startSendingFile(peer, request) {
       // Verify the actual retained prefix against the original source,
       // using bounded local reads. For a large file also seed the full
       // incremental hash, so file-end still covers every byte.
-      const prefix = streamResume ? incremental : createIncrementalSha256();
+      // One incremental state is sufficient for both the prefix proof and
+      // final full-file hash. Snapshot without finalizing, including on the
+      // ordinary large-file path that previously hashed each prefix twice.
+      const prefix = incremental || createIncrementalSha256();
+      const reportPrefix = streamResume && request.prefixProgress === 1 &&
+        offsetStart >= STREAM_PREFIX_PROGRESS_MIN_BYTES;
+      let reported = 0, reportAt = -Infinity;
       for (let pos = 0; pos < offsetStart; pos += ORDINARY_READ_BATCH_BYTES) {
         if (!isCurrentSend()) throw Error('设备直连状态已改变，已停止发送');
         const end = Math.min(offsetStart, pos + ORDINARY_READ_BATCH_BYTES);
@@ -2737,9 +2751,17 @@ async function startSendingFile(peer, request) {
         if (bytes.byteLength !== end - pos) throw Error('文件数据块大小不匹配');
         const view = new Uint8Array(bytes);
         prefix.update(view);
-        if (incremental && incremental !== prefix) incremental.update(view);
+        if (reportPrefix && end - reported >= STREAM_PREFIX_PROGRESS_STEP_BYTES &&
+            performance.now() - reportAt >= STREAM_PREFIX_PROGRESS_INTERVAL_MS && end < offsetStart) {
+          if (!sendControl('file-prefix-progress', {scannedBytes:end}))
+            throw Error('设备连接断开');
+          reported = end;
+          reportAt = performance.now();
+        }
       }
-      if ((streamResume ? snapshotSha256Hex(prefix) : prefix.hex()) !== request.prefixSha256) throw Error('已接收数据与原文件不一致，请手动重试');
+      if ((incremental ? snapshotSha256Hex(prefix) : prefix.hex()) !== request.prefixSha256) throw Error('已接收数据与原文件不一致，请手动重试');
+      if (!isCurrentSend() || state.outbound.get(request.offerId)?.get(request.fileId) !== file)
+        throw Error('设备直连状态已改变，已停止发送');
       if (!await requireTransferPath(peer, token, '文件启动前')) {
         sendControl('file-canceled', {fileId:request.fileId});
         return;
@@ -3176,7 +3198,9 @@ function startStreamReceive(offer, file, writable) {
   const s = {peer, channel:peer.channel, scope, terminal:false, started:false,
     done:null, stopStatus:null, cancelSent:false, receiver:null, creditWritten:0, creditAt:performance.now(),
     resumeSupported:peer.streamResumeVersion === STREAM_RESUME_VERSION,
-    checkpoint:null, resumePending:null, recoveryUntil:null, recoveryStage:null, checkpointBytes:null};
+    checkpoint:null, resumePending:null, recoveryUntil:null, recoveryBaseUntil:null,
+    prefixHardUntil:null, prefixScannedBytes:0, prefixProgressAt:-Infinity, prefixProgressAllowed:false,
+    prefixExtensionMs:0, recoveryStage:null, checkpointBytes:null};
   s.receiver = createStreamReceiver({size:file.size,writable,onFailure:failure=>{
     if (job.streamSession !== s) return;
     stopStreamReceive(job,'失败：'+streamLocalFailureMessage(failure));
@@ -3231,6 +3255,24 @@ function handleStreamReceiveControl(peer, msg) {
       if (!s.resumePending) armStreamReceiveTimer(job,20000);
       renderRoomFiles();
     }
+  } else if (msg.kind === 'stream-prefix-progress') {
+    // This is a sender report, not proof of the prefix. Never start data or
+    // commit based on it. Older peers ignore the opt-in request field.
+    const now = Date.now(), scanned = msg.scannedBytes;
+    if (s.stopStatus || s.started || !s.resumePending || !s.prefixProgressAllowed ||
+        now >= s.recoveryUntil || !Number.isSafeInteger(scanned) ||
+        scanned >= s.resumePending.offset || scanned % ORDINARY_READ_BATCH_BYTES !== 0 ||
+        scanned - s.prefixScannedBytes < STREAM_PREFIX_PROGRESS_STEP_BYTES ||
+        performance.now() - s.prefixProgressAt < STREAM_PREFIX_PROGRESS_INTERVAL_MS / 2) return;
+    s.prefixProgressAt = performance.now();
+    s.prefixScannedBytes = scanned;
+    const until = Math.min(s.prefixHardUntil, now + STREAM_PREFIX_PROGRESS_GRACE_MS);
+    if (until > s.recoveryUntil) {
+      s.recoveryUntil = until;
+      s.prefixExtensionMs = until - s.recoveryBaseUntil;
+      armStreamRecoveryTimer(job);
+    }
+    renderRoomFiles();
   } else if (msg.kind === 'stream-start') {
     if (s.stopStatus) return;
     if (s.started || msg.size !== job.size) {
@@ -3248,7 +3290,9 @@ function handleStreamReceiveControl(peer, msg) {
       job.resumedBytes = checkpoint.offset;
       job.resumeCount += 1;
       s.recoveryStage = 'resumed';
-      s.resumePending = s.checkpoint = s.recoveryUntil = null;
+      s.resumePending = s.checkpoint = s.recoveryUntil = s.recoveryBaseUntil = null;
+      s.prefixProgressAllowed = false;
+      s.prefixHardUntil = null;
     } else if (msg.offset !== undefined || msg.prefixSha256 !== undefined || msg.resumeVersion !== undefined) {
       stopStreamReceive(job,'失败：流式文件启动信息不匹配'); return;
     }
@@ -3477,7 +3521,15 @@ function trySuspendStream(job, onlyPeer, closing) {
   s.checkpoint = s.resumePending = null;
   s.recoveryStage = 'draining';
   s.checkpointBytes = null;
-  s.recoveryUntil ??= Date.now()+PEER_RECEIVE_RECOVERY_MS;
+  // Extra time belongs only to the current prefix scan. Reconnection cannot
+  // restart that allowance or extend the original connection budget.
+  s.recoveryBaseUntil ??= Date.now()+PEER_RECEIVE_RECOVERY_MS;
+  s.recoveryUntil = s.recoveryBaseUntil;
+  s.prefixHardUntil = null;
+  s.prefixProgressAllowed = false;
+  s.prefixScannedBytes = 0;
+  s.prefixProgressAt = -Infinity;
+  s.prefixExtensionMs = 0;
   armStreamRecoveryTimer(job);
   // If ICE merely disconnected while the ordered channel survived, force
   // that channel out of service. A resume always needs a new verified one.
@@ -3544,9 +3596,13 @@ function tryResumeStream() {
   job.recovering = false;
   job.status = '等待发送端';
   file.status = 'queued';
-  // Keep the original recovery deadline through capability, prefix digest
-  // verification and stream-start. An ACK alone is not recovery.
-  if (!streamControl(s,'stream-request',{resumeVersion:STREAM_RESUME_VERSION,...s.checkpoint}))
+  // An ACK alone is not recovery. Only a matched large prefix is eligible
+  // for the separate, hard-capped verification allowance on this channel.
+  s.prefixProgressAllowed = s.checkpoint.offset >= STREAM_PREFIX_PROGRESS_MIN_BYTES;
+  s.prefixHardUntil = s.recoveryBaseUntil + Math.min(STREAM_PREFIX_EXTRA_MAX_MS,
+    Math.ceil(s.checkpoint.offset / STREAM_PREFIX_BUDGET_BYTES_PER_SECOND) * 1000);
+  if (!streamControl(s,'stream-request',{resumeVersion:STREAM_RESUME_VERSION,...s.checkpoint,
+      ...(s.prefixProgressAllowed ? {prefixProgress:1} : {})}))
     stopStreamReceive(job,'失败：流式请求发送失败');
   renderRoomFiles();
   broadcastRoomView();
@@ -4491,8 +4547,12 @@ function streamOutcomeSnapshot(s) {
     channelBarrierPending:Boolean(s.stopStatus && !s.terminal),
     ...(s.recoveryStage ? {recovery:{
       stage:s.recoveryStage,checkpointBytes:s.checkpointBytes,
+      // Remote-reported scan progress, not a verified digest.
+      senderReportedScanBytes:s.prefixScannedBytes,
+      prefixExtensionMs:s.prefixExtensionMs,
       remainingMs:!s.stopStatus && !s.done && s.recoveryUntil !== null ?
-        Math.min(PEER_RECEIVE_RECOVERY_MS,Math.max(0,s.recoveryUntil-Date.now())) : null,
+        Math.min(PEER_RECEIVE_RECOVERY_MS+STREAM_PREFIX_EXTRA_MAX_MS,
+          Math.max(0,s.recoveryUntil-Date.now())) : null,
     }} : {}),
   };
 }

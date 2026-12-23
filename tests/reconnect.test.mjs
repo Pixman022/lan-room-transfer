@@ -6964,3 +6964,142 @@ test('stream disk failure sends cancel before slow native cleanup settles and bl
   assert.equal(h.run('Boolean(streamWriterSession)'),false);
   assert.equal(s.closes,0);
 });
+
+test('large ordinary resume hashes each byte once and verifies a fresh source prefix',async()=>{
+  const t=await linkedFilePeers({realRoutePolicy:true,captureBinary:false});
+  t.a.pc.getStats=async()=>goodPathStats();
+  const offset=9*1024*1024, size=offset+19;
+  let hashed=0, reads=0, maxRead=0;
+  t.sender.state.testFactory=()=>{
+    const h=createIncrementalSha256(), update=h.update.bind(h);
+    h.update=bytes=>{hashed+=bytes.byteLength;return update(bytes);};
+    return h;
+  };
+  t.sender.run('createIncrementalSha256=state.testFactory');
+  const bytes=new Uint8Array(size).fill(91), source=new Blob([bytes]);
+  t.sender.state.outbound.set('offer-hash',new Map([['file',{
+    size,slice(start,end){reads+=end-start;maxRead=Math.max(maxRead,end-start);return source.slice(start,end);}
+  }]]));
+  const digest=createHash('sha256').update(bytes.subarray(0,offset)).digest('hex');
+  await t.sender.run('startSendingFile(state.peers.get("receiver"),'+JSON.stringify({
+    kind:'request-file',offerId:'offer-hash',fileId:'file',resumeVersion:1,resumeAttempt:'resume-test',
+    offset,prefixSha256:digest
+  })+')');
+  assert.equal(hashed,size,'no duplicate hashing of the prefix');
+  assert.equal(reads,size);assert.ok(maxRead<=256*1024);
+  assert.equal(messagesOf(t.senderMessages,'file-end')[0].sha256,createHash('sha256').update(bytes).digest('hex'));
+});
+
+for (const mode of ['opted-in','legacy','changed-prefix']) test('large stream resume scans current source once: '+mode,async()=>{
+  const t=await linkedFilePeers({senderQa:true,captureBinary:false,compactDom:true});
+  t.a.channel.ordered=true;
+  const offset=64*1024*1024,size=offset+19,batch=256*1024;
+  const block=Buffer.alloc(batch,91), expected=createHash('sha256');
+  for(let i=0;i<offset;i+=batch)expected.update(block);
+  const prefix=expected.copy().digest('hex'), full=expected.update(block.subarray(0,19)).digest('hex');
+  let read=0, reads=0;
+  t.sender.state.outbound.set('stream-offer',new Map([['stream-file',{
+    size,slice(start,end){
+      assert.equal(start,read);assert.ok(end-start<=batch);
+      reads++;read=end;
+      return new Blob([block.subarray(0,end-start)]);
+    },arrayBuffer(){throw Error('whole source read forbidden');}
+  }]]));
+  const controls=[],payload=[];
+  t.a.channel.send=data=>typeof data==='string'?controls.push(JSON.parse(data)):payload.push(decodeStreamFrame(data,1).byteLength);
+  t.sender.run('window.scanClock=0; performance={now:()=>window.scanClock+=1000}');
+  await t.sender.run('startSendingFile(state.peers.get("receiver"),'+JSON.stringify({
+    kind:'stream-request',...streamScope(),resumeVersion:1,offset,
+    prefixSha256:mode==='changed-prefix'?'0'.repeat(64):prefix,
+    ...(mode==='legacy'?{}:{prefixProgress:1})
+  })+')');
+  const reports=controls.filter(m=>m.kind==='stream-prefix-progress');
+  assert.deepEqual(reports.map(m=>m.scannedBytes),mode==='legacy'?[]:[16,32,48].map(n=>n*1024*1024));
+  assert.ok(reports.every(m=>m.version===1&&m.attempt===1&&m.offerId==='stream-offer'));
+  if(mode==='changed-prefix'){
+    assert.equal(controls.some(m=>m.kind==='stream-start'||m.kind==='stream-end'),false);
+    assert.match(controls.find(m=>m.kind==='stream-error').message,/不一致/);
+    assert.equal(read,offset);assert.equal(reads,offset/batch);assert.deepEqual(payload,[]);
+    return;
+  }
+  if(reports.length)assert.ok(controls.indexOf(reports.at(-1))<controls.findIndex(m=>m.kind==='stream-start'));
+  assert.equal(controls.find(m=>m.kind==='stream-end').sha256,full);
+  assert.equal(read,size);assert.equal(reads,offset/batch+1);assert.deepEqual(payload,[19]);
+});
+
+for(const fault of ['hard-cap','no-reports','reconnect','late','small-prefix']){
+  test('stream prefix progress budget: '+fault,async()=>{
+    const s=await actualStreamPeers({holdWrite:true});
+    const h=s.t.receiver;
+    h.run('window.clock=0; Date=class extends Date{static now(){return 1700000000000+window.clock;}}; performance={now:()=>window.clock}');
+    assert.equal(s.start(),true);
+    const job=h.state.active, session=job.streamSession;
+    await flushUntil(()=>session.receiver.stats.pendingBytes===SW);
+    h.run('dropPeer("sender")'); s.release();
+    await flushUntil(()=>session.checkpoint?.offset===SW);
+    const base=session.recoveryUntil;
+    // Only the deadline policy is under test here. Isolate large offsets
+    // without allocating multi-GiB test fixtures; the real source scan is
+    // separately exercised above and by native RTC.
+    if(fault!=='small-prefix'){
+      session.checkpoint={...session.checkpoint,offset:8*1024*1024*1024};
+      session.checkpointBytes=session.checkpoint.offset;
+    }
+    const next=await freshStreamPeers(s,{ignorePayload:true,intercept:m=>['stream-start','stream-error','stream-end'].includes(m.kind)});
+    await flushUntil(()=>session.resumePending&&next.requests.length===1);
+    assert.equal(next.requests[0].prefixProgress,fault==='small-prefix'?undefined:1);
+    const report=(scannedBytes,fields={})=>h.run('receiveChannel(state.peers.get("sender"),'+JSON.stringify(JSON.stringify({
+      kind:'stream-prefix-progress',version:1,...session.scope,scannedBytes,...fields
+    }))+')');
+    const tick=ms=>h.run('window.clock='+ms);
+    const step=16*1024*1024;
+    tick(80000);
+    await report(step,{attempt:session.scope.attempt+1});
+    await report(step+1);
+    assert.equal(session.recoveryUntil,base);
+    if(fault==='no-reports'){
+      assert.equal(h.timers.get(job.timer).ms,90000);
+    }else if(fault==='late'){
+      tick(90000);await report(step);
+      assert.equal(session.recoveryUntil,base);
+    }else if(fault==='small-prefix'){
+      await report(step);assert.equal(session.recoveryUntil,base);
+    }else{
+      await report(step);
+      assert.equal(session.recoveryUntil,base+20000);
+      const accepted=session.recoveryUntil;
+      await report(step*2); // too soon
+      assert.equal(session.prefixScannedBytes,step);
+      tick(85000);
+      await report(step); // duplicate
+      await report(session.resumePending.offset); // cannot be completion proof
+      assert.equal(session.recoveryUntil,accepted);
+      assert.equal(session.prefixScannedBytes,step);
+      if(fault==='reconnect'){
+        h.run('dropPeer("sender")');
+        await flushUntil(()=>job.recovering);
+        assert.equal(session.recoveryUntil,base);
+        assert.equal(session.prefixProgressAllowed,false);
+        assert.equal(session.prefixScannedBytes,0);
+      }else{
+        for(let n=2;n<=15;n++){
+          tick(80000+(n-1)*20000);
+          await report(n*step);
+        }
+        assert.equal(session.recoveryUntil,base+300000);
+        tick(389999);await report(16*step);
+        assert.equal(session.recoveryUntil,base+300000);
+        tick(390000);await report(17*step);
+        assert.equal(session.prefixScannedBytes,16*step);
+        const diag=h.run('diagnosticsSnapshot().receive.recent[0].stream.recovery');
+        assert.equal(diag.senderReportedScanBytes,16*step);
+        assert.equal(diag.prefixExtensionMs,300000);
+      }
+    }
+    assert.equal(s.closes,0);assert.equal(job.streamSaved,false);
+    const timer=h.timers.get(job.timer);assert.ok(timer);
+    h.timers.delete(job.timer);timer.cb();
+    await flushUntil(()=>s.aborts===1);
+    assert.equal(job.streamSaved,false);assert.equal(s.closes,0);
+  });
+}
