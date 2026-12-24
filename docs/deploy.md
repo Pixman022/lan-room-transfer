@@ -1,4 +1,4 @@
-# Deploy and verify LAN Room (research POC)
+# Deploy and verify Samewave
 
 ## Architecture
 
@@ -10,10 +10,24 @@
 
 GitHub Pages serves static assets only and cannot execute `server.py`; it is **not** a complete hosting option for this app.
 
-## Steps after GitHub repository creation
+## Current hosted services (2026-12-24)
 
-1. Create `Pixman022/lan-room-transfer` as a **new repository** and initialize a `main` branch with a README.
-2. Upload/commit the files from this source tree using the GitHub connector or `git push`. Do not include `.venv`, `__pycache__`, generated ZIPs or credentials.
+The repository default branch is the legacy release source, not a universal deployment target. Existing services are free single-instance deployments; all have `/health` configured.
+
+| Service | URL | Verified Live revision | Auto-deploy |
+| --- | --- | --- | --- |
+| Official public | https://samewave-fxde.onrender.com/ | `87e3691775e51048bfca2bcc683503fb595f7f80` | Off (`release/samewave-free-entry`) |
+| Independent QA | https://samewave-recovery-test.onrender.com/ | `b6c2476989e0472e401e284d5f57b9bce5131eff` | Off (pinned tested commit; configured branch `qa/receive-recovery-field-preview`) |
+| Legacy | https://lan-room-transfer.onrender.com/ | `3595a57a1ffc1ab8313e4401cff889f70fcbee54` | On (`main`) |
+
+The official entry serves ordinary receive; the QA candidate is experimental and must not be promoted as a public streaming feature. Keep legacy invitations working. Do not switch branches, change auto-deploy or alter another service just to publish a candidate; `main` changes may trigger legacy deployment.
+
+For each authorized rollout, verify the specific service and intended exact tested revision, then use Render's deployment details to confirm the Live commit and `/health` (HTTP 200, signal-only). This confirms release identity and signalling-service availability, not a verified RTC path, pairing reliability or real file saves. If the configured branch does not point to the desired tested revision, use the relevant specific-commit deployment for that service rather than moving or force-pushing branches. CI success alone is not live evidence.
+
+## Self-hosting: steps for a separate instance
+
+1. Use an authorized copy of the repository source for your separate instance. Do not create a new repository or change an existing service merely to use the hosted public application.
+2. For development, keep `.venv`, `__pycache__`, generated ZIPs and credentials out of commits.
 3. Open https://render.com/deploy?repo=https://github.com/Pixman022/lan-room-transfer and connect GitHub to Render if prompted.
 4. Review the service plan (the Blueprint proposes `free`), launch deployment, and copy the exact URL assigned by Render.
 5. Check `https://<assigned-host>/health` returns `{"ok":true,"service":"signal-only"}`.
@@ -26,7 +40,7 @@ GitHub Pages serves static assets only and cannot execute `server.py`; it is **n
 - `RENDER_EXTERNAL_URL`: injected by Render; used for exact WebSocket Origin enforcement and to enable trusted Render ingress IP extraction for request rate limits. With this environment variable present, only `CF-Connecting-IP` (single validated IPv4/IPv6 address) is accepted as the visitor IP, otherwise the socket IP is used. Never enable this trust mode on an endpoint directly reachable without Render/Cloudflare ingress; `X-Forwarded-For` is deliberately not trusted. Validate actual production header provenance separately.
 - `PUBLIC_ORIGIN` (optional): override only if using a verified custom domain; the value must be the `https://` origin
 
-## Current service configuration follow-up (2026-12-10)
+## Historical service configuration follow-up (2026-12-10)
 
 The Render API reported the existing free single-instance `lan-room-transfer` service Live at `a53e39b7`, auto-deploy on `main`, but `serviceDetails.healthCheckPath` was empty while `render.yaml` declares `/health`. The repository already implements `/health`; set the existing service's Health Check Path to `/health` in its Render Settings when supported, and verify a successful response plus matching Live SHA. The available Render connector has no direct service-setting update action; do not create or replace the service or claim the setting was changed. Independent HTTP access from this audit was unavailable. The local automated endpoint test is not a production probe.
 
@@ -34,11 +48,11 @@ The Render API reported the existing free single-instance `lan-room-transfer` se
 
 The signalling server rejects more than 60 WebSocket upgrades per observed client IP in a rolling minute (HTTP 429 before WebSocket negotiation), and closes any upgraded connection that has not successfully entered a room within 20 seconds. Successful room entries cancel the deadline; ongoing transfers and normal room keepalives are unaffected. Each live room also retains at most 100 disconnected member identities, evicting oldest disconnections before retaining more; online members are never evicted by this rule. A pruned identity can rejoin as a new member. These are per-process resource limits, not distributed denial-of-service protection. Multiple devices behind a shared NAT may share the same admission quota. Application frames use both a 120/minute per-WebSocket rolling limit and a 1,200/minute aggregate observed-IP ceiling; invalid binary frames count too and are never relayed. This preserves an individual connection limit while allowing ordinary multi-device signalling without sharing a single 120-message budget. Room entry stays limited to 15/minute per IP. A local ten-device signalling-only regression exercises all 45 pairs with one offer/answer, two host candidates and end-of-candidates per direction plus keepalives. Real-device ICE retries, VPN routing and physical file transfer remain separate field tests.
 
-## Check whether a commit actually deployed (2026-11-23)
+## Historical automatic deploy investigation (2026-11-23)
 
 A green GitHub Actions result and a merged `main` commit do **not** prove
-the hosted service is running that revision. Compare the latest `main` SHA
-with the commit shown under the Render service's **Deploys** page.
+the hosted service is running that revision. This historical investigation
+concerned the old `main`-linked service, not today's pinned official and QA services.
 
 On 2026-11-23, `main` reached `801875d` with passing CI while the
 Render service still reported `124ec0a` as Live. The Render service API
@@ -46,7 +60,7 @@ reported `autoDeploy=yes`, `autoDeployTrigger=commit` and branch `main`;
 however, recent deploys had API triggers and no deploy for `801875d`.
 The cause of this missing automatic trigger is **not confirmed**.
 
-For the service owner to inspect:
+Historical troubleshooting steps for that legacy service:
 
 1. In Render service **Settings**, confirm linked GitHub repository,
    branch `main`, Auto-Deploy = **On Commit**, and any build filters.
@@ -59,16 +73,16 @@ For the service owner to inspect:
 4. If an immediate rollout is necessary and the GitHub integration is
    still unavailable, the service owner can use Render's **Manual Deploy →
    Deploy latest commit**. Confirm the Live SHA and `/health` afterward.
-   Do not deploy a specific historical commit as a workaround.
+   Do not use an untested historical commit as a workaround. Today's pinned official and QA releases use an explicitly verified, intended commit instead (see the current service section).
 
 Render references:
 [deploys](https://render.com/docs/deploys) ·
 [Git provider authorization](https://render.com/docs/git-provider).
 
-## Known blockers before calling this production
+## Operating boundaries and remaining release gates
 
 1. Route heuristic is **not** proof of LAN-only transport, especially VPN/public IPv6/hidden address cases; fail closed when unverifiable and run on-device network tests.
-2. The fixed 32 MiB application-side limit was removed **for experimental testing only**. Both sides still hash whole-file ArrayBuffers and the receiver buffers the entire file in memory. Large files can exhaust memory or stall, particularly on mobile; reliable 100 MiB–1 GiB support, streaming save, resume and save-location UI are **not** proven.
+2. The fixed 32 MiB application-side size cap was removed; this is not a support guarantee. Ordinary receive retains file data in memory, with bounded incremental SHA-256 for larger files and segmented buffering in the new official entry. Eligible same-page interrupted transfers can resume only after matching a verified source and route. Experimental streaming is restricted to the QA site; previous same-host OPFS tests (including 4 GiB) do not prove a real selected OS destination, natural LAN interruption, or mobile behavior.
 3. Four-digit codes are guessable; anonymous room membership exposes presence/metadata to anyone who obtains the code.
 4. Render Free can sleep or restart; current rooms are in memory and disappear on process restart.
 5. No complete production-grade abuse prevention or persistent multi-instance session coordination.
