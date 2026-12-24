@@ -284,6 +284,9 @@ const englishMessages = {
   "文件 SHA-256 或大小校验失败": "Checksum or file size verification failed",
   "流式写入失败": "Streaming write failed",
   "目标存储空间或配额不足，请释放空间后重试": "Not enough storage space or quota. Free space and retry.",
+  "存储空间或浏览器配额不足，请检查可用空间或更换保存位置。": "Not enough storage space or browser quota. Check available space or choose another save location.",
+  "无法写入所选文件，请检查保存位置或重新选择。": "Couldn’t write to the selected file. Check the destination or choose another location.",
+  "无法确认未完成的数据已清除，请先检查目标文件。": "Couldn’t confirm incomplete data was cleared. Check the destination file first.",
   "目标文件写入权限不足，请重新选择保存位置": "Destination write permission denied. Choose another location.",
   "目标文件已不可用，请重新选择保存位置": "Destination unavailable. Choose another location.",
   "目标文件不可修改或被占用，请重新选择保存位置": "Destination may be read-only or locked. Choose another location.",
@@ -545,7 +548,8 @@ function roomViewSnapshot() {
       recovering: job.recovering === true,
       peerRecoveryCount: job.peerRecoveryCount || 0,
       ...(showsReceiveRate(job) ? {transferRate:receiveRateSnapshot(job)} : {}),
-      ...(job.streamMode ? {streamMode:true, streamSaved:job.streamSaved === true} : {}),
+      ...(job.streamMode ? {streamMode:true, streamSaved:job.streamSaved === true,
+        streamCleanupUncertain:streamCleanupNeedsCheck(job)} : {}),
     })),
     diagnostics: diagnosticsSnapshot(),
     feedback: lastFeedbackText,
@@ -3145,13 +3149,13 @@ function setStreamPickerPending(value) {
 // distinguish quota, OS errors and permission revocation.
 function streamStorageMessage(code, stage) {
   return ({
-    'storage-quota':'目标存储空间或配额不足，请释放空间后重试',
+    'storage-quota':'存储空间或浏览器配额不足，请检查可用空间或更换保存位置。',
     'storage-permission':'目标文件写入权限不足，请重新选择保存位置',
     'storage-missing':'目标文件已不可用，请重新选择保存位置',
     'storage-locked':'目标文件不可修改或被占用，请重新选择保存位置',
     'storage-aborted':'目标文件写入被浏览器中止，请重新选择保存位置',
   })[code] || (stage === 'open' ? '无法打开流式保存文件，请检查保存位置后重试' :
-    stage === 'commit' ? '文件提交失败，请检查目标文件后重试' : '流式写入失败');
+    stage === 'commit' ? '文件提交失败，请检查目标文件后重试' : '无法写入所选文件，请检查保存位置或重新选择。');
 }
 function streamLocalFailureMessage(failure) {
   if (!failure) return null;
@@ -3179,7 +3183,7 @@ async function openStreamWriter(handle, offer, file, current) {
     try { await writable.abort(); }
     catch (err) {
       lastStreamOpenFailure = {stage:'cleanup',code:streamStorageErrorCode(err)};
-      notify('无法确认写入清理，请检查目标文件', 'error'); return false;
+      notify('无法确认未完成的数据已清除，请先检查目标文件。', 'error'); return false;
     }
   }
   notify('文件来源或接收队列已改变，请重新选择', 'error');
@@ -3355,7 +3359,7 @@ function finishStreamReceive(job) {
   // result: surface a commit failure, or success if close really succeeded.
   const actualFailure = streamLocalFailureMessage(cause);
   job.status = job.streamSaved ? '校验通过，已保存到设备' :
-    s.done.cleanupState === 'unconfirmed' ? '失败：未确认写入清理，请检查目标文件' :
+    s.done.cleanupState === 'unconfirmed' ? '失败：无法确认未完成的数据已清除，请先检查目标文件。' :
     actualFailure ? '失败：'+actualFailure : s.stopStatus || '失败：流式写入失败';
   if (job.streamSaved) job.received = job.size;
   if (!state.jobs.includes(job)) return;
@@ -4259,16 +4263,26 @@ function releaseDownloadCache(job) {
 function canClearReceiveCache(job) {
   return (settledReceiveRecord(job) && !!job.url) || canClearReceiveRecord(job);
 }
+function streamCleanupNeedsCheck(job) {
+  if (!job.streamMode || job.streamSaved === true) return false;
+  if (job.streamMetrics?.cleanupUncertain === true ||
+      job.streamMetrics?.cleanupState === 'unconfirmed') return true;
+  if (job.streamMetrics?.cleanupState === 'confirmed') return false;
+  if (job.streamSession) return true;
+  // Old mirrored snapshots lack a rollback outcome. Do not assume incomplete
+  // writes were cleared, even if the terminal status uses different wording.
+  return job.streamCleanupUncertain !== false;
+}
 async function confirmClearDownloadCaches() {
   const code = state.code, revision = currentRoomExitRevision, mirror = mirroredRoom;
   const targets = state.jobs.filter(canClearReceiveCache)
-    .map(job => ({job, key:roomJobKey(job), status:job.status, url:job.url}));
+    .map(job => ({job, key:roomJobKey(job), status:job.status, url:job.url,
+      cleanupUncertain:streamCleanupNeedsCheck(job)}));
   if (!targets.length || mirrorActionsUnavailable()) return;
   const hasCopies = targets.some(({url}) => !!url);
   const warning = [
-    targets.some(({status}) => status.includes('未确认写入清理'))
-      ? tr('部分写入清理结果未确认，请先检查目标文件。',
-        'Some write cleanup results are unconfirmed. Check the destination files first.') : '',
+    targets.some(target => target.cleanupUncertain)
+      ? uiText('无法确认未完成的数据已清除，请先检查目标文件。') : '',
     hasCopies ? tr('清理接收缓存及已结束的记录？', 'Clear receive caches and finished records?')
       : tr('清理已结束的记录？', 'Clear finished receive records?'),
     hasCopies ? tr('清理后，不能再从本页下载这些副本。若对方已撤回文件，需请对方重新分享。',
@@ -4284,6 +4298,7 @@ async function confirmClearDownloadCaches() {
     const current = mirror ? state.jobs.find(job => roomJobKey(job) === target.key &&
       job.name === target.job.name && job.size === target.job.size) : target.job;
     if (!current || current.url !== target.url || current.status !== target.status ||
+        (!target.cleanupUncertain && streamCleanupNeedsCheck(current)) ||
         !canClearReceiveCache(current)) continue;
     if (current.url) releaseDownloadCache(current);
     else clearReceiveRecord(current);

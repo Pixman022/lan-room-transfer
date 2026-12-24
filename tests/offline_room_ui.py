@@ -264,11 +264,13 @@ def assert_receive_review(browser, width, height, label):
     page.evaluate("""() => {
         forgetReceiveRecord(state.jobs.find(job => job.fileId==='b1'),'已释放下载缓存');
         state.jobs.push({peerId:'third',offerId:'old',fileId:'uncertain',name:'fixture.log',size:3,
-            cancelled:false,url:null,status:'失败：未确认写入清理，请检查目标文件'});
+            cancelled:false,url:null,streamMode:true,streamSaved:false,
+            streamMetrics:{cleanupState:'unconfirmed',cleanupUncertain:true},
+            status:'失败：无法确认未完成的数据已清除，请先检查目标文件。'});
         renderRoomFiles();
     }""")
     clear.click()
-    assert 'Some write cleanup results are unconfirmed' in message.inner_text()
+    assert 'Couldn’t confirm incomplete data was cleared. Check the destination file first.' in message.inner_text()
     assert 'Clear finished receive records?' in message.inner_text()
     assert 'download these copies' not in message.inner_text()
     page.locator('#action-confirm-cancel').click()

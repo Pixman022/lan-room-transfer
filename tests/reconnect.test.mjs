@@ -6005,6 +6005,105 @@ async function actualStreamPeers({size=SW+SC+19,holdWrite=false,receiverQa=true}
   return {t,source,offer,start,release,writable,sink,get writes(){return writes;},get closes(){return closes;},get aborts(){return aborts;}};
 }
 
+// Keep visible copy/action assertions on the actual controller and row renderer.
+function destinationRows(h) {
+  const root=h.elements.get('incoming-requests');
+  root.replaceChildren=(...nodes)=>{root.rendered=nodes;};
+  h.run("const createNodeForDestinationTest=document.createElement; document.createElement=tag=>{const node=createNodeForDestinationTest(tag);node.testTag=tag;node.testChildren=[];node.append=(...children)=>node.testChildren.push(...children);return node;};");
+  const visit=node=>[node,...(node.testChildren||[]).flatMap(visit)];
+  const nodes=()=>root.rendered.flatMap(visit);
+  return {
+    status:()=>nodes().find(n=>n.className==='transfer-status failed')?.textContent,
+    buttons:label=>nodes().filter(n=>n.testTag==='button'&&n.textContent===label),
+  };
+}
+const destinationCases = [
+  {name:'quota', error:'QuotaExceededError',stage:'write',code:'storage-quota',needsCheck:false,ordinary:true,
+    zh:'存储空间或浏览器配额不足，请检查可用空间或更换保存位置。',
+    en:'Not enough storage space or browser quota. Check available space or choose another save location.'},
+  {name:'unknown write',error:'UnknownError',stage:'write',code:'storage-io',needsCheck:false,ordinary:true,
+    zh:'无法写入所选文件，请检查保存位置或重新选择。',
+    en:'Couldn’t write to the selected file. Check the destination or choose another location.'},
+  {name:'permission',error:'NotAllowedError',stage:'write',code:'storage-permission',needsCheck:false,ordinary:true,
+    zh:'目标文件写入权限不足，请重新选择保存位置',
+    en:'Destination write permission denied. Choose another location.'},
+  {name:'unknown commit',error:'UnknownError',stage:'commit',code:'storage-io',needsCheck:false,ordinary:false,
+    zh:'文件提交失败，请检查目标文件后重试',
+    en:'File commit failed. Check the destination before retrying.'},
+  {name:'uncertain cleanup',error:'QuotaExceededError',stage:'write',code:'storage-quota',needsCheck:true,ordinary:false,
+    zh:'无法确认未完成的数据已清除，请先检查目标文件。',
+    en:'Couldn’t confirm incomplete data was cleared. Check the destination file first.'},
+];
+for (const c of destinationCases) {
+  test('destination copy and recovery buttons: '+c.name,async()=>{
+    const s=await actualStreamPeers({size:SW+SC+19}), h=s.t.receiver;
+    const rows=destinationRows(h);
+    const fail=async()=>{throw Object.assign(Error('private disk full path'),{name:c.error});};
+    if(c.stage==='commit') s.writable.close=fail;
+    else s.writable.write=fail;
+    if(c.needsCheck) s.writable.abort=async()=>{throw Error('private cleanup path')};
+    assert.equal(s.start(),true);
+    const failed=h.state.active;
+    await flushUntil(()=>{pumpStreamWait(s.t);return !failed.streamSession;});
+    assert.equal(failed.streamSaved,false);
+    assert.equal(failed.url,null);
+    assert.equal(failed.streamMetrics.localFailure.stage,c.stage);
+    assert.equal(failed.streamMetrics.localFailure.code,c.code);
+    assert.equal(failed.streamMetrics.cleanupUncertain,c.needsCheck);
+    const requests=()=>messagesOf(s.t.receiverMessages,'request-file');
+    assert.equal(requests().length,0,'no automatic ordinary fallback');
+    for(const zh of [true,false]){
+      h.run('homeEnglish='+(!zh)+';renderRoomFiles()');
+      const rendered=rows.status();
+      assert.ok(rendered?.startsWith((zh?'失败：':'Failed: ')+(zh?c.zh:c.en)+' · '),rendered);
+      assert.equal(rendered.includes('private disk full path'),false);
+      const reselect=rows.buttons(zh?'重新选择保存位置':'Choose another save location');
+      assert.equal(reselect.length,1);
+      assert.equal(reselect[0].disabled,false);
+      const regular=rows.buttons(zh?'改用普通接收':'Use ordinary Receive instead');
+      assert.equal(regular.length,Number(c.ordinary));
+      const snapshot=h.run('roomViewSnapshot().jobs[0]');
+      assert.equal(snapshot.streamCleanupUncertain,c.needsCheck,'bounded rollback outcome is carried to mirrors');
+      h.run("confirmAction=async(title,message)=>{window.destinationWarning=message;return false}");
+      await h.run('confirmClearDownloadCaches()');
+      const warning=h.run('window.destinationWarning');
+      assert.equal(warning.includes(zh?'无法确认未完成的数据已清除，请先检查目标文件。':
+        'Couldn’t confirm incomplete data was cleared. Check the destination file first.'),c.needsCheck);
+    }
+    assert.equal(requests().length,0);
+    if(c.name==='unknown write'){
+      rows.buttons('Use ordinary Receive instead')[0].emit('click');
+      assert.equal(requests().length,1);
+      assert.equal(requests()[0].offset,undefined);
+      await flushUntil(()=>{pumpStreamWait(s.t);return h.state.jobs[0]?.url;});
+      assert.equal(await realSha256Hex(h.savedBlobs.at(-1)),await realSha256Hex(s.source));
+    }
+  });
+}
+test('destination copy cleanup warning follows structured state, not Chinese status punctuation',async()=>{
+  const h=harness({qa:true,compactDom:true});
+  h.run("state.code='5832';confirmAction=async(title,message)=>{window.destWarning=message;return false}");
+  const job={peerId:'p',offerId:'o',fileId:'f',name:'test.bin',size:5,received:0,
+    streamMode:true,streamSaved:false,url:null,status:'失败：文件提交失败，请检查目标文件后重试'};
+  h.state.jobs=[job];
+  const check=async(expected)=>{
+    await h.run('confirmClearDownloadCaches()');
+    assert.equal(h.run("window.destWarning.includes('无法确认未完成的数据已清除')"),expected);
+  };
+  job.streamMetrics={cleanupState:'unconfirmed',cleanupUncertain:true};
+  await check(true);
+  const wire=h.run('roomViewSnapshot().jobs[0]');
+  assert.equal(wire.streamCleanupUncertain,true);
+  delete job.streamMetrics; job.streamCleanupUncertain=wire.streamCleanupUncertain;
+  await check(true);
+  job.streamCleanupUncertain=false;
+  await check(false);
+  delete job.streamCleanupUncertain; // older mirror, no confirmed cleanup field
+  await check(true);
+  job.streamSaved=true;
+  await check(false);
+});
+
 test('explicit ordinary restart after confirmed stream quota cleanup preserves unrelated saved data and starts at zero once',async()=>{
   const s=await actualStreamPeers({size:SW+SC+19}), h=s.t.receiver;
   const otherBefore=h.savedBlobs.length;
@@ -6152,7 +6251,7 @@ for(const abortFails of [false,true]){
     assert.equal(job.url,null);
     assert.equal(job.chunks.length,0);
     assert.equal(job.streamMetrics.cleanupUncertain,abortFails);
-    assert.match(job.status,abortFails?/未确认写入清理/:/空间或配额不足/);
+    assert.match(job.status,abortFails?/无法确认未完成的数据已清除/:/空间或浏览器配额不足/);
     const outcome=s.t.receiver.run('diagnosticsSnapshot().receive.recent[0]');
     assert.equal(outcome.failure,abortFails?'stream-cleanup-unconfirmed':'storage-quota');
     assert.equal(outcome.stream.localFailure.stage,'write');
@@ -7169,7 +7268,7 @@ test('stream recovery repeats without extending the initial pending deadline or 
 });
 
 for (const [name,code,notice] of [
-  ['QuotaExceededError','storage-quota',/空间或配额不足/],
+  ['QuotaExceededError','storage-quota',/空间或浏览器配额不足/],
   ['NotAllowedError','storage-permission',/写入权限不足/],
   ['NoModificationAllowedError','storage-locked',/被占用/],
   ['NotFoundError','storage-missing',/已不可用/],
@@ -7239,7 +7338,7 @@ test('disk failure while draining after signal loss preserves the local cause, n
   await flushUntil(()=>!job.streamSession);
   assert.equal(job.streamSaved,false);
   assert.equal(job.recovering,false);
-  assert.match(job.status,/空间或配额不足/);
+  assert.match(job.status,/空间或浏览器配额不足/);
   assert.equal(s.aborts,1);
   const result=h.run('diagnosticsSnapshot().receive.recent[0]');
   assert.equal(result.failure,'storage-quota');
@@ -7291,7 +7390,7 @@ test('stream disk failure sends cancel before slow native cleanup settles and bl
   assert.equal(h.state.active,job);
   releaseAbort();
   await flushUntil(()=>job.streamSession===null);
-  assert.equal(job.status,'失败：目标存储空间或配额不足，请释放空间后重试');
+  assert.equal(job.status,'失败：存储空间或浏览器配额不足，请检查可用空间或更换保存位置。');
   assert.equal(h.run('diagnosticsSnapshot().receive.recent[0].stream.cleanupState'),'confirmed');
   assert.equal(h.run('Boolean(streamWriterSession)'),false);
   assert.equal(s.closes,0);
