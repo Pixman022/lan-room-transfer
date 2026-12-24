@@ -27,9 +27,9 @@ The official public entry is [samewave-fxde.onrender.com](https://samewave-fxde.
 
 | Entry | Verified Live revision at this date | Scope |
 | --- | --- | --- |
-| Official public entry | [`87e36917`](https://github.com/Pixman022/lan-room-transfer/commit/87e3691775e51048bfca2bcc683503fb595f7f80) | Ordinary receive memory improvements and reconnection display fix |
-| Isolated QA candidate | [`b6c24769`](https://github.com/Pixman022/lan-room-transfer/commit/b6c2476989e0472e401e284d5f57b9bce5131eff) | Experimental streaming and destination-error handling; see [QA acceptance instructions](docs/stream-field-acceptance.md) |
-| Legacy entry | [`3595a57a`](https://github.com/Pixman022/lan-room-transfer/commit/3595a57a1ffc1ab8313e4401cff889f70fcbee54) | [Previous URL](https://lan-room-transfer.onrender.com/) preserved for historical invitations; use the official entry for new sharing |
+| Official public entry | [`87e36917`](https://github.com/Pixman022/samewave/commit/87e3691775e51048bfca2bcc683503fb595f7f80) | Ordinary receive memory improvements and reconnection display fix |
+| Isolated QA candidate | [`b6c24769`](https://github.com/Pixman022/samewave/commit/b6c2476989e0472e401e284d5f57b9bce5131eff) | Experimental streaming and destination-error handling; see [QA acceptance instructions](docs/stream-field-acceptance.md) |
+| Legacy entry | [`3595a57a`](https://github.com/Pixman022/samewave/commit/3595a57a1ffc1ab8313e4401cff889f70fcbee54) | [Previous URL](https://lan-room-transfer.onrender.com/) preserved for historical invitations; use the official entry for new sharing |
 
 A green CI result and a successful `/health` response do not demonstrate physical pairing, a verified direct path, or a saved file. Current hardware release gaps include real selected-directory streaming, naturally interrupted real LAN transfers, and iOS Safari ordinary Save/background behavior. The date-specific [field evidence matrix](docs/test-matrix.md) and [2026-12-10 release-hardening plan](docs/work-plan-2026-12-10.md) retain their historical evidence; #21/#26 saved-file provenance remains open and ICE #6 is deferred.
 
@@ -41,15 +41,15 @@ Use the same pairing code, or click the link icon next to the pairing code to co
 
 ## For developers: deploy your own service
 
-[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/Pixman022/lan-room-transfer)
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/Pixman022/samewave)
 
 This optional deployment is for maintainers hosting their own instance, not a step for using the public Samewave service. Deployment requires approval in your Render account.
 
 This application **cannot run on GitHub Pages alone** because its Python WebSocket signalling server requires a running backend. For one public URL, keep the source on GitHub and host both the website and signalling server as one Render web service.
 
-1. The separate repository is [Pixman022/lan-room-transfer](https://github.com/Pixman022/lan-room-transfer). Do not upload this project to any Fresnica repository.
+1. The separate repository is [Pixman022/samewave](https://github.com/Pixman022/samewave). Do not upload this project to any Fresnica repository.
 2. The project source, tests, and deployment configuration are maintained in this repository.
-3. Open [Deploy to Render](https://render.com/deploy?repo=https://github.com/Pixman022/lan-room-transfer), authorize the repository if prompted, then review and deploy the service described in `render.yaml`.
+3. Open [Deploy to Render](https://render.com/deploy?repo=https://github.com/Pixman022/samewave), authorize the repository if prompted, then review and deploy the service described in `render.yaml`.
 4. Once deployed, open the exact HTTPS URL shown in **your Render dashboard**. Two devices on the same LAN should access the same URL. Do not assume any particular Render URL before it has been created.
 5. Check `/health` on that HTTPS URL, then follow `docs/test-matrix.md` with two physical devices.
 
@@ -73,13 +73,13 @@ The Render Free web-service plan may sleep during inactivity and wake with a del
 - Global one-file-at-a-time receiver queue, cancellation/retry controls and progress. Sender computes a SHA-256 digest; receiver independently verifies it before showing the **Save** link. A mismatch discards received content and enables retry. Waiting for a sender times out after 20 seconds; active transfer stalls after 30 seconds without progress (rather than 20 seconds total).
 - Browser download link after receiving and SHA-256 verifying a file. **The application-side 32 MiB per-file cap has been removed for experimental testing**; there is no fixed application limit, but the receiver still buffers the whole file and both sides use native WebCrypto for files up to 8 MiB. For larger files both endpoints independently hash each outgoing/accepted chunk in one pass, and the receiver rejects incorrect digests before constructing the completed Blob. Cancelled and obsolete receive attempts discard their hash state. Large transfers can exceed browser/device memory, stall or fail, particularly on mobile. Ordinary same-page byte resume retains in-memory chunks and does not eliminate receiver memory pressure. Streaming-to-disk is an opt-in QA feature, not the default Receive path; closing/reloading the receiver or losing the transport-owning tab can lose the partial prefix. Do **not** interpret the removal as guaranteed 100 MiB–1 GiB support.
 - Responsive desktop/mobile UI with Chinese/English and light/dark modes
-- **2026-11-25 acceptance snapshot:** original T01–T05 multi-tab tests and revised device-owned file shelf T04 both user-confirmed PASS; the synchronized three-device app-level test passed, and five fixture SHA-256 comparisons also matched, but provenance as downloaded receipts from the **same** run remains to be established. R05 functional reconnect passed 6/6 with an unresolved joined/resumed timing note; **R06's physical single-device outage/automatic room return and file retention were user-confirmed PASS** ([#19](https://github.com/Pixman022/lan-room-transfer/issues/19) completed). The paired R06 diagnostics included both `created` and `resumed`, but their labels did not establish an exact single-outage chronology. Repeated offline `socket-close` events now coalesce in ordinary diagnostics ([#73](https://github.com/Pixman022/lan-room-transfer/issues/73) completed), without changing reconnect behavior. See [current field acceptance matrix](docs/test-matrix.md#current-evidence-summary--2026-11-25). ICE Issue #6 remains deferred.
+- **2026-11-25 acceptance snapshot:** original T01–T05 multi-tab tests and revised device-owned file shelf T04 both user-confirmed PASS; the synchronized three-device app-level test passed, and five fixture SHA-256 comparisons also matched, but provenance as downloaded receipts from the **same** run remains to be established. R05 functional reconnect passed 6/6 with an unresolved joined/resumed timing note; **R06's physical single-device outage/automatic room return and file retention were user-confirmed PASS** ([#19](https://github.com/Pixman022/samewave/issues/19) completed). The paired R06 diagnostics included both `created` and `resumed`, but their labels did not establish an exact single-outage chronology. Repeated offline `socket-close` events now coalesce in ordinary diagnostics ([#73](https://github.com/Pixman022/samewave/issues/73) completed), without changing reconnect behavior. See [current field acceptance matrix](docs/test-matrix.md#current-evidence-summary--2026-11-25). ICE Issue #6 remains deferred.
 
 ## Ordinary receive recovery — historical evidence (2026-12-15)
 
 - Foreground receive requests Screen Wake Lock where supported; it is best-effort and is released when reception stops or the document becomes ineligible. Manual lock, browser suspension and operating-system denial remain possible.
-- [PR #115](https://github.com/Pixman022/lan-room-transfer/pull/115) and [PR #116](https://github.com/Pixman022/lan-room-transfer/pull/116) implement bounded ordinary receive recovery and verified in-page byte resume. The sender verifies the retained prefix against its original file before sending the suffix; final full-file size and SHA-256 still gate explicit Save. No server file storage/relay or relaxed ICE authorization was introduced. In ordinary redacted diagnostics, `receive.recent[].resumedBytes` and `resumeCount` distinguish a successful nonzero-byte resume from a restart.
-- Baseline `05083791`: [main CI #49453906126](https://github.com/Pixman022/lan-room-transfer/actions/runs/49453906126) completed all four jobs; 249 Node and 46 Python tests passed. Render deploy `dep-dcgb30eq1p3s73cpnpeg` was Live. Physical phone lock/unlock and actual saved-file hash remain open in [#114](https://github.com/Pixman022/lan-room-transfer/issues/114). There is no promise of transfer continuing while the operating system suspends the browser or of persistent disk resume after page termination.
+- [PR #115](https://github.com/Pixman022/samewave/pull/115) and [PR #116](https://github.com/Pixman022/samewave/pull/116) implement bounded ordinary receive recovery and verified in-page byte resume. The sender verifies the retained prefix against its original file before sending the suffix; final full-file size and SHA-256 still gate explicit Save. No server file storage/relay or relaxed ICE authorization was introduced. In ordinary redacted diagnostics, `receive.recent[].resumedBytes` and `resumeCount` distinguish a successful nonzero-byte resume from a restart.
+- Baseline `05083791`: [main CI #49453906126](https://github.com/Pixman022/samewave/actions/runs/49453906126) completed all four jobs; 249 Node and 46 Python tests passed. Render deploy `dep-dcgb30eq1p3s73cpnpeg` was Live. Physical phone lock/unlock and actual saved-file hash remain open in [#114](https://github.com/Pixman022/samewave/issues/114). There is no promise of transfer continuing while the operating system suspends the browser or of persistent disk resume after page termination.
 
 ## Run locally — Windows PowerShell
 
@@ -112,7 +112,7 @@ the isolated [QA entry described in the physical-device acceptance guide](docs/s
 
 ## Independently verify files saved in the browser (HASH-01)
 
-For [three-device Issue #21](https://github.com/Pixman022/lan-room-transfer/issues/21),
+For [three-device Issue #21](https://github.com/Pixman022/samewave/issues/21),
 use the **actual saved downloads** from the *same* successful synchronized
 A/B/C run. Do not substitute a sender's original file, an in-app "checksum
 passed" message, or a saved file from an earlier retry. C's already-confirmed

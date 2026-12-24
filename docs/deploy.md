@@ -2,7 +2,7 @@
 
 ## Architecture
 
-- Repository: `Pixman022/lan-room-transfer` (independent of Fresnica)
+- Repository: `Pixman022/samewave` (independent of Fresnica)
 - Hosting: a single HTTPS Render web service (`render.yaml`)
 - Public URL: assigned by Render during deployment, **not** GitHub Pages
 - `server.py`: serves `/`, `/static/*`, `/api/suggest-code`, `/health`, `/ws`
@@ -12,7 +12,7 @@ GitHub Pages serves static assets only and cannot execute `server.py`; it is **n
 
 ## Current hosted services (2026-12-24)
 
-The repository default branch is the legacy release source, not a universal deployment target. Existing services are free single-instance deployments; all have `/health` configured.
+The repository default branch is the legacy release source, not a universal deployment target. Existing services are free single-instance deployments; all have `/health` configured. After the repository rename to `Pixman022/samewave`, all three services automatically report the new source repository URL with their prior Live revisions, branches, auto-deploy settings and public URLs unchanged.
 
 | Service | URL | Verified Live revision | Auto-deploy |
 | --- | --- | --- | --- |
@@ -28,7 +28,7 @@ For each authorized rollout, verify the specific service and intended exact test
 
 1. Use an authorized copy of the repository source for your separate instance. Do not create a new repository or change an existing service merely to use the hosted public application.
 2. For development, keep `.venv`, `__pycache__`, generated ZIPs and credentials out of commits.
-3. Open https://render.com/deploy?repo=https://github.com/Pixman022/lan-room-transfer and connect GitHub to Render if prompted.
+3. Open https://render.com/deploy?repo=https://github.com/Pixman022/samewave and connect GitHub to Render if prompted.
 4. Review the service plan (the Blueprint proposes `free`), launch deployment, and copy the exact URL assigned by Render.
 5. Check `https://<assigned-host>/health` returns `{"ok":true,"service":"signal-only"}`.
 6. Open the public URL on two *different* devices on the same Wi-Fi. Verify same room code joins and device presence syncs. Then run the small-file transfer test and inspect ICE transport stats.
@@ -65,7 +65,7 @@ Historical troubleshooting steps for that legacy service:
 1. In Render service **Settings**, confirm linked GitHub repository,
    branch `main`, Auto-Deploy = **On Commit**, and any build filters.
 2. Check the Render GitHub App installation allows
-   `Pixman022/lan-room-transfer`; also inspect the service's Git
+   `Pixman022/samewave`; also inspect the service's Git
    credentials in Render Settings.
 3. Reconcile the Render **Events** and **Deploys** pages with the GitHub
    `main` commit and CI run. If authorization is corrected, verify a later
