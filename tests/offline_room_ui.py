@@ -381,7 +381,8 @@ def assert_peer_live_status(browser):
     page.evaluate("state.ws={readyState:WebSocket.OPEN,send(){}};state.generation='fixture';state.peers.delete('b');renderPeers()")
     assert status.inner_text() == '1 device: Blue Moon, Ready'
     page.evaluate("state.peers.clear();renderPeers()")
-    assert status.inner_text() == 'Waiting for other devices'
+    assert status.inner_text() == 'Waiting for devices'
+    assert status.inner_text() == page.locator('#connection-status').inner_text()
     page.evaluate("showRoom(false);renderPeers()")
     assert status.inner_text() == ''
     assert not errors, errors
