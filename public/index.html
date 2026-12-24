@@ -110,6 +110,7 @@
         <section class="panel peer-panel">
           <div class="section-heading"><h2 data-home-en="Devices">设备</h2><div class="section-tools"><span class="muted small" id="device-count">0 台</span><button class="text-button" id="toggle-diagnostics" type="button" aria-expanded="false" aria-controls="diagnostics-panel" data-home-en="Diagnostics">诊断</button><button id="toggle-peer-list" class="text-button disclosure-button" type="button" aria-expanded="true" aria-controls="peer-list"><span id="peer-toggle-label"></span><svg data-lucide="chevron-down" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/static/lucide.svg#chevron-down"></use></svg></button></div></div>
           <div class="peer-disclosure" id="peer-disclosure" hidden><div id="peer-summary" class="peer-summary" hidden></div></div>
+          <p id="peer-live-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></p>
           <div class="device-list" id="peer-list"></div>
           <div class="diagnostics-panel" id="diagnostics-panel" hidden>
             <div class="diagnostics-content" id="diagnostics-content"></div>

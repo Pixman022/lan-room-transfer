@@ -1079,7 +1079,10 @@ function showRoom(visible) {
   $('room-screen').hidden = !visible;
   $('home-screen').hidden = visible;
   $(visible ? 'room-toast-slot' : 'home-toast-slot').append($('toast'));
-  if (!visible) { peerListChoice = null; fileTab = 'share'; }
+  if (!visible) {
+    peerListChoice = null; fileTab = 'share';
+    $('peer-live-status').textContent = '';
+  }
   syncFileTabs();
   if (!visible && $('action-confirmation').open) $('action-confirmation').close('cancel');
   paintFeedback();
@@ -4193,6 +4196,7 @@ function renderPeers() {
       ? uiText('请在其他设备输入相同配对码')
       : tr('连接恢复后将显示设备', 'Devices will appear when connected')));
   }
+  const statusParts = [];
   for (const peer of peers) {
     const row = elem('div', 'device-row');
     const avatar = elem('div', 'device-icon');
@@ -4217,7 +4221,18 @@ function renderPeers() {
     })[status] || uiText(status);
     row.append(elem('span', 'device-status ' + tone, displayStatus));
     list.append(row);
+    statusParts.push(tr(`${nameLabel.textContent}，${displayStatus}`, `${nameLabel.textContent}, ${displayStatus}`));
   }
+  // Keep one stable, polite status outside the collapsible/rebuilt device
+  // list. Announce current visible states only when the localized text changes.
+  // Never announce stale ready flags while signalling is unconfirmed.
+  const live = $('peer-live-status');
+  const liveText = $('room-screen').hidden ? '' : !present
+    ? tr('设备状态待确认', 'Device status unconfirmed')
+    : !peers.length ? uiText('等待其他设备')
+    : tr(`${peers.length} 台：${statusParts.join('；')}`,
+        `${peers.length} device${peers.length === 1 ? '' : 's'}: ${statusParts.join('; ')}`);
+  if (live.textContent !== liveText) live.textContent = liveText;
   syncPeerDisclosure();
   updateConnectionSummary();
   renderDiagnostics();

@@ -161,12 +161,20 @@ def assert_receive_review(browser, width, height, label):
     page.locator('#room-language').click()
     first_progress = incoming.get_by_role('progressbar').first
     first_cancel = incoming.get_by_role('button', name='取消', exact=True).first
+    # Receive byte/rate ticks should not cause device-status announcements.
+    page.evaluate("""() => {
+        const node=document.getElementById('peer-live-status');
+        window.peerByteUpdates=0;
+        new MutationObserver(() => window.peerByteUpdates++)
+          .observe(node,{childList:true,characterData:true,subtree:true});
+    }""")
     page.evaluate("handleBinary(state.peers.get('first'), new ArrayBuffer(16384))")
     page.wait_for_function("document.querySelector('#incoming-requests [role=progressbar]').getAttribute('aria-valuenow') === '25'")
     first_cancel.focus()
     page.evaluate("window.focusedReceiveAction = document.activeElement; handleBinary(state.peers.get('first'), new ArrayBuffer(16384))")
     page.wait_for_function("document.querySelector('#incoming-requests [role=progressbar]').getAttribute('aria-valuenow') === '50'")
     assert first_progress.get_attribute('aria-valuenow') == '50'
+    assert page.evaluate('window.peerByteUpdates') == 0
     assert page.evaluate("document.activeElement===window.focusedReceiveAction && window.focusedReceiveAction.isConnected")
 
     page.evaluate("""() => {
@@ -310,12 +318,87 @@ def assert_receive_review(browser, width, height, label):
     print(f'PASS receive review {label}: zh/en summary, focus, same-name download, cleanup', flush=True)
 
 
+
+def assert_peer_live_status(browser):
+    page = browser.new_page(viewport={'width':1300,'height':900})
+    errors = []
+    page.on('pageerror', lambda exc: errors.append(str(exc)))
+    page.route('https://samewave.test/', lambda route: route.fulfill(status=200, content_type='text/html', body=html))
+    page.route('https://samewave.test/api/**', lambda route: route.abort())
+    page.route('https://samewave.test/static/lucide.svg', serve_icons)
+    page.goto('https://samewave.test/')
+    page.evaluate("""() => {
+        state.code='A11Y'; state.generation='fixture';
+        state.ws={readyState:WebSocket.OPEN,send(){}};
+        state.peers.set('a',{id:'a',name:'Blue Moon',ready:true,attemptHistory:[],pc:{}});
+        state.peers.set('b',{id:'b',name:'Red Fox',ready:false,connectTimer:1,attemptHistory:[],pc:{}});
+        showRoom(true); renderPeers();
+    }""")
+    status = page.locator('#peer-live-status')
+    assert status.count() == 1, 'device status changes need a stable live status region'
+    assert status.get_attribute('role') == 'status'
+    assert status.get_attribute('aria-live') == 'polite'
+    assert status.get_attribute('aria-atomic') == 'true'
+    assert status.inner_text() == '2 台：Blue Moon，可直传；Red Fox，连接中'
+    # Real Chromium AX tree exposes the status and live properties, even
+    # though the region is visually hidden and the peer rows can collapse.
+    cdp = page.context.new_cdp_session(page)
+    root_id = cdp.send('DOM.getDocument')['root']['nodeId']
+    node_id = cdp.send('DOM.querySelector', {'nodeId':root_id,'selector':'#peer-live-status'})['nodeId']
+    def assert_ax():
+        nodes = cdp.send('Accessibility.getPartialAXTree', {'nodeId':node_id,'fetchRelatives':True})['nodes']
+        node = next(n for n in nodes if n.get('role',{}).get('value') == 'status')
+        props = {v['name']: v['value']['value'] for v in node['properties']}
+        assert not node['ignored'] and props['live'] == 'polite' and props['atomic'] is True
+    assert_ax()
+    page.evaluate("""() => {
+        const node=document.getElementById('peer-live-status');
+        window.peerLiveChanges=[];
+        new MutationObserver(() => window.peerLiveChanges.push(node.textContent))
+          .observe(node,{childList:true,characterData:true,subtree:true});
+    }""")
+    toggle=page.locator('#toggle-peer-list')
+    toggle.click()
+    assert page.locator('#peer-list').is_hidden()
+    assert_ax()
+    page.evaluate("window.focusedPeerControl=document.activeElement; renderPeers(); renderPeers(); renderRoomFiles()")
+    assert page.evaluate("window.peerLiveChanges.length") == 0
+    assert page.evaluate("document.activeElement===window.focusedPeerControl")
+    # Overall header remains unready, but one peer transitions independently.
+    page.evaluate("state.peers.get('b').reason='重新连接'; renderPeers()")
+    assert status.inner_text() == '2 台：Blue Moon，可直传；Red Fox，重新连接中'
+    page.evaluate("state.peers.get('b').ready=true; renderPeers()")
+    assert status.inner_text() == '2 台：Blue Moon，可直传；Red Fox，可直传'
+    page.evaluate("state.peers.get('b').ready=false; state.peers.get('b').reason='直连多次尝试未成功'; renderPeers()")
+    assert status.inner_text() == '2 台：Blue Moon，可直传；Red Fox，暂不可直传'
+    assert page.evaluate("window.peerLiveChanges.length") == 3
+    assert page.evaluate("document.activeElement===window.focusedPeerControl")
+    assert page.locator('#toast').is_hidden()
+    page.locator('#room-language').click()
+    assert status.inner_text() == '2 devices: Blue Moon, Ready; Red Fox, Transfer unavailable'
+    page.evaluate("state.ws=null; state.generation=''; renderPeers()")
+    assert status.inner_text() == 'Device status unconfirmed'
+    page.evaluate("state.ws={readyState:WebSocket.OPEN,send(){}};state.generation='fixture';state.peers.delete('b');renderPeers()")
+    assert status.inner_text() == '1 device: Blue Moon, Ready'
+    page.evaluate("state.peers.clear();renderPeers()")
+    assert status.inner_text() == 'Waiting for other devices'
+    page.evaluate("showRoom(false);renderPeers()")
+    assert status.inner_text() == ''
+    assert not errors, errors
+    page.close()
+    print('PASS peer live status: accessible tree, zh/en, stable mutations, collapsed list, focus, departure', flush=True)
+
+
 with sync_playwright() as playwright:
     binary = os.getenv('CHROMIUM_BINARY')
     options = {'headless': True}
     if binary:
         options['executable_path'] = binary
     browser = playwright.chromium.launch(**options)
+    assert_peer_live_status(browser)
+    if os.getenv('SAMEWAVE_PEER_A11Y_ONLY'):
+        browser.close()
+        raise SystemExit(0)
     for width, height, label in [(1300, 900, 'desktop'), (390, 844, 'mobile'), (320, 720, 'narrow-mobile')]:
         assert_receive_review(browser, width, height, label)
     if os.getenv('SAMEWAVE_RECEIVE_REVIEW_ONLY'):

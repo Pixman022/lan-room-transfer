@@ -6462,3 +6462,17 @@ test('invalid names and file selection use localized temporary toasts', () => {
   assert.equal(t.elements.get('toast-message').textContent, '');
   assert.equal(t.run('lastToastText'), '');
 });
+
+test('peer status is an atomic polite summary of current visible device states', () => {
+  const html=readFileSync(new URL('../public/index.html',import.meta.url),'utf8');
+  assert.match(html, /id="peer-live-status"[^>]*role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"/);
+  const t=harness();
+  t.run("showRoom(true);state.ws={readyState:1};state.generation='gen';state.peers.set('a',{id:'a',name:'A',ready:true,attemptHistory:[],pc:new RTCPeerConnection()});state.peers.set('b',{id:'b',name:'B',ready:false,connectTimer:1,attemptHistory:[],pc:new RTCPeerConnection()});renderPeers()");
+  assert.equal(t.elements.get('peer-live-status').textContent,'2 台：A，可直传；B，连接中');
+  t.run("state.peers.get('b').reason='重新连接';renderPeers()");
+  assert.equal(t.elements.get('peer-live-status').textContent,'2 台：A，可直传；B，重新连接中');
+  t.run("state.ws=null;renderPeers()");
+  assert.equal(t.elements.get('peer-live-status').textContent,'设备状态待确认');
+  t.run("showRoom(false);renderPeers()");
+  assert.equal(t.elements.get('peer-live-status').textContent,'');
+});
