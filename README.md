@@ -1,28 +1,55 @@
-# Samewave — browser P2P file sharing (research POC)
+# Samewave — Browser-based local file sharing
 
-**For local network file sharing only.** Use the same pairing code to share files without installing an app. Samewave is the proposed user-facing brand; the existing repository, hosted URL, internal room protocol and stored session keys remain compatible. See [brand and homepage](docs/orbit-pair-brand.md).
+Share files directly between devices on a local network, right from your browser. No app installation required.
 
-**Current follow-up:** [2026-12-10 release-hardening work plan](docs/work-plan-2026-12-10.md). The latest dated [field evidence summary](docs/test-matrix.md) supersedes historical acceptance entries. #21 / #26 remain open for saved-receipt provenance; ICE #6 remains deferred.
+轻松连接，自在分享。通过浏览器在同一局域网内互传文件，无需安装应用。
 
-[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/Pixman022/lan-room-transfer)
+**[Open Samewave →](https://samewave-fxde.onrender.com/)**
 
-**Deployment requires approval in your Render account; the GitHub repository itself does not host a running server.**
+## Quick start
 
-**Independent project. Not part of Fresnica.** Repository name is provisional and does not define the final product brand.
+1. Connect your devices to the same trusted local network, ensure they can access the internet, and open [Samewave](https://samewave-fxde.onrender.com/) on each device.
+2. Enter the same pairing code on each device, select **Start pairing**, and wait until a direct connection is ready.
+3. Share a file on one device. On the receiving device, select **Receive**, then **Save** after verification.
 
-This is a **developer proof of concept**, not a production deployment or a verified LAN-only product. End users will access the public HTTPS site without installing or hosting a local signalling server. `server.py` serves both the UI and WebSocket signalling; the included `render.yaml` prepares the service for hosted testing. Running it locally is only for development.
+Samewave uses a public HTTPS signalling service to coordinate pairing. File contents travel directly between devices over an encrypted WebRTC connection, not through a server relay or cloud-file storage. Nothing needs to be installed or hosted by end users.
 
-## Join by room code or link
+## Before sharing
 
-Use the existing room code, or click the link icon next to the room number to copy a room invitation. Opening the link only fills the input; each device still explicitly clicks Enter Room. The URL fragment contains the room code only, not session credentials, QA/debug options or file information. A room link is not authentication, and the first entrant may create a room if it no longer exists. Share it only with intended participants.
+- A pairing code is not a password. Anyone who knows or guesses it can join; use a trusted network, share codes only with intended participants, and avoid sensitive files until membership and network-safety field testing is complete.
+- Pairing and verified direct connection are distinct. VPNs and unusual routing mean a physical LAN-only route is not guaranteed; if a path cannot be verified, the app does not send file bytes over it.
+- Ordinary Receive retains file data in browser memory for Save until the receive cache is explicitly cleared or the page/session is lost. Available browser/device resources limit practical file sizes; no universal maximum, large-file reliability or mobile background completion is promised.
+- Eligible interrupted transfers can resume from a verified byte offset while the original page and source remain available. Some interruptions require a manual retry or a new transfer. The free hosted service may take time to wake or restart, and rooms are not persistent.
 
-## Deploy from your GitHub repository
+## Hosted status and development (2026-12-24)
+
+The official public entry is [samewave-fxde.onrender.com](https://samewave-fxde.onrender.com/) (ordinary Receive, not a guarantee of production-grade availability or security). Experimental streaming remains in a separate, opt-in QA candidate and is **not a publicly released feature**.
+
+| Entry | Verified Live revision at this date | Scope |
+| --- | --- | --- |
+| Official public entry | [`af23f93d`](https://github.com/Pixman022/samewave/commit/af23f93d73e5971bf9c500f59a4b8ad71128e9bf) | Ordinary receive memory improvements, reconnection display fix and Samewave diagnostic export names |
+| Isolated QA candidate | [`f65ff785`](https://github.com/Pixman022/samewave/commit/f65ff78566896e5926d9182c9f299d81121a5f75) | Experimental streaming, destination-error handling and Samewave diagnostic export names; see [QA acceptance instructions](docs/stream-field-acceptance.md) |
+| Legacy entry | [`3595a57a`](https://github.com/Pixman022/samewave/commit/3595a57a1ffc1ab8313e4401cff889f70fcbee54) | [Previous URL](https://lan-room-transfer.onrender.com/) preserved for historical invitations; use the official entry for new sharing |
+
+The official and QA naming releases retain their respective runtime baselines and are separately verified by [official CI 4/4](https://github.com/Pixman022/samewave/actions/runs/51494942056) and [QA CI 4/4](https://github.com/Pixman022/samewave/actions/runs/51494612025); both exact deployments were Live and returned `/health` with matching public assets on 2026-12-24. The legacy site remains compatibility-only, so it may still display the prior diagnostic export names. A green CI result and a successful `/health` response do not demonstrate physical pairing, a verified direct path, or a saved file. Current hardware release gaps include real selected-directory streaming, naturally interrupted real LAN transfers, and iOS Safari ordinary Save/background behavior. The date-specific [field evidence matrix](docs/test-matrix.md) and [2026-12-10 release-hardening plan](docs/work-plan-2026-12-10.md) retain their historical evidence; #21/#26 saved-file provenance remains open and ICE #6 is deferred.
+
+This independent repository is not part of Fresnica. GitHub hosts the source, not the running application. The developer reference, implementation details and historical test procedures below are for maintainers; the default branch need not match a pinned hosted revision. See [brand and interface](docs/orbit-pair-brand.md).
+
+## Invite by pairing code or link
+
+Use the same pairing code, or click the link icon next to the pairing code to copy an invitation. Opening the link only fills the input; each device still explicitly selects **Start pairing**. The URL fragment contains the room code only, not session credentials, QA/debug options or file information. A room link is not authentication, and the first entrant may create a room if it no longer exists. Share it only with intended participants.
+
+## For developers: deploy your own service
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/Pixman022/samewave)
+
+This optional deployment is for maintainers hosting their own instance, not a step for using the public Samewave service. Deployment requires approval in your Render account.
 
 This application **cannot run on GitHub Pages alone** because its Python WebSocket signalling server requires a running backend. For one public URL, keep the source on GitHub and host both the website and signalling server as one Render web service.
 
-1. The separate repository is [Pixman022/lan-room-transfer](https://github.com/Pixman022/lan-room-transfer). Do not upload this project to any Fresnica repository.
+1. The separate repository is [Pixman022/samewave](https://github.com/Pixman022/samewave). Do not upload this project to any Fresnica repository.
 2. The project source, tests, and deployment configuration are maintained in this repository.
-3. Open [Deploy to Render](https://render.com/deploy?repo=https://github.com/Pixman022/lan-room-transfer), authorize the repository if prompted, then review and deploy the service described in `render.yaml`.
+3. Open [Deploy to Render](https://render.com/deploy?repo=https://github.com/Pixman022/samewave), authorize the repository if prompted, then review and deploy the service described in `render.yaml`.
 4. Once deployed, open the exact HTTPS URL shown in **your Render dashboard**. Two devices on the same LAN should access the same URL. Do not assume any particular Render URL before it has been created.
 5. Check `/health` on that HTTPS URL, then follow `docs/test-matrix.md` with two physical devices.
 
@@ -32,7 +59,7 @@ Render sets `RENDER_EXTERNAL_URL` automatically, which this app uses to enforce 
 
 The Render Free web-service plan may sleep during inactivity and wake with a delay. The GitHub repository hosts **source code**, while the public running app lives on Render. See [deployment notes](docs/deploy.md).
 
-## Implemented now
+## Implementation reference
 
 - Python `aiohttp` signalling server; a single **Enter Room** action for random 4-digit codes or user-defined 4–16 alphanumeric codes (case-insensitive)
 - On first entry the code creates a room; subsequent users entering the same code join automatically with no approval. No separate create/join UI or administrator; provisional cap of 10 online members
@@ -45,14 +72,14 @@ The Render Free web-service plan may sleep during inactivity and wake with a del
 - Room-wide ephemeral file shelf: **drop or choose files immediately after entering**—no recipient selection. All verified connected peers see shared file names and sizes, and later joiners receive the uploader's current catalog. Peers decide independently whether to **Receive** or **Receive All**. File bytes transfer only on explicit receipt over accepted direct P2P WebRTC channels. The uploader can withdraw a shared file. No file bytes or metadata are intentionally stored by the public signalling server. An explicit device-wide Leave withdraws the shared files; during an unexpected temporary disconnect, remote peers cannot fetch files until the uploader has rejoined and reannounced its still-open-tab File handles. Closing one same-profile browser tab does **not** withdraw the logical device's already-replicated offers.
 - Global one-file-at-a-time receiver queue, cancellation/retry controls and progress. Sender computes a SHA-256 digest; receiver independently verifies it before showing the **Save** link. A mismatch discards received content and enables retry. Waiting for a sender times out after 20 seconds; active transfer stalls after 30 seconds without progress (rather than 20 seconds total).
 - Browser download link after receiving and SHA-256 verifying a file. **The application-side 32 MiB per-file cap has been removed for experimental testing**; there is no fixed application limit, but the receiver still buffers the whole file and both sides use native WebCrypto for files up to 8 MiB. For larger files both endpoints independently hash each outgoing/accepted chunk in one pass, and the receiver rejects incorrect digests before constructing the completed Blob. Cancelled and obsolete receive attempts discard their hash state. Large transfers can exceed browser/device memory, stall or fail, particularly on mobile. Ordinary same-page byte resume retains in-memory chunks and does not eliminate receiver memory pressure. Streaming-to-disk is an opt-in QA feature, not the default Receive path; closing/reloading the receiver or losing the transport-owning tab can lose the partial prefix. Do **not** interpret the removal as guaranteed 100 MiB–1 GiB support.
-- Desktop/mobile responsive UI draft
-- **2026-11-25 acceptance snapshot:** original T01–T05 multi-tab tests and revised device-owned file shelf T04 both user-confirmed PASS; the synchronized three-device app-level test passed, and five fixture SHA-256 comparisons also matched, but provenance as downloaded receipts from the **same** run remains to be established. R05 functional reconnect passed 6/6 with an unresolved joined/resumed timing note; **R06's physical single-device outage/automatic room return and file retention were user-confirmed PASS** ([#19](https://github.com/Pixman022/lan-room-transfer/issues/19) completed). The paired R06 diagnostics included both `created` and `resumed`, but their labels did not establish an exact single-outage chronology. Repeated offline `socket-close` events now coalesce in ordinary diagnostics ([#73](https://github.com/Pixman022/lan-room-transfer/issues/73) completed), without changing reconnect behavior. See [current field acceptance matrix](docs/test-matrix.md#current-evidence-summary--2026-11-25). ICE Issue #6 remains deferred.
+- Responsive desktop/mobile UI with Chinese/English and light/dark modes
+- **2026-11-25 acceptance snapshot:** original T01–T05 multi-tab tests and revised device-owned file shelf T04 both user-confirmed PASS; the synchronized three-device app-level test passed, and five fixture SHA-256 comparisons also matched, but provenance as downloaded receipts from the **same** run remains to be established. R05 functional reconnect passed 6/6 with an unresolved joined/resumed timing note; **R06's physical single-device outage/automatic room return and file retention were user-confirmed PASS** ([#19](https://github.com/Pixman022/samewave/issues/19) completed). The paired R06 diagnostics included both `created` and `resumed`, but their labels did not establish an exact single-outage chronology. Repeated offline `socket-close` events now coalesce in ordinary diagnostics ([#73](https://github.com/Pixman022/samewave/issues/73) completed), without changing reconnect behavior. See [current field acceptance matrix](docs/test-matrix.md#current-evidence-summary--2026-11-25). ICE Issue #6 remains deferred.
 
-## Ordinary receive recovery — current evidence (2026-12-15)
+## Ordinary receive recovery — historical evidence (2026-12-15)
 
 - Foreground receive requests Screen Wake Lock where supported; it is best-effort and is released when reception stops or the document becomes ineligible. Manual lock, browser suspension and operating-system denial remain possible.
-- [PR #115](https://github.com/Pixman022/lan-room-transfer/pull/115) and [PR #116](https://github.com/Pixman022/lan-room-transfer/pull/116) implement bounded ordinary receive recovery and verified in-page byte resume. The sender verifies the retained prefix against its original file before sending the suffix; final full-file size and SHA-256 still gate explicit Save. No server file storage/relay or relaxed ICE authorization was introduced. In ordinary redacted diagnostics, `receive.recent[].resumedBytes` and `resumeCount` distinguish a successful nonzero-byte resume from a restart.
-- Baseline `05083791`: [main CI #49453906126](https://github.com/Pixman022/lan-room-transfer/actions/runs/49453906126) completed all four jobs; 249 Node and 46 Python tests passed. Render deploy `dep-dcgb30eq1p3s73cpnpeg` was Live. Physical phone lock/unlock and actual saved-file hash remain open in [#114](https://github.com/Pixman022/lan-room-transfer/issues/114). There is no promise of transfer continuing while the operating system suspends the browser or of persistent disk resume after page termination.
+- [PR #115](https://github.com/Pixman022/samewave/pull/115) and [PR #116](https://github.com/Pixman022/samewave/pull/116) implement bounded ordinary receive recovery and verified in-page byte resume. The sender verifies the retained prefix against its original file before sending the suffix; final full-file size and SHA-256 still gate explicit Save. No server file storage/relay or relaxed ICE authorization was introduced. In ordinary redacted diagnostics, `receive.recent[].resumedBytes` and `resumeCount` distinguish a successful nonzero-byte resume from a restart.
+- Baseline `05083791`: [main CI #49453906126](https://github.com/Pixman022/samewave/actions/runs/49453906126) completed all four jobs; 249 Node and 46 Python tests passed. Render deploy `dep-dcgb30eq1p3s73cpnpeg` was Live. Physical phone lock/unlock and actual saved-file hash remain open in [#114](https://github.com/Pixman022/samewave/issues/114). There is no promise of transfer continuing while the operating system suspends the browser or of persistent disk resume after page termination.
 
 ## Run locally — Windows PowerShell
 
@@ -72,7 +99,7 @@ For actual two-device testing, deploy the app + signalling server behind a **tru
 ## Optional coordinated three-device QA test (hidden in normal mode)
 
 To test **real concurrent file bytes with one human operating A/B/C**, open the explicitly opt-in URL
-`https://lan-room-transfer.onrender.com/?qa=1` on all three browsers before joining the room. The **并发验收 · 同步接收** panel opens near the top of the transport-owning tab. The ordinary room has no QA enable button; ordinary join and invitation links do not enable it. QA never starts a transfer automatically: select a file and click **准备接收** first. This is a temporary QA aid, not the normal product transfer flow.
+the isolated [QA entry described in the physical-device acceptance guide](docs/stream-field-acceptance.md) on all three browsers before pairing. Do not use the legacy or official public entry for this QA exercise. The **并发验收 · 同步接收** panel opens near the top of the transport-owning tab. The ordinary room has no QA enable button; ordinary join and invitation links do not enable it. QA never starts a transfer automatically: select a file and click **准备接收** first. This is a temporary QA aid, not the normal product transfer flow.
 
 1. A, B and C enter the **same room**, and verify A↔B and A↔C have `canTransfer:true` in ordinary diagnostics. Keep all three tabs **foreground**: mobile/browser background throttling can delay timers.
 2. **Before starting:** A shares `A_primary_64MiB.bin` or a smaller test file; B shares `B_reply_32MiB.bin` or a smaller test file. B and C must see A's file; A must see B's file.
@@ -85,7 +112,7 @@ To test **real concurrent file bytes with one human operating A/B/C**, open the 
 
 ## Independently verify files saved in the browser (HASH-01)
 
-For [three-device Issue #21](https://github.com/Pixman022/lan-room-transfer/issues/21),
+For [three-device Issue #21](https://github.com/Pixman022/samewave/issues/21),
 use the **actual saved downloads** from the *same* successful synchronized
 A/B/C run. Do not substitute a sender's original file, an in-app "checksum
 passed" message, or a saved file from an earlier retry. C's already-confirmed
@@ -141,15 +168,15 @@ GitHub Actions now configures a separate **`browser-ui`** job with Playwright-ma
 
 For local browser checks, install `playwright` (for example, `pip install 'playwright>=1.55,<2'`), run `python -m playwright install chromium`, then `python tests/offline_room_ui.py`; run `python server.py` in another terminal before `python tests/browser_smoke.py`. Override `CHROMIUM_BINARY` only when intentionally using a system-installed browser. Mock screenshots (`docs/*-static.png`) and local-server smoke screenshots (`docs/*-ui.png`) are UI evidence only, not physical file-transfer acceptance.
 
-## What is NOT proven / NOT production-ready
+## Validation boundaries and remaining release gates
 
 1. **Restricted P2P mode (approved 2026-11-18; host/prflx option B approved 2026-11-19):** normally accept a selected `host/host` ICE pair; additionally accept a narrowly verified `local host / remote prflx` pair with connected transport, an open channel, reciprocal `ready`, and safe private/masked address evidence. If both endpoints' addresses are hidden, the remote ready must explicitly attest to a verified selected `host/host` path; it cannot prove the physical LAN. Reject `relay`/`srflx` and unsafe/unsupported or mismatched visible address paths. The app has no configured STUN/TURN and does not relay file bytes or file metadata through its cloud signalling service. **This does not prove that the network route remains on one physical LAN.** VPN or unusual routing may still carry P2P traffic outside it.
 2. The user has successfully transferred files in both directions between real devices. One **independent real saved-file SHA-256** check has now passed: B received A's 5 MiB file on a fresh attempt after rejoining, saved it, and the user-uploaded 5,242,880-byte file independently matched the fixture digest `a742eacc473b469beb92b53518f78c236f72f22d428d1976a56bb5430da4f9f4` (2026-11-20; [field matrix](docs/test-matrix.md)). A later **real three-device synchronized run** completed A→B, A→C and B→A with three in-app SHA-256 successes and approximately 1.10 s of common trigger-relative binary receive overlap. This does **not** establish multi-run reliability, independent saved-file SHA-256 comparisons of all three files *from that latest run*, or independent saved-file hashes for the separate **C three-file queue**; C has since confirmed FIFO receipt and normal saving of the 5 MiB, 64 KiB and 0-byte batch on a real device. A preceding A→B synchronized run failed mid-transfer due to a disallowed/unverified selected host/prflx route and was correctly stopped; ICE reliability Issue #6 remains deferred.
-3. Receiving files currently buffers the **entire file** in browser memory and provides a manual **Save** link after checksum verification. There is **no fixed application-side size cap** in the experimental version, but large files can run out of memory or time out during checksum processing (large Blobs use bounded hash reads, but full receive buffering remains). Automatic default download and optional File System Access directory/file picker have **not** been implemented yet.
+3. Ordinary Receive retains the file in browser memory and provides a manual **Save** link after checksum verification; segmented receiving reduces peak allocations on the official entry, not the need to retain the file. Large transfers can still run out of memory or stall. Current experimental picker-based streaming is being evaluated on the isolated QA candidate, where the browser and peer must support it and the route must be verified. Native same-host OPFS readback, including an earlier 4 GiB test, does **not** verify an actual user-selected OS destination, filesystem permissions, mobile support, or unlimited file sizes. See [QA acceptance](docs/stream-field-acceptance.md).
 4. The UI has no QR joining, peer blocklist, automatic content security scanning, or persisted transfer history yet.
 5. Same-code rooms are global to a single signalling process; peer names may be disclosed to other users who know/guess a code. Room code is not a password.
 6. Security hardening for production (trusted proxy headers, persistent rate limiting, deployments with sticky WebSockets, load tests, CSP audit, advanced abuse controls) remains to be done.
-7. Automated tests cover room/signalling/API logic, random device-name persistence logic, the route-policy heuristic and browser-controller retry logic in a Node VM stub. They do not constitute end-to-end WebRTC transfer validation. Automatic retry after real network loss and long-running mobile background recovery require field tests.
+7. Automated tests include room/signalling/API logic, browser-controller/regression checks and native same-host RTC transfer with independent saved-file SHA-256. They do not establish separate-device real-LAN acceptance, naturally occurring interruption recovery, or mobile background/lock-screen behavior. These require field testing.
 
 ## Project structure
 

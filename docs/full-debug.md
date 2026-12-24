@@ -1,16 +1,16 @@
 # Full browser connection debug
 
-LAN Room enables **verbose, unredacted console tracing** only when the current tab's URL contains `?debug=1`.
+Samewave enables **verbose, unredacted console tracing** only when the current tab's URL contains `?debug=1`.
 
-- Debug URL: `https://lan-room-transfer.onrender.com/?debug=1`
-- Normal URL: `https://lan-room-transfer.onrender.com/` (privacy-reduced ICE diagnostics; no full trace)
-- Refresh **both** the PC browser and the mobile browser using the debug URL before each attempt.
-- In `?debug=1`, click the existing **诊断 → 复制诊断** button to copy complete JSON evidence from that device, without needing a mobile DevTools console. If clipboard permissions block copying, the page attempts to download `lan-room-ice-debug.json` locally. Normal mode now includes a redacted `peers[].iceDiagnosis` with mDNS candidate counts, ICE candidate-pair counts, connectivity-check counters and an interpretation code, without SDP, IP addresses, room code or token. If the clipboard is blocked, both modes try to download a JSON file locally (`lan-room-ice-diagnostics.json` for normal mode; `lan-room-ice-debug.json` for full debug).
+- Isolated QA debug URL: `https://samewave-recovery-test.onrender.com/?debug=1` (use with harmless test files and keep reports private).
+- Official normal URL: `https://samewave-fxde.onrender.com/` (privacy-reduced ICE diagnostics; no full trace).
+- Use the same service origin on both devices for an authorized diagnostic attempt; refresh both devices using its debug URL only when full debugging is needed. The previous service URL remains available for historical invitations at its compatible runtime; it may still use older diagnostic filenames and prefixes.
+- In `?debug=1`, click the existing **诊断 → 复制诊断** button to copy complete JSON evidence from that device, without needing a mobile DevTools console. If clipboard permissions block copying, the updated page attempts to download `samewave-ice-debug.json` locally. Normal mode now includes a redacted `peers[].iceDiagnosis` with mDNS candidate counts, ICE candidate-pair counts, connectivity-check counters and an interpretation code, without SDP, IP addresses, room code or token. If the clipboard is blocked, both modes try to download a JSON file locally (`samewave-ice-diagnostics.json` for normal mode; `samewave-ice-debug.json` for full debug).
 - PC: Chrome/Edge **F12 → Console**, enable **Preserve log**; optionally save the output.
 - Android Chrome: use remote DevTools from a PC (`chrome://inspect/#devices`) to view the phone's console.
 - iPhone Safari: use Safari Web Inspector from a Mac to inspect the phone.
 
-Trace entries have a `[LAN Room debug +…ms]` prefix and contain these full, **unredacted** values when the browser exposes them:
+On the official `af23f93d` and isolated QA `f65ff785` releases (Live 2026-12-24), trace entries have a `[Samewave debug +…ms]` prefix. The report JSON format and privacy boundaries are unchanged; older versions and previously saved reports may still use the previous prefix or filenames. The names do not indicate a different protocol or evidence format. Trace entries contain these full, **unredacted** values when the browser exposes them:
 
 - Exact room code, device name/ID, session token, session generation and peer IDs.
 - Raw incoming and outgoing WebSocket JSON messages, including complete SDP offers, answers, ICE candidates and retry attempts.
@@ -28,7 +28,7 @@ Trace entries have a `[LAN Room debug +…ms]` prefix and contain these full, **
 
 **Browser limitation:** WebRTC stats are browser-dependent. A missing `candidate-pair` or counter does not prove there was no connectivity check. mDNS address obfuscation or IP redaction can prevent JavaScript, even in full debug mode, from seeing the real LAN IP. The logs contain everything available through WebRTC APIs, but cannot bypass browser privacy enforcement.
 
-**Security:** Full debug prints room credentials, WebRTC ICE credentials, IP addresses and filenames to the local browser console. It does not send debug logs to LAN Room's cloud service. Do not post a raw console export to public issue trackers or share it with strangers. A debug URL does **not** include credentials in its query string, and reopening the ordinary URL disables tracing.
+**Security:** Full debug prints room credentials, WebRTC ICE credentials, IP addresses and filenames to the local browser console. It does not send debug logs to Samewave's signalling service. Do not post a raw console export to public issue trackers or share it with strangers. A debug URL does **not** include credentials in its query string, and reopening the ordinary URL disables tracing.
 
 ## Reproduce the asymmetry
 
