@@ -729,6 +729,7 @@ def signal_close_attempt(a, b):
           json.dumps(evidence, ensure_ascii=False))
     print("PASS: five-file Receive All queue survived actual socket closure with five verified downloads",
           json.dumps(queue_result, ensure_ascii=False))
+    return "passed"
 
 
 def interrupted_batch_attempt(a, b):
