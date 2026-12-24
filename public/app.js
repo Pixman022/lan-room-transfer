@@ -362,7 +362,7 @@ function trace(event, data = {}) {
   const elapsedMs = Date.now() - debugStartedAt;
   debugEvents.push({ elapsedMs, event, data });
   if (debugEvents.length > 300) debugEvents.shift();
-  console.log(`[LAN Room debug +${elapsedMs}ms] ${event}`, data);
+  console.log(`[Samewave debug +${elapsedMs}ms] ${event}`, data);
 }
 function debugSend(ws, message) {
   trace('websocket.send', message);
@@ -4656,7 +4656,7 @@ $('copy-diagnostics').addEventListener('click', async () => {
       const url = URL.createObjectURL(new Blob([report], { type: 'application/json' }));
       const link = document.createElement('a');
       link.href = url;
-      link.download = full ? 'lan-room-ice-debug.json' : 'lan-room-ice-diagnostics.json';
+      link.download = full ? 'samewave-ice-debug.json' : 'samewave-ice-diagnostics.json';
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       notify(full ? '复制受限，已尝试下载完整诊断 JSON' : '复制受限，已尝试下载脱敏诊断 JSON', 'warning');

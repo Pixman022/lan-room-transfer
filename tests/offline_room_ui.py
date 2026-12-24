@@ -2,6 +2,7 @@
 from pathlib import Path
 import os
 import re
+import json
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -997,6 +998,17 @@ with sync_playwright() as playwright:
         assert '设备在线状态待确认' in summary
         assert '协商记录：' not in summary and '文件请求 发/收' not in summary
         assert page.locator('#copy-diagnostics').inner_text() == '复制诊断'
+        # A real browser download from the normal, redacted diagnostics action
+        # when clipboard permission is denied. Only synthetic fixtures here.
+        page.evaluate("""() => Object.defineProperty(navigator, 'clipboard', {
+            configurable:true, value:{writeText:async()=>{throw Error('clipboard blocked')}}
+        })""")
+        with page.expect_download(timeout=10000) as diagnostic:
+            page.locator('#copy-diagnostics').click()
+        assert diagnostic.value.suggested_filename == 'samewave-ice-diagnostics.json'
+        report = json.loads(Path(diagnostic.value.path()).read_text(encoding='utf-8'))
+        assert 'peerCount' in report
+        assert 'fullDebug' not in report and 'events' not in report and 'room' not in report
         assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
         page.locator('#toggle-diagnostics').click()
         assert page.locator('#diagnostics-panel').is_hidden()

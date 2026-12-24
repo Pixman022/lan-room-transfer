@@ -2486,7 +2486,8 @@ test('full debug mode prints raw credentials, SDP, candidate addresses and file 
   await t.run('handleSignal("other","gen-peer",{type:"candidate",attempt:1,candidate:{candidate:"candidate:1 1 udp 1 192.168.9.4 7777 typ host"}})');
   await t.run('shareFiles([{name:"private-debug-file.txt",size:5,type:"text/plain",lastModified:42}])');
   const dump = JSON.stringify(t.debugMessages);
-  assert.match(dump, /LAN Room debug/);
+  assert.match(dump, /\[Samewave debug \+\d+ms\] room\.joined/);
+  assert.ok(!dump.includes('LAN Room debug'));
   assert.match(dump, /room.joined/);
   assert.match(dump, /local-token/);
   assert.match(dump, /5832/);
@@ -3891,6 +3892,35 @@ test('successful diagnostics copy uses the same toast without exposing report co
   assert.equal(t.timers.get(t.run('toastTimer')).ms, 2400);
 });
 
+
+for (const debug of [false, true]) {
+  test('diagnostic clipboard fallback downloads the Samewave filename: '+(debug?'full':'ordinary'), async()=>{
+    const t=harness({debug});
+    t.run(`window.downloads=[]; window.confirmations=0;
+      confirm=()=>{window.confirmations++;return true};
+      navigator.clipboard={writeText:async()=>{throw Error('clipboard blocked')}};
+      const makeElement=document.createElement;
+      document.createElement=tag=>tag==='a' ? {
+        click(){window.downloads.push({name:this.download,href:this.href});}
+      } : makeElement(tag);`);
+    await t.elements.get('copy-diagnostics').handlers.click[0]();
+    assert.equal(t.run('window.downloads.length'),1);
+    assert.equal(t.run('window.downloads[0].name'),debug?'samewave-ice-debug.json':'samewave-ice-diagnostics.json');
+    assert.equal(t.run('window.downloads[0].href'),'blob:test-file');
+    assert.equal(t.run('window.confirmations'),debug?1:0);
+    assert.equal(t.savedBlobs.length,1);
+    assert.equal(t.savedBlobs[0].type,'application/json');
+    const report=JSON.parse(await t.savedBlobs[0].text());
+    assert.equal(report.fullDebug===true,debug);
+    assert.equal(report.peerCount,0);
+    assert.equal('events' in report,debug);
+    assert.equal('room' in report,debug);
+    const revoke=[...t.timers.values()].find(timer=>timer.ms===1000);
+    assert.ok(revoke,'diagnostic download must release its object URL');
+    revoke.cb();
+    assert.deepEqual(t.revokedUrls,['blob:test-file']);
+  });
+}
 
 test('pairing hides duplicate loading text; transient errors use toasts', () => {
   const css = readFileSync(new URL('../public/styles.css', import.meta.url), 'utf8');
