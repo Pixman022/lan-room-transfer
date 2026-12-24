@@ -1,6 +1,6 @@
 # Samewave — current brand and interface (2026-12-24)
 
-- Display name: **Samewave**. The name expresses devices connecting on the same wavelength and matches the existing headline. Pairing supports multiple devices. Official public entry: https://samewave-fxde.onrender.com/ (Live `87e36917` on this date). Legacy invitations remain supported at the previous service; experimental streaming remains a separate QA feature.
+- Display name: **Samewave**. The name expresses devices connecting on the same wavelength and matches the existing headline. Pairing supports multiple devices. Official public entry: https://samewave-fxde.onrender.com/ (Live `af23f93d` on this date). Legacy invitations remain supported at the previous service; experimental streaming remains a separate QA feature.
 - Chinese headline: 轻松连接，自在分享
 - Chinese supporting line: 仅适用于局域网文件互传，输入相同配对码即可分享，无需安装应用。
 - English headline: Connect. Share. Effortlessly.

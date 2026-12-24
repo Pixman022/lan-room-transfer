@@ -16,9 +16,11 @@ The repository default branch is the legacy release source, not a universal depl
 
 | Service | URL | Verified Live revision | Auto-deploy |
 | --- | --- | --- | --- |
-| Official public | https://samewave-fxde.onrender.com/ | `87e3691775e51048bfca2bcc683503fb595f7f80` | Off (`release/samewave-free-entry`) |
-| Independent QA | https://samewave-recovery-test.onrender.com/ | `b6c2476989e0472e401e284d5f57b9bce5131eff` | Off (pinned tested commit; configured branch `qa/receive-recovery-field-preview`) |
+| Official public | https://samewave-fxde.onrender.com/ | `af23f93d73e5971bf9c500f59a4b8ad71128e9bf` | Off (pinned tested commit; configured branch `release/samewave-free-entry`) |
+| Independent QA | https://samewave-recovery-test.onrender.com/ | `f65ff78566896e5926d9182c9f299d81121a5f75` | Off (pinned tested commit; configured branch `qa/receive-recovery-field-preview`) |
 | Legacy | https://lan-room-transfer.onrender.com/ | `3595a57a1ffc1ab8313e4401cff889f70fcbee54` | On (`main`) |
+
+The 2026-12-24 official naming deploy `dep-dcm8ts8ae00c73chqaog` and isolated QA naming deploy `dep-dcm8v3p42hec73do3tc0` were staged separately, became Live, and retained their prior runtime boundaries. Both had an HTTP 200 `/health` and matching public assets at the verified exact commit. The legacy entry remains at its compatible runtime; a documentation-only merge is not a runtime release.
 
 The official entry serves ordinary receive; the QA candidate is experimental and must not be promoted as a public streaming feature. Keep legacy invitations working. Do not switch branches, change auto-deploy or alter another service just to publish a candidate; `main` changes may trigger legacy deployment.
 
