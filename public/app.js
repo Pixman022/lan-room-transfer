@@ -1,7 +1,7 @@
 import { inspectSelectedPath, isHostCandidateLine } from './route-policy.js';
-import { sha256Hex, isSha256Hex, verifySha256, WEBCRYPTO_BLOB_LIMIT, createIncrementalSha256 } from './checksum.js';
-import { STREAM_VERSION, STREAM_CHUNK_BYTES, STREAM_WINDOW_BYTES, STREAM_HEADER_BYTES, validStreamAttempt, sameStreamAttempt, encodeStreamFrame, decodeStreamFrame, createStreamSendWindow } from './stream-protocol.js';
-import { createStreamReceiver } from './stream-receive.js';
+import { sha256Hex, isSha256Hex, verifySha256, WEBCRYPTO_BLOB_LIMIT, createIncrementalSha256, snapshotSha256Hex } from './checksum.js';
+import { STREAM_VERSION, STREAM_RESUME_VERSION, STREAM_CHUNK_BYTES, STREAM_WINDOW_BYTES, STREAM_HEADER_BYTES, validStreamAttempt, sameStreamAttempt, encodeStreamFrame, decodeStreamFrame, createStreamSendWindow } from './stream-protocol.js';
+import { createStreamReceiver, streamStorageErrorCode } from './stream-receive.js';
 import { DEVICE_NAME_KEY, deviceAvatar, generateDeviceName, getOrCreateDeviceName } from './device-name.js';
 import { generateRandomRoomCode, normalizeRoomCode, createRoomShareLink, parseRoomShareHash } from './room-code.js';
 
@@ -12,8 +12,12 @@ const CHUNK_SIZE = 16 * 1024;
 const RECEIVE_SEGMENT_FRAMES = 64; // At most 1 MiB of raw frames per Blob.
 const PATH_CHECK_CHUNKS = 16;
 // Read at most one path-check interval at a time, but keep the wire
-// frames at 16 KiB. QA stream credit still governs its own per-frame reads.
+// frames at 16 KiB. QA stream reads also respect granted writer credit.
 const ORDINARY_READ_BATCH_BYTES = CHUNK_SIZE * PATH_CHECK_CHUNKS;
+// Cumulative credits for completed disk writes. Four frames per message
+// under load, with prompt feedback whenever a slow writer makes progress.
+const STREAM_CREDIT_BATCH_BYTES = 4 * STREAM_CHUNK_BYTES;
+const STREAM_CREDIT_MAX_SILENCE_MS = 250;
 const ORDINARY_SEND_BUFFER_MAX = 512 * 1024;
 const ORDINARY_SEND_BUFFER_LOW = 384 * 1024;
 const MAX_FILES = 20;
@@ -31,6 +35,14 @@ const RECEIVE_DRAIN_RETRY_MS = 5000;
 const RECEIVE_DRAIN_MAX = 3;
 const RESUME_VERSION = 1;
 const RESUME_PREFIX_TIMEOUT_MS = 90000;
+// Large stream prefixes still require a fresh, complete source scan. Allow
+// bounded extra verification time only with scoped, monotonic scan progress.
+const STREAM_PREFIX_PROGRESS_MIN_BYTES = 64 * 1024 * 1024;
+const STREAM_PREFIX_PROGRESS_STEP_BYTES = 16 * 1024 * 1024;
+const STREAM_PREFIX_PROGRESS_INTERVAL_MS = 1000;
+const STREAM_PREFIX_PROGRESS_GRACE_MS = 30000;
+const STREAM_PREFIX_EXTRA_MAX_MS = 300000;
+const STREAM_PREFIX_BUDGET_BYTES_PER_SECOND = 8 * 1024 * 1024;
 const RECONNECT_MAX_DELAY_MS = 15000;
 const SIGNAL_KEEPALIVE_MS = 20000;
 let reconnectTimer = null;
@@ -50,9 +62,25 @@ const signalHealth = { sent: 0, acksReceived: 0, timeouts: 0, disconnects: 0, re
 const signalHistory = [];
 // Keep completed connection summaries, not old peers, file metadata or bytes.
 const closedTransferHistory = [];
+function streamSendSnapshot(peer) {
+  const token = [...(peer.sending?.values() || [])].find(t => t.stream?.window);
+  if (!token) return peer.lastStreamSend || null;
+  const stream = token.stream, window = stream.window;
+  return {
+    phase:stream.phase, sentBytes:window.sent, acknowledgedBytes:window.written,
+    outstandingBytes:window.sent-window.written, creditBytes:window.credit,
+    bufferedBytes:Math.max(0,Number(token.channel?.bufferedAmount)||0),
+    sourceReadBytes:stream.sourceReadBytes, maxReadBytes:stream.maxReadBytes,
+    capacityWaits:stream.capacityWaits, lastWaitKind:stream.lastWaitKind,
+    maxCapacityWaitMs:Math.max(stream.maxCapacityWaitMs,
+      stream.waitStartedAt === null ? 0 : Math.max(0,Math.round(performance.now()-stream.waitStartedAt))),
+    failureCode:stream.failureCode,
+  };
+}
 function rememberClosedTransfer(peer, cause) {
   const events = peer.transferEvents || {};
-  if (!Object.keys(events).some(key => ['request-file:sent','request-file:received',
+  const streamSend = streamSendSnapshot(peer);
+  if (!streamSend && !Object.keys(events).some(key => ['stream-request:sent','stream-request:received','request-file:sent','request-file:received',
     'file-start:sent','file-start:received','file-end:sent','end-verified',
     'sender-failed','route-check-retried','route-check-failed','binary-ignored'].includes(key))) return;
   closedTransferHistory.push({
@@ -69,6 +97,12 @@ function rememberClosedTransfer(peer, cause) {
     pathRechecksFailed: events['route-check-failed'] || 0,
     lastFailedPath: peer.lastFailedPath || null,
     binaryIgnored: events['binary-ignored'] || 0,
+    ...(streamSend ? {streamSend} : {}),
+    ...(events['stream-stall-reconnect'] ? {streamStallReconnects:events['stream-stall-reconnect']} : {}),
+    ...(events['drain-reconnect'] ? {
+      drainReconnects: events['drain-reconnect'],
+      drainRequestsSent: events['file-drain-request:sent'] || 0,
+    } : {}),
     ...(events['file-drain-ack:received'] ? {
       drainAcksReceived: events['file-drain-ack:received'],
       drainAckDisposition: drainAckDispositionSnapshot(peer),
@@ -249,6 +283,13 @@ const englishMessages = {
   "未确认写入清理，请检查目标文件": "Cleanup not confirmed. Check the destination file.",
   "文件 SHA-256 或大小校验失败": "Checksum or file size verification failed",
   "流式写入失败": "Streaming write failed",
+  "目标存储空间或配额不足，请释放空间后重试": "Not enough storage space or quota. Free space and retry.",
+  "目标文件写入权限不足，请重新选择保存位置": "Destination write permission denied. Choose another location.",
+  "目标文件已不可用，请重新选择保存位置": "Destination unavailable. Choose another location.",
+  "目标文件不可修改或被占用，请重新选择保存位置": "Destination may be read-only or locked. Choose another location.",
+  "目标文件写入被浏览器中止，请重新选择保存位置": "The browser aborted the destination write. Choose another location.",
+  "文件提交失败，请检查目标文件后重试": "File commit failed. Check the destination before retrying.",
+  "无法打开流式保存文件，请检查保存位置后重试": "Could not open the destination file. Check the location and retry.",
   "流式传输超时，请重新连接设备": "Streaming timed out. Reconnect the device.",
   "流式写入超时": "Streaming write timed out",
   "连接中断，请重新选择保存位置": "Connection interrupted. Choose a save location again.",
@@ -287,6 +328,8 @@ const englishMessages = {
   "已发送流式能力检测，请确认发送端也开启验收模式": "Streaming support check sent. Enable QA mode on the sender as well.",
   "流式能力检测失败": "Streaming support check failed.",
   "无法打开流式保存文件，请检查权限或选择普通接收": "Could not open the destination file. Check permissions or use ordinary Receive.",
+  "改用普通接收": "Use ordinary Receive instead",
+  "将从头接收，可能占用更多内存。": "Starts from the beginning and may use more memory.",
   "无法确认写入清理，请检查目标文件": "Cleanup could not be confirmed. Check the destination file.",
   "文件来源或接收队列已改变，请重新选择": "The source or receive queue changed. Select the file again.",
   "已发送保存请求，请查看接收状态": "Save request sent. Check receive status.",
@@ -481,9 +524,10 @@ function roomViewSnapshot() {
     peers: [...state.peers.values()].map(peer => ({
       id: peer.id, name: peer.name, ready: peer.ready, reason: peer.reason,
       receiveRetryGate: ownerReceiveRetryGate(peer),
-      ...(QA_MODE && ownerRoomChannel?.saveChannel && peer.ready && peer.verified &&
+      ...(QA_MODE && ownerRoomChannel?.saveChannel && peer.ready && peer.verified && !peer.receiveDrain &&
           peer.channel?.ordered === true && peer.channel.readyState === 'open' && peer.streamChannelId ?
-        {streamChannelId:peer.streamChannelId, streamReceiveVersion:peer.streamReceiveVersion || 0} : {}),
+        {streamChannelId:peer.streamChannelId, streamReceiveVersion:peer.streamReceiveVersion || 0,
+          streamProbePhase:peer.streamProbe?.phase || null} : {}),
     })),
     ownOffers: state.ownOffers.map(offer => ({
       offerId: offer.offerId, ownerTabId: offer.ownerTabId,
@@ -1130,7 +1174,7 @@ function sendSignal(to, signal) {
 const TRANSFER_CONTROLS = new Set(['request-file', 'file-request-ack', 'file-start', 'file-end', 'file-error',
   'cancel-file', 'file-canceled', 'file-drain-request', 'file-drain-ack', 'route-proof-request', 'route-proof',
   'file-list', 'file-list-request', 'stream-hello', 'stream-capability', 'stream-request',
-  'stream-request-ack', 'stream-start', 'stream-credit', 'stream-cancel', 'stream-canceled', 'stream-end', 'stream-error']);
+  'stream-request-ack', 'stream-prefix-progress', 'stream-start', 'stream-credit', 'stream-cancel', 'stream-canceled', 'stream-end', 'stream-error']);
 function countTransfer(peer, event) {
   if (!peer) return;
   peer.transferEvents ??= {};
@@ -1419,6 +1463,7 @@ function connect(action) {
       rememberClosedTransfer(peer, 'signal-lost');
       clearTimeout(peer.connectTimer);
       clearTimeout(peer.receiveDrain?.timer);
+      clearStreamProbe(peer);
       peer.pc.close();
     }
     // Confirmed socket loss requires a fresh server generation. Keep
@@ -1520,7 +1565,11 @@ async function handleServer(msg) {
       // Do not make an old remote receive appear indefinitely recoverable.
       if (restored && msg.created === true) {
         for (const job of state.jobs) {
-          if (!job.recovering) continue;
+          if (!job.recovering && !job.streamSession?.resumePending) continue;
+          if (job.streamSession) {
+            stopStreamReceive(job,'失败：原配对已结束，请重新选择接收',true);
+            continue;
+          }
           clearTimeout(job.handoffRetryTimer);
           job.handoffRetryTimer = null;
           job.recovering = false;
@@ -1579,6 +1628,7 @@ function dropPeer(id, generation, {render = true} = {}) {
   if (qaArmed?.peerId === id) qaCancelPlan();
   clearTimeout(peer.connectTimer);
   clearTimeout(peer.receiveDrain?.timer);
+  clearStreamProbe(peer);
   peer.ready = false;
   suspendReceivesForSignalRecovery(peer, true);
   state.peers.delete(id);
@@ -2082,13 +2132,16 @@ function attachChannel(peer, channel) {
   peer.channel = channel;
   // Capability and attempt sequence are scoped to this channel.
   peer.streamVersion = 0;
+  clearStreamProbe(peer);
+  peer.streamHelloRequested = false;
   peer.lastStreamAttempt = 0;
   peer.streamReceiveVersion = 0;
+  peer.streamResumeVersion = 0;
   peer.streamChannelId = crypto.randomUUID();
   peer.nextReceiveAttempt = 0;
   channel.binaryType = 'arraybuffer';
   // Wake the ordinary sender as soon as there is useful buffer headroom.
-  // The QA streaming window and its polling remain unchanged.
+  // Both ordinary and experimental streaming sends can wake on this event.
   channel.bufferedAmountLowThreshold = ORDINARY_SEND_BUFFER_LOW;
   channel.onmessage = event => {
     if (state.peers.get(peer.id) === peer && peer.channel === channel) receiveChannel(peer, event.data);
@@ -2097,16 +2150,20 @@ function attachChannel(peer, channel) {
   channel.onclose = () => {
     tracePeer(peer, 'datachannel.close');
     if (state.peers.get(peer.id) !== peer) return;
+    const hadProbe = clearStreamProbe(peer);
     peer.ready = false; peer.reason = '文件通道已断开';
     suspendReceivesForSignalRecovery(peer);
     schedulePeerTimeout(peer, 5000); renderPeers();
+    if (hadProbe) renderRoomFiles();
   };
   channel.onerror = event => {
     tracePeer(peer, 'datachannel.error', { eventType: event?.type });
     if (state.peers.get(peer.id) !== peer) return;
+    const hadProbe = clearStreamProbe(peer);
     peer.ready = false; peer.reason = '文件通道错误';
     suspendReceivesForSignalRecovery(peer);
     schedulePeerTimeout(peer, 5000); renderPeers();
+    if (hadProbe) renderRoomFiles();
   };
   channel.onopen = async () => {
     tracePeer(peer, 'datachannel.open');
@@ -2285,6 +2342,7 @@ async function receiveChannel(peer, data) {
     // Only the original matching catalog on a verified, drained/new
     // channel may restore receive intent. A live page may retain a prefix;
     // a replacement tab never claims bytes it did not retain.
+    tryResumeStream();
     restartHandoffReceives(offer);
   } else if (msg.kind === 'file-withdraw') {
     if (typeof msg.offerId === 'string' && typeof msg.fileId === 'string') {
@@ -2297,18 +2355,22 @@ async function receiveChannel(peer, data) {
         peer.channel?.ordered === true && msg.version === STREAM_VERSION && !peer.streamVersion) {
       if (sendPeer(peer, { kind: 'stream-capability', version: STREAM_VERSION,
           chunkBytes: STREAM_CHUNK_BYTES, windowBytes: STREAM_WINDOW_BYTES,
-          headerBytes: STREAM_HEADER_BYTES })) peer.streamVersion = STREAM_VERSION;
+          headerBytes: STREAM_HEADER_BYTES, resumeVersion:STREAM_RESUME_VERSION })) peer.streamVersion = STREAM_VERSION;
     }
   } else if (msg.kind === 'stream-capability') {
-    if (QA_MODE && peer.streamHelloRequested && peer.verified && peer.channel?.ordered === true &&
+    if (QA_MODE && peer.streamHelloRequested && !peer.streamReceiveVersion && peer.verified &&
+        peer.channel?.ordered === true && peer.channel.readyState === 'open' &&
         state.peers.get(peer.id) === peer && msg.version === STREAM_VERSION &&
         msg.chunkBytes === STREAM_CHUNK_BYTES && msg.windowBytes === STREAM_WINDOW_BYTES &&
         msg.headerBytes === STREAM_HEADER_BYTES) {
+      clearStreamProbe(peer);
       peer.streamReceiveVersion = STREAM_VERSION;
+      peer.streamResumeVersion = msg.resumeVersion === STREAM_RESUME_VERSION ? STREAM_RESUME_VERSION : 0;
+      tryResumeStream();
       renderRoomFiles();
       notify('对端支持流式接收，可选择接收并保存');
     }
-  } else if (['stream-request-ack', 'stream-start', 'stream-end', 'stream-error', 'stream-canceled'].includes(msg.kind)) {
+  } else if (['stream-request-ack', 'stream-prefix-progress', 'stream-start', 'stream-end', 'stream-error', 'stream-canceled'].includes(msg.kind)) {
     handleStreamReceiveControl(peer, msg);
   } else if (msg.kind === 'stream-request') {
     if (!QA_MODE || !peer.verified || peer.streamVersion !== STREAM_VERSION ||
@@ -2322,10 +2384,11 @@ async function receiveChannel(peer, data) {
     if (sending?.stream && sending.channel === peer.channel && sameStreamAttempt(msg, sending.stream)) {
       if (msg.kind === 'stream-cancel') sending.cancel();
       else if (!sending.stream.window.acknowledge(msg.written)) countTransfer(peer, 'stream-credit-rejected');
+      else sending.stream.wake?.();
     }
   } else if (msg.kind === 'request-file') {
     void startSendingFile(peer, msg);
-  } else if (state.active?.streamSession?.peer === peer &&
+  } else if (state.active?.streamSession && state.active.peerId === peer.id &&
       ['file-request-ack','file-start','file-end','file-error','file-canceled'].includes(msg.kind)) {
     // Ordinary controls must not complete/cancel a negotiated stream.
     return;
@@ -2475,8 +2538,8 @@ function appendLargeReceiveFrame(parts, data) {
 
 function handleBinary(peer, data) {
   const job = state.active;
-  if (job?.streamSession?.peer === peer) {
-    handleStreamReceiveBinary(job, data);
+  if (job?.streamSession) {
+    if (job.streamSession.peer === peer) handleStreamReceiveBinary(job, data);
     return;
   }
   if (!peer.ready || !job || job.peerId !== peer.id || job.status !== '传输中' || !(data instanceof ArrayBuffer)) {
@@ -2525,6 +2588,13 @@ function handleBinary(peer, data) {
 // During a transfer, a browser can briefly omit its selected ICE pair from
 // getStats(). Pause all file bytes and re-check, but NEVER retry an explicit
 // unsafe-route verdict or use a previous approval as permission to continue.
+class StreamCapacityTimeout extends Error {
+  constructor(kind) {
+    super(kind === 'buffer' ? '等待网络缓冲区超时' :
+      kind === 'credit-and-buffer' ? '等待接收端写入额度超时（网络缓冲区亦满）' : '等待接收端写入额度超时');
+    this.kind = kind;
+  }
+}
 class TransferPathCheckError extends Error {
   constructor(phase, code, settling) {
     super(`${phase}路径检查失败（${code}）`);
@@ -2617,8 +2687,9 @@ async function startSendingFile(peer, request) {
   const stream = request.kind === 'stream-request';
   const channel = peer.channel;
   const resume = !stream && request.resumeVersion === RESUME_VERSION;
+  const streamResume = stream && request.resumeVersion === STREAM_RESUME_VERSION;
   const resumeAttempt = resume ? request.resumeAttempt : null;
-  const offsetStart = resume ? request.offset : 0;
+  const offsetStart = resume || streamResume ? request.offset : 0;
   const scope = { offerId: request.offerId, fileId: request.fileId, attempt: request.attempt };
   const sendControl = (kind, fields) => {
     if (stream && (state.peers.get(peer.id) !== peer || peer.channel !== channel)) return false;
@@ -2641,6 +2712,13 @@ async function startSendingFile(peer, request) {
     sendControl('file-error', {fileId: request.fileId, message:'续传确认无效，请重新配对'});
     return;
   }
+  if (stream && (request.resumeVersion !== undefined || request.offset !== undefined ||
+      request.prefixSha256 !== undefined || request.resumeAttempt !== undefined) &&
+      (!streamResume || channel?.ordered !== true || request.resumeAttempt !== undefined ||
+       !(offsetStart === 0 || validResumeOffset(offsetStart,file.size)) || !isSha256Hex(request.prefixSha256))) {
+    sendControl('file-error', {fileId:request.fileId, message:'续传确认无效，请重新配对'});
+    return;
+  }
   // One outgoing file per ordered DataChannel. Ordinary frames have no
   // file identifier: a receiver that timed out can request another file
   // before the old sender unwinds, and overlapping raw frames are ambiguous.
@@ -2651,27 +2729,71 @@ async function startSendingFile(peer, request) {
       message: '上一笔传输尚未结束，请稍后重试' });
     return;
   }
-  const token = { cancelled: false, sentPayload: false, cancel() { this.cancelled = true; }, channel, resumeAttempt,
-    stream: stream ? { ...scope, window: createStreamSendWindow(file.size) } : null };
+  const token = { cancelled: false, sentPayload: false, cancel() {
+    this.cancelled = true;
+    this.stream?.wake?.();
+  }, channel, resumeAttempt,
+    stream: stream ? { ...scope, window: createStreamSendWindow(file.size,offsetStart), wake:null,
+      phase:'path-check', payloadSent:false, sourceReadBytes:0, maxReadBytes:0, capacityWaits:0,
+      lastWaitKind:null, maxCapacityWaitMs:0, waitStartedAt:null, failureCode:null } : null };
   peer.sending.set(request.fileId, token);
   const isCurrentSend = () => !token.cancelled && state.peers.get(peer.id) === peer &&
     peer.ready && peer.channel === channel && channel?.readyState === 'open' &&
     peer.pc.connectionState === 'connected' &&
     ['connected', 'completed'].includes(peer.pc.iceConnectionState);
   // A slow receiver cannot cause unbounded reads or network buffering.
-  // Poll only while blocked, with the existing no-progress deadline.
+  // Wake on actual completed-write credit or low network buffer. Keep the
+  // bounded poll fallback for a missed event, channel change or deadline.
   async function waitForStreamCapacity(bytes) {
-    const started = Date.now();
-    let waited = false;
-    while (!token.cancelled && (token.stream.window.credit < bytes ||
-        channel.bufferedAmount + bytes + STREAM_HEADER_BYTES > STREAM_WINDOW_BYTES)) {
-      if (!isCurrentSend()) throw Error('设备直连状态已改变，已停止发送');
-      if (Date.now() - started >= TRANSFER_IDLE_MS) throw Error('等待接收端写入额度超时');
-      waited = true;
-      await new Promise(resolve => setTimeout(resolve, 45));
+    const tx = token.stream;
+    let waited = false, startedWall = null;
+    try {
+      while (!token.cancelled && (tx.window.credit < bytes ||
+          channel.bufferedAmount + bytes + STREAM_HEADER_BYTES > STREAM_WINDOW_BYTES)) {
+        if (!isCurrentSend()) throw Error('设备直连状态已改变，已停止发送');
+        const creditBlocked = tx.window.credit < bytes;
+        const bufferBlocked = channel.bufferedAmount + bytes + STREAM_HEADER_BYTES > STREAM_WINDOW_BYTES;
+        tx.lastWaitKind = creditBlocked && bufferBlocked ? 'credit-and-buffer' : creditBlocked ? 'credit' : 'buffer';
+        if (!waited) {
+          waited = true;
+          tx.phase = 'capacity-wait';
+          tx.capacityWaits += 1;
+          tx.waitStartedAt = performance.now();
+          startedWall = Date.now();
+        }
+        // Preserve the wall-clock bound after device sleep; the monotonic
+        // clock also prevents a backwards wall-clock adjustment extending it.
+        if (performance.now() - tx.waitStartedAt >= TRANSFER_IDLE_MS ||
+            Date.now() - startedWall >= TRANSFER_IDLE_MS)
+          throw new StreamCapacityTimeout(tx.lastWaitKind);
+        await new Promise(resolve => {
+          const wake = () => {
+            clearTimeout(timer);
+            channel.removeEventListener?.('bufferedamountlow', wake);
+            if (tx.wake === wake) tx.wake = null;
+            resolve();
+          };
+          const timer = setTimeout(wake, 45);
+          tx.wake = wake;
+          if (typeof channel.removeEventListener === 'function')
+            channel.addEventListener?.('bufferedamountlow', wake);
+        });
+      }
+      return waited;
+    } finally {
+      if (waited) {
+        tx.maxCapacityWaitMs = Math.max(tx.maxCapacityWaitMs, Math.max(0,
+          Math.round(performance.now()-tx.waitStartedAt),Date.now()-startedWall));
+        tx.waitStartedAt = null;
+      }
     }
-    return waited;
   }
+  const streamPhase = phase => { if (token.stream) token.stream.phase = phase; };
+  const noteSourceRead = bytes => {
+    if (!token.stream) return;
+    token.stream.sourceReadBytes += bytes;
+    token.stream.maxReadBytes = Math.max(token.stream.maxReadBytes,bytes);
+  };
   // Confirm that the sender received the request before checking browser
   // stats or reading the file; this separates signaling from sender stalls.
   if (!sendControl('file-request-ack', { offerId: request.offerId, fileId: request.fileId })) {
@@ -2688,11 +2810,18 @@ async function startSendingFile(peer, request) {
       sendControl('file-canceled', { fileId: request.fileId });
       return;
     }
-    if (resume) {
+    if (resume || streamResume) {
       // Verify the actual retained prefix against the original source,
       // using bounded local reads. For a large file also seed the full
       // incremental hash, so file-end still covers every byte.
-      const prefix = createIncrementalSha256();
+      // One incremental state is sufficient for both the prefix proof and
+      // final full-file hash. Snapshot without finalizing, including on the
+      // ordinary large-file path that previously hashed each prefix twice.
+      streamPhase('prefix-scan');
+      const prefix = incremental || createIncrementalSha256();
+      const reportPrefix = streamResume && request.prefixProgress === 1 &&
+        offsetStart >= STREAM_PREFIX_PROGRESS_MIN_BYTES;
+      let reported = 0, reportAt = -Infinity;
       for (let pos = 0; pos < offsetStart; pos += ORDINARY_READ_BATCH_BYTES) {
         if (!isCurrentSend()) throw Error('设备直连状态已改变，已停止发送');
         const end = Math.min(offsetStart, pos + ORDINARY_READ_BATCH_BYTES);
@@ -2700,30 +2829,61 @@ async function startSendingFile(peer, request) {
         if (!isCurrentSend() || state.outbound.get(request.offerId)?.get(request.fileId) !== file)
           throw Error('设备直连状态已改变，已停止发送');
         if (bytes.byteLength !== end - pos) throw Error('文件数据块大小不匹配');
+        noteSourceRead(bytes.byteLength);
         const view = new Uint8Array(bytes);
         prefix.update(view);
-        if (incremental) incremental.update(view);
+        if (reportPrefix && end - reported >= STREAM_PREFIX_PROGRESS_STEP_BYTES &&
+            performance.now() - reportAt >= STREAM_PREFIX_PROGRESS_INTERVAL_MS && end < offsetStart) {
+          if (!sendControl('file-prefix-progress', {scannedBytes:end}))
+            throw Error('设备连接断开');
+          reported = end;
+          reportAt = performance.now();
+        }
       }
-      if (prefix.hex() !== request.prefixSha256) throw Error('已接收数据与原文件不一致，请手动重试');
+      if ((incremental ? snapshotSha256Hex(prefix) : prefix.hex()) !== request.prefixSha256) throw Error('已接收数据与原文件不一致，请手动重试');
+      if (!isCurrentSend() || state.outbound.get(request.offerId)?.get(request.fileId) !== file)
+        throw Error('设备直连状态已改变，已停止发送');
+      streamPhase('path-check');
       if (!await requireTransferPath(peer, token, '文件启动前')) {
         sendControl('file-canceled', {fileId:request.fileId});
         return;
       }
     }
+    streamPhase('start');
     if (!sendControl('file-start', { offerId: request.offerId, fileId: request.fileId, size: file.size,
-        ...(resume ? {offset:offsetStart,prefixSha256:request.prefixSha256} : {}) })) throw new Error('设备连接断开');
-    let readBatch = null;
+        ...(resume || streamResume ? {offset:offsetStart,prefixSha256:request.prefixSha256} : {}),
+        ...(streamResume ? {resumeVersion:STREAM_RESUME_VERSION} : {}) })) throw new Error('设备连接断开');
+    let readBatch = null, streamReadStart = 0;
     for (let offset = offsetStart, block = 0; offset < file.size; offset += CHUNK_SIZE, block += 1) {
       if (token.cancelled) break;
       const length = Math.min(CHUNK_SIZE, file.size - offset);
       const batchStart = block % PATH_CHECK_CHUNKS === 0;
       const waited = stream && await waitForStreamCapacity(length);
       if (token.cancelled) break;
-      if ((batchStart || waited) && !await requireTransferPath(peer, token, '传输途中')) break;
+      if (batchStart || waited) {
+        streamPhase('path-check');
+        if (!await requireTransferPath(peer, token, '传输途中')) break;
+      }
       if (!isCurrentSend()) throw Error('设备直连状态已改变，已停止发送');
       let chunk;
       if (stream) {
-        chunk = await file.slice(offset, offset + CHUNK_SIZE).arrayBuffer();
+        if (!readBatch || offset >= streamReadStart + readBatch.byteLength || batchStart) {
+          // Batch only already-granted credit, and never read ahead of the
+          // next mandatory path check. Keep at most 256 KiB of source data.
+          readBatch = null;
+          streamReadStart = offset;
+          const remainingInInterval = (PATH_CHECK_CHUNKS - block % PATH_CHECK_CHUNKS) * CHUNK_SIZE;
+          const end = offset + Math.min(file.size - offset, remainingInInterval, token.stream.window.credit);
+          streamPhase('source-read');
+          readBatch = await file.slice(offset, end).arrayBuffer();
+          if (token.cancelled) break;
+          if (!isCurrentSend()) throw Error('设备直连状态已改变，已停止发送');
+          if (readBatch.byteLength !== end - offset) throw Error('文件数据块大小不匹配');
+          noteSourceRead(readBatch.byteLength);
+        }
+        const start = offset - streamReadStart;
+        chunk = start === 0 && length === readBatch.byteLength
+          ? readBatch : readBatch.slice(start, start + length);
       } else {
         // Do not prefetch the next batch before its fresh path approval.
         // Keep only one bounded read buffer, including a partial final batch.
@@ -2741,7 +2901,10 @@ async function startSendingFile(peer, request) {
       }
       if (stream) {
         // Other control packets may have used buffer space while reading.
-        if (await waitForStreamCapacity(length) && !await requireTransferPath(peer, token, '传输途中')) break;
+        if (await waitForStreamCapacity(length)) {
+          streamPhase('path-check');
+          if (!await requireTransferPath(peer, token, '传输途中')) break;
+        }
       }
       let bufferWaitDeadline = null;
       while (!stream && channel.bufferedAmount + length > ORDINARY_SEND_BUFFER_MAX && !token.cancelled) {
@@ -2769,34 +2932,58 @@ async function startSendingFile(peer, request) {
       if (chunk.byteLength !== Math.min(CHUNK_SIZE, file.size - offset)) throw new Error('文件数据块大小不匹配');
       if (incremental) incremental.update(new Uint8Array(chunk));
       if (stream) {
+        streamPhase('sending');
         const frame = encodeStreamFrame(request.attempt, chunk);
         token.stream.window.recordSent(chunk.byteLength);
         channel.send(frame);
+        token.stream.payloadSent = true;
       } else {
         peer.channel.send(chunk);
         token.sentPayload = true;
       }
     }
     if (token.cancelled) {
+      streamPhase('cancelled');
       sendControl('file-canceled', { fileId: request.fileId });
     } else {
+      streamPhase('ending');
       // The digest stays on the P2P channel; never sent to the public signalling server.
       const sha256 = incremental ? incremental.hex() : await sha256Hex(file, isCurrentSend);
       if (token.cancelled) sendControl('file-canceled', { fileId: request.fileId });
       else {
         if (!isCurrentSend()) throw new Error('设备直连状态已改变，已停止发送');
-        sendControl('file-end', { offerId: request.offerId, fileId: request.fileId, sha256 });
+        const ended = sendControl('file-end', { offerId: request.offerId, fileId: request.fileId, sha256 });
+        if (stream && !ended) throw Error('设备连接断开');
+        streamPhase('end-sent');
       }
     }
   } catch (err) {
+    // Only local typed transient failures can request a verified restart.
+    // A prefix mismatch, unsafe path or read error is never retryable.
+    const retryCode = stream && token.stream.payloadSent ?
+      err instanceof StreamCapacityTimeout ? 'capacity-timeout' :
+      err instanceof TransferPathCheckError && err.settling ? 'path-settling' : null : null;
+    if (token.stream) {
+      token.stream.failureCode = token.cancelled ? null : retryCode ||
+        (err instanceof StreamCapacityTimeout ? 'capacity-timeout' :
+         err instanceof TransferPathCheckError ? 'path-check-failed' :
+         token.stream.phase === 'source-read' || token.stream.phase === 'prefix-scan' ? 'source-read-or-prefix' :
+         !isCurrentSend() ? 'transport-interrupted' : 'send-error');
+      streamPhase(token.cancelled ? 'cancelled' : 'failed');
+    }
     if (state.peers.get(peer.id) !== peer) return;
     if (token.cancelled) sendControl('file-canceled', { fileId: request.fileId });
     else if (!(err instanceof TransferPathCheckError && err.settling &&
       token.sentPayload && recoverSendAfterPathSettling(peer, channel, token))) {
       countTransfer(peer, 'sender-failed');
-      sendControl('file-error', { fileId: request.fileId, message: String(err.message).slice(0, 160) });
+      sendControl('file-error', { fileId: request.fileId, message: String(err.message).slice(0, 160),
+        ...(retryCode ? {retryCode} : {}) });
     }
   } finally {
+    if (token.stream) {
+      if (token.cancelled) streamPhase('cancelled');
+      peer.lastStreamSend = streamSendSnapshot(peer);
+    }
     peer.sending.delete(request.fileId);
     finishSendDrain(peer);
   }
@@ -2808,7 +2995,12 @@ async function startSendingFile(peer, request) {
 // reconnection path instead of issuing a terminal file error over the old
 // channel. Raw binary frames have no attempt ID; don't reuse that channel.
 function recoverSendAfterPathSettling(peer, channel, token) {
-  if (token.stream || token.cancelled || state.peers.get(peer.id) !== peer ||
+  return !token.stream && !token.cancelled &&
+    replaceOrdinaryChannel(peer, channel, 'route-check-reconnect');
+}
+
+function replaceOrdinaryChannel(peer, channel, event) {
+  if (state.peers.get(peer.id) !== peer ||
       state.leaving || !peer.ready || !peer.verified || !peer.localReadySent ||
       !peer.remoteReady || peer.readyAt == null || peer.channel !== channel ||
       channel?.ordered !== true || channel.readyState !== 'open' ||
@@ -2816,7 +3008,7 @@ function recoverSendAfterPathSettling(peer, channel, token) {
       !Number.isInteger(peer.attempt) || peer.attempt < 1 || peer.attempt >= PEER_MAX_ATTEMPTS ||
       (state.active?.peerId === peer.id && state.active.streamMode)) return false;
   try { channel.close(); } catch { return false; }
-  countTransfer(peer, 'route-check-reconnect');
+  countTransfer(peer, event);
   // onclose runs asynchronously. Stop immediately so no send or new job
   // enters the closing channel; the peer's onclose also retains its prefix.
   peer.ready = false;
@@ -2840,9 +3032,12 @@ let streamPickerPending = false;
 let streamPickerRevision = 0;
 let streamPickerLifecycle = 0;
 let streamWriterSession = null;
+let lastStreamOpenFailure = null;
+const streamOrdinaryRetryOrigins = new WeakMap();
+const STREAM_PROBE_WAIT_MS = 5000;
 function streamPeer(offer) {
   const peer = offer && state.peers.get(offer.peerId);
-  return QA_MODE && !mirroredRoom && !state.leaving && peer?.ready && peer.verified &&
+  return QA_MODE && !mirroredRoom && !state.leaving && peer?.ready && peer.verified && !peer.receiveDrain &&
     peer.channel?.ordered === true && peer.channel.readyState === 'open' ? peer : null;
 }
 function streamUiPeer(offer) {
@@ -2852,19 +3047,59 @@ function streamUiPeer(offer) {
     state.generation && mirroredRoom.view?.streamDelegation &&
     peer?.ready && peer.streamChannelId ? peer : null;
 }
+function clearStreamProbe(peer) {
+  const probe = peer.streamProbe;
+  if (probe?.timer != null) clearTimeout(probe.timer);
+  peer.streamProbe = null;
+  return Boolean(probe);
+}
+function streamProbePhase(peer) {
+  return mirroredRoom ? peer?.streamProbePhase : peer?.streamProbe?.phase;
+}
+function addStreamProbeButton(actions, offer, peer) {
+  const phase = streamProbePhase(peer);
+  const label = phase === 'checking' ? tr('检测中…', 'Checking…') :
+    phase === 'unconfirmed' ? tr('重新检测', 'Check again') : uiText('检测流式支持');
+  const button = addButton(actions,label,()=>detectStreamCapability(offer),'secondary small-button');
+  button.disabled = phase === 'checking';
+}
 function detectStreamCapability(offer) {
+  if (typeof window.showSaveFilePicker !== 'function') return;
   if (mirroredRoom) {
     const peer = streamUiPeer(offer);
-    if (peer) sendMirrorAction({kind:'stream-detect', ownerTabId:mirroredRoom.transportTabId,
-      peerId:offer.peerId,offerId:offer.offerId,streamChannelId:peer.streamChannelId});
+    if (peer && streamProbePhase(peer) !== 'checking' && !peer.streamReceiveVersion) {
+      sendMirrorAction({kind:'stream-detect', ownerTabId:mirroredRoom.transportTabId,
+        peerId:offer.peerId,offerId:offer.offerId,streamChannelId:peer.streamChannelId});
+    }
     return;
   }
   const peer = streamPeer(offer);
-  if (!peer) return;
+  if (!peer || peer.streamReceiveVersion || streamProbePhase(peer) === 'checking' ||
+      state.offers.get(`${offer.peerId}:${offer.offerId}`) !== offer) return;
+  const previousRequest = peer.streamHelloRequested;
+  const probe = {phase:'checking', timer:null};
+  const channel = peer.channel;
+  peer.streamProbe = probe;
   peer.streamHelloRequested = true;
-  if (sendPeer(peer, {kind:'stream-hello', version:STREAM_VERSION})) {
-    notify('已发送流式能力检测，请确认发送端也开启验收模式');
-  } else notify('流式能力检测失败', 'error');
+  if (!sendPeer(peer, {kind:'stream-hello', version:STREAM_VERSION})) {
+    peer.streamHelloRequested = previousRequest;
+    probe.phase = 'unconfirmed';
+  } else if (peer.streamProbe === probe) {
+    probe.timer = setTimeout(() => {
+      if (peer.streamProbe !== probe) return;
+      probe.timer = null;
+      if (streamPeer(offer) !== peer || peer.channel !== channel || peer.streamReceiveVersion) {
+        clearStreamProbe(peer);
+        renderRoomFiles();
+        return;
+      }
+      // A missed reply does not prove the peer lacks support. Retain the
+      // outstanding hello flag so a valid late reply on this channel wins.
+      probe.phase = 'unconfirmed';
+      renderRoomFiles();
+    },STREAM_PROBE_WAIT_MS);
+  }
+  renderRoomFiles();
 }
 function streamTarget(offer, file) {
   const peer = streamPeer(offer);
@@ -2901,9 +3136,28 @@ function streamPickerDisabled(offer,file) {
 }
 function setStreamPickerPending(value) {
   streamPickerPending = value;
-  if (value && !mirroredRoom) streamPickerRevision++;
+  if (value && !mirroredRoom) { streamPickerRevision++; lastStreamOpenFailure = null; }
   renderRoomFiles();
   broadcastRoomView();
+}
+// Use the same fixed error taxonomy for opening, writing and committing.
+// Unknown exceptions are deliberately generic: browsers do not always
+// distinguish quota, OS errors and permission revocation.
+function streamStorageMessage(code, stage) {
+  return ({
+    'storage-quota':'目标存储空间或配额不足，请释放空间后重试',
+    'storage-permission':'目标文件写入权限不足，请重新选择保存位置',
+    'storage-missing':'目标文件已不可用，请重新选择保存位置',
+    'storage-locked':'目标文件不可修改或被占用，请重新选择保存位置',
+    'storage-aborted':'目标文件写入被浏览器中止，请重新选择保存位置',
+  })[code] || (stage === 'open' ? '无法打开流式保存文件，请检查保存位置后重试' :
+    stage === 'commit' ? '文件提交失败，请检查目标文件后重试' : '流式写入失败');
+}
+function streamLocalFailureMessage(failure) {
+  if (!failure) return null;
+  if (failure.stage === 'write' || failure.stage === 'commit') return streamStorageMessage(failure.code,failure.stage);
+  return failure.code === 'checksum-or-size' ? '文件 SHA-256 或大小校验失败' :
+    failure.code === 'invalid-frame' ? '流式数据块或写入额度无效' : '流式写入失败';
 }
 async function openStreamWriter(handle, offer, file, current) {
   let writable;
@@ -2913,13 +3167,20 @@ async function openStreamWriter(handle, offer, file, current) {
     if (current() && startStreamReceive(offer,file,writable)) return true;
   } catch (err) {
     if (!writable) {
-      if (err?.name !== 'AbortError') notify('无法打开流式保存文件，请检查权限或选择普通接收', 'error');
+      if (current()) {
+        const code = streamStorageErrorCode(err);
+        lastStreamOpenFailure = {stage:'open',code};
+        notify(streamStorageMessage(code,'open'), 'error');
+      }
       return false;
     }
   }
   if (writable) {
     try { await writable.abort(); }
-    catch { notify('无法确认写入清理，请检查目标文件', 'error'); return false; }
+    catch (err) {
+      lastStreamOpenFailure = {stage:'cleanup',code:streamStorageErrorCode(err)};
+      notify('无法确认写入清理，请检查目标文件', 'error'); return false;
+    }
   }
   notify('文件来源或接收队列已改变，请重新选择', 'error');
   return false;
@@ -2986,12 +3247,19 @@ async function acceptDelegatedStreamSave(owner, message) {
     // Never request permission from a background tab, and never silently
     // use a different save mode. The initiating tab supplied the grant.
     if (await handle.queryPermission({mode:'readwrite'}) !== 'granted') {
-      notify('当前浏览器未授予跨标签写入权限，请重新选择或在传输标签页接收', 'error'); return;
+      if (current()) {
+        lastStreamOpenFailure = {stage:'permission',code:'storage-permission'};
+        notify('当前浏览器未授予跨标签写入权限，请重新选择或在传输标签页接收', 'error');
+      }
+      return;
     }
     if (!current()) { notify('保存请求已失效，请重新选择保存位置', 'error'); return; }
     await openStreamWriter(handle,offer,file,current);
-  } catch {
-    notify('无法验证跨标签写入权限，请重新选择保存位置', 'error');
+  } catch (err) {
+    if (current()) {
+      lastStreamOpenFailure = {stage:'permission',code:streamStorageErrorCode(err)};
+      notify('无法验证跨标签写入权限，请重新选择保存位置', 'error');
+    }
   } finally {
     setStreamPickerPending(false);
   }
@@ -3001,6 +3269,46 @@ function streamControl(session, kind, fields = {}) {
     session.peer.channel === session.channel &&
     sendPeer(session.peer, {kind, version:STREAM_VERSION, ...session.scope, ...fields});
 }
+function noteStreamStall(s, origin, kind) {
+  const {accepted,written,pendingBytes} = s.receiver.stats;
+  const evidence = {origin,kind,acceptedBytes:accepted,writtenBytes:written,pendingBytes};
+  if (['terminal-barrier','abort-pending','commit-pending'].includes(kind)) {
+    s.lastCleanupWait = evidence;
+  } else s.lastStall = evidence;
+}
+function streamReceiveStallKind(job,s) {
+  if (s.stopStatus && !s.terminal) return 'terminal-barrier';
+  if (s.receiver.phase === 'committing') return 'commit-pending';
+  if (s.receiver.phase === 'aborting') return 'abort-pending';
+  if (s.receiver.stats.pendingBytes > 0) return 'writer-pending';
+  if (!s.started) return 'awaiting-start';
+  return s.receiver.stats.written === job.size ? 'awaiting-end' : 'transport-idle';
+}
+function recoverStalledStream(job, origin, kind) {
+  const s = job.streamSession, peer = s?.peer;
+  if (!s || state.active !== job || s.stopStatus || s.terminal || !s.started ||
+      !s.resumeSupported || s.receiver.phase !== 'receiving' || s.receiver.stats.pendingBytes !== 0 ||
+      job.recovering || s.resumePending || state.leaving ||
+      (job.peerRecoveryCount || 0) >= PEER_RECEIVE_RECOVERY_MAX ||
+      state.peers.get(peer.id) !== peer || peer.channel !== s.channel ||
+      !peer.ready || !peer.verified || !peer.localReadySent || !peer.remoteReady || peer.readyAt == null ||
+      peer.receiveDrain || peer.sending.size || s.channel?.ordered !== true || s.channel.readyState !== 'open' ||
+      state.ws?.readyState !== WebSocket.OPEN ||
+      !Number.isInteger(peer.attempt) || peer.attempt < 1 || peer.attempt >= PEER_MAX_ATTEMPTS ||
+      peer.pc.connectionState !== 'connected' || !['connected','completed'].includes(peer.pc.iceConnectionState)) return false;
+  // No local writes are stuck and no opposite-direction job is interrupted.
+  // Retire the old channel; all resumed bytes require fresh route approval,
+  // a matching catalog, prefix digest and the original authorized writer.
+  job.lastStallOrigin = origin;
+  job.stallRecoveryCount = (job.stallRecoveryCount || 0) + 1;
+  countTransfer(peer,'stream-stall-reconnect');
+  peer.ready = false;
+  peer.reason = '正在恢复直连';
+  suspendReceivesForSignalRecovery(peer);
+  if (state.peers.get(peer.id) === peer && job.recovering) schedulePeerTimeout(peer,5000);
+  renderPeers();
+  return true;
+}
 function armStreamReceiveTimer(job, delay = TRANSFER_IDLE_MS) {
   const s = job.streamSession;
   if (!s || state.active !== job) return;
@@ -3008,10 +3316,19 @@ function armStreamReceiveTimer(job, delay = TRANSFER_IDLE_MS) {
   job.timer = setTimeout(() => {
     if (state.active !== job || job.streamSession !== s) return;
     job.timer = null;
+    const kind = streamReceiveStallKind(job,s);
+    noteStreamStall(s,'receiver',kind);
     if (!s.terminal) {
-      // No terminal barrier: discard the old peer/channel instead of ever
-      // feeding its delayed framed bytes into a subsequent raw receive.
-      s.stopStatus ??= '失败：流式传输超时，请重新连接设备';
+      if (!s.stopStatus) {
+        if (['transport-idle','awaiting-end'].includes(kind) && recoverStalledStream(job,'receiver',kind)) return;
+        // Local writer stalls and ineligible transports are not solved by
+        // reconnecting. Request an ordered terminal and try native abort.
+        stopStreamReceive(job,kind === 'writer-pending' ? '失败：流式写入超时' :
+          '失败：流式传输超时，请重新连接设备');
+        return;
+      }
+      // No terminal barrier even after cancel: never feed late framed bytes
+      // into a subsequent ordinary receive.
       s.terminal = true;
       if (state.peers.get(s.peer.id) === s.peer) dropPeer(s.peer.id, s.peer.generation);
       stopStreamReceive(job, s.stopStatus, true);
@@ -3027,15 +3344,19 @@ function finishStreamReceive(job) {
   clearTimeout(job.timer);
   job.timer = null;
   job.streamSession = null;
+  job.recovering = false;
   // A native close already in progress can succeed even after cancellation.
   job.streamSaved = s.done.status === 'saved';
-  job.streamMetrics = {writtenBytes:s.done.written, peakPendingBytes:s.done.peakPending,
-    cleanupUncertain:Boolean(s.done.cleanupError)};
-  job.cancelled = !job.streamSaved && s.stopStatus === '已取消' && !s.done.cleanupError;
+  job.streamMetrics = streamOutcomeSnapshot(s);
+  job.cancelled = s.done.status === 'cancelled' && s.stopStatus === '已取消' &&
+    s.done.cleanupState === 'confirmed';
+  const cause = s.done.failure;
+  // Cancellation during a native close does not change the actual close
+  // result: surface a commit failure, or success if close really succeeded.
+  const actualFailure = streamLocalFailureMessage(cause);
   job.status = job.streamSaved ? '校验通过，已保存到设备' :
-    s.done.cleanupError ? '失败：未确认写入清理，请检查目标文件' :
-    s.stopStatus || (s.done.reason === 'file size or SHA-256 mismatch' ?
-      '失败：文件 SHA-256 或大小校验失败' : '失败：流式写入失败');
+    s.done.cleanupState === 'unconfirmed' ? '失败：未确认写入清理，请检查目标文件' :
+    actualFailure ? '失败：'+actualFailure : s.stopStatus || '失败：流式写入失败';
   if (job.streamSaved) job.received = job.size;
   if (!state.jobs.includes(job)) return;
   const offer = state.offers.get(`${job.peerId}:${job.offerId}`);
@@ -3053,6 +3374,12 @@ function stopStreamReceive(job, status, terminal = false) {
   if (terminal || state.peers.get(s.peer.id) !== s.peer ||
       s.peer.channel !== s.channel || s.channel.readyState === 'closed') s.terminal = true;
   s.stopStatus ??= status;
+  if (job.recovering || s.resumePending) {
+    clearTimeout(job.timer);
+    job.timer = null;
+  }
+  job.recovering = false;
+  s.checkpoint = s.resumePending = null;
   if (!s.terminal && !s.cancelSent) {
     s.cancelSent = true;
     streamControl(s, 'stream-cancel');
@@ -3075,22 +3402,39 @@ function startStreamReceive(offer, file, writable) {
     name:file.name, size:file.size, chunks:[], url:null};
   const scope = {attempt, offerId:offer.offerId, fileId:file.id};
   const s = {peer, channel:peer.channel, scope, terminal:false, started:false,
-    done:null, stopStatus:null, cancelSent:false, receiver:null};
-  s.receiver = createStreamReceiver({size:file.size,writable,onWritten:written=>{
+    done:null, stopStatus:null, cancelSent:false, receiver:null, creditWritten:0, creditAt:performance.now(),
+    resumeSupported:peer.streamResumeVersion === STREAM_RESUME_VERSION,
+    checkpoint:null, resumePending:null, recoveryUntil:null, recoveryBaseUntil:null,
+    prefixHardUntil:null, prefixScannedBytes:0, prefixProgressAt:-Infinity, prefixProgressAllowed:false,
+    prefixExtensionMs:0, recoveryStage:null, checkpointBytes:null, lastStall:null, lastCleanupWait:null};
+  s.receiver = createStreamReceiver({size:file.size,writable,onFailure:failure=>{
+    if (job.streamSession !== s) return;
+    stopStreamReceive(job,'失败：'+streamLocalFailureMessage(failure));
+  },onWritten:written=>{
     if (state.active !== job || job.streamSession !== s || s.stopStatus) return;
     job.received = written;
+    if (job.recovering) { renderReceiveProgress(job); return; }
     if (job.status === '传输中') recordReceiveProgress(job);
-    if (!s.terminal && !streamControl(s,'stream-credit',{written})) {
-      stopStreamReceive(job,'失败：写入确认发送失败'); return;
+    const now = performance.now();
+    if (!s.terminal && (written === job.size ||
+        written - s.creditWritten >= STREAM_CREDIT_BATCH_BYTES ||
+        now - s.creditAt >= STREAM_CREDIT_MAX_SILENCE_MS)) {
+      if (!streamControl(s,'stream-credit',{written})) {
+        stopStreamReceive(job,'失败：写入确认发送失败'); return;
+      }
+      s.creditWritten = written;
+      s.creditAt = now;
     }
     armStreamReceiveTimer(job);
-    renderRoomFiles();
+    renderReceiveProgress(job);
   }});
   peer.nextReceiveAttempt = attempt;
   streamWriterSession = s;
   Object.assign(job,{streamMode:true, streamSaved:false, streamSession:s, streamMetrics:null,
-    received:0, cancelled:false, recovering:false, status:'等待发送端', chunks:[], url:null});
+    received:0, cancelled:false, recovering:false, status:'等待发送端', chunks:[], url:null,
+    peerRecoveryCount:0,resumedBytes:0,resumeCount:0,stallRecoveryCount:0,lastStallOrigin:null});
   if (!old) state.jobs.push(job);
+  streamOrdinaryRetryOrigins.set(job, {offer, file});
   file.status = 'queued';
   state.active = job;
   void s.receiver.result.then(done => {
@@ -3115,12 +3459,48 @@ function handleStreamReceiveControl(peer, msg) {
   if (msg.kind === 'stream-request-ack') {
     if (!s.started && !s.stopStatus) {
       job.status = '发送端已响应，等待文件启动';
-      armStreamReceiveTimer(job,20000);
+      if (!s.resumePending) armStreamReceiveTimer(job,20000);
       renderRoomFiles();
     }
+  } else if (msg.kind === 'stream-prefix-progress') {
+    // This is a sender report, not proof of the prefix. Never start data or
+    // commit based on it. Older peers ignore the opt-in request field.
+    const now = Date.now(), scanned = msg.scannedBytes;
+    if (s.stopStatus || s.started || !s.resumePending || !s.prefixProgressAllowed ||
+        now >= s.recoveryUntil || !Number.isSafeInteger(scanned) ||
+        scanned >= s.resumePending.offset || scanned % ORDINARY_READ_BATCH_BYTES !== 0 ||
+        scanned - s.prefixScannedBytes < STREAM_PREFIX_PROGRESS_STEP_BYTES ||
+        performance.now() - s.prefixProgressAt < STREAM_PREFIX_PROGRESS_INTERVAL_MS / 2) return;
+    s.prefixProgressAt = performance.now();
+    s.prefixScannedBytes = scanned;
+    const until = Math.min(s.prefixHardUntil, now + STREAM_PREFIX_PROGRESS_GRACE_MS);
+    if (until > s.recoveryUntil) {
+      s.recoveryUntil = until;
+      s.prefixExtensionMs = until - s.recoveryBaseUntil;
+      armStreamRecoveryTimer(job);
+    }
+    renderRoomFiles();
   } else if (msg.kind === 'stream-start') {
     if (s.stopStatus) return;
     if (s.started || msg.size !== job.size) {
+      stopStreamReceive(job,'失败：流式文件启动信息不匹配'); return;
+    }
+    if (s.resumePending) {
+      const checkpoint = s.resumePending;
+      if (Date.now() >= s.recoveryUntil) {
+        stopStreamReceive(job,'失败：连接恢复超时，请手动重试'); return;
+      }
+      if (msg.resumeVersion !== STREAM_RESUME_VERSION || msg.offset !== checkpoint.offset ||
+          msg.prefixSha256 !== checkpoint.prefixSha256 || !s.receiver.resume()) {
+        stopStreamReceive(job,'失败：续传确认无效，请重新配对'); return;
+      }
+      job.resumedBytes = checkpoint.offset;
+      job.resumeCount += 1;
+      s.recoveryStage = 'resumed';
+      s.resumePending = s.checkpoint = s.recoveryUntil = s.recoveryBaseUntil = null;
+      s.prefixProgressAllowed = false;
+      s.prefixHardUntil = null;
+    } else if (msg.offset !== undefined || msg.prefixSha256 !== undefined || msg.resumeVersion !== undefined) {
       stopStreamReceive(job,'失败：流式文件启动信息不匹配'); return;
     }
     s.started = true;
@@ -3129,6 +3509,12 @@ function handleStreamReceiveControl(peer, msg) {
     armStreamReceiveTimer(job);
     renderRoomFiles();
   } else {
+    if (msg.kind === 'stream-error' && !s.stopStatus &&
+        ['capacity-timeout','path-settling'].includes(msg.retryCode)) {
+      const kind = msg.retryCode;
+      noteStreamStall(s,'sender',kind);
+      if (recoverStalledStream(job,'sender',kind)) return;
+    }
     // Ordered terminal control is the barrier before ordinary receives.
     s.terminal = true;
     if (msg.kind === 'stream-end' && s.started && !s.stopStatus) {
@@ -3137,7 +3523,9 @@ function handleStreamReceiveControl(peer, msg) {
       renderRoomFiles();
       void s.receiver.finish(msg.sha256);
     } else stopStreamReceive(job,s.stopStatus ||
-      (msg.kind === 'stream-canceled' ? '已取消' : '失败：发送端流式传输失败'),true);
+      (msg.kind === 'stream-canceled' ? '已取消' :
+        msg.message === '已接收数据与原文件不一致，请手动重试' && s.resumePending ?
+          '失败：已接收数据与原文件不一致，请手动重试' : '失败：发送端流式传输失败'),true);
     finishStreamReceive(job);
   }
 }
@@ -3168,6 +3556,15 @@ function beginReceiveDrain(peer) {
       drain.failed = true;
       drain.deadlineExpired = true;
       drain.timer = null;
+      // A still-open stalled channel may never deliver the ordered ACK.
+      // Never reuse it. Preserve the existing recovery deadline and queue
+      // only if a fresh, independently verified connection can be attempted.
+      const stalled = drain.stalledJob;
+      drain.stalledJob = null;
+      if (stalled?.recovering && !stalled.cancelled &&
+          state.jobs.includes(stalled) && stalled.peerId === peer.id &&
+          Date.now() < stalled.peerRecoveryUntil && !peer.sending.size &&
+          replaceOrdinaryChannel(peer, peer.channel, 'drain-reconnect')) return;
       for (const job of state.jobs) {
         if (job.peerId !== peer.id || !job.recovering) continue;
         clearTimeout(job.handoffRetryTimer);
@@ -3195,6 +3592,11 @@ function recoveryElapsedMs(trace) {
   return Math.min(300000, Math.floor(Math.max(0, performance.now() - trace.started) / 100) * 100);
 }
 function noteRecoveryPeerReady(peer) {
+  const job = state.active, stream = job?.streamSession;
+  if (job?.recovering && stream?.recoveryStage === 'waiting-peer' && stream.checkpoint &&
+      peer.id === job.peerId && peer !== stream.peer && peer.channel !== stream.channel && streamPeer({peerId:peer.id})) {
+    stream.recoveryStage = 'waiting-catalog';
+  }
   for (const job of state.jobs) {
     const trace = receiveRecoveryEvidence.get(job);
     if (job.peerId === peer.id && trace &&
@@ -3305,6 +3707,122 @@ function matchesReceiveAttempt(job, peer, msg) {
     msg.resumeVersion === RESUME_VERSION &&
     msg.resumeAttempt === attempt.id && msg.offerId === job.offerId;
 }
+// A checkpoint belongs to the same live, authorized transaction. Never
+// persist it, transfer the writer to another tab, or reuse its old channel.
+function armStreamRecoveryTimer(job) {
+  const s = job.streamSession;
+  clearTimeout(job.timer);
+  job.timer = setTimeout(() => {
+    if (state.active !== job || job.streamSession !== s || !(job.recovering || s.resumePending)) return;
+    job.timer = null;
+    stopStreamReceive(job,'失败：连接恢复超时，请手动重试',s.terminal);
+  },Math.max(0,s.recoveryUntil-Date.now()));
+}
+function trySuspendStream(job, onlyPeer, closing) {
+  const s = job.streamSession;
+  if (!s?.resumeSupported || s.stopStatus || state.active !== job || state.leaving) return false;
+  if (job.recovering) return true;
+  // Once a valid end has been received the local transaction can finish
+  // without the sender; no new stream request should be made.
+  if (s.terminal || !['receiving','paused'].includes(s.receiver.phase)) return false;
+  if ((job.peerRecoveryCount || 0) >= PEER_RECEIVE_RECOVERY_MAX) return false;
+  job.peerRecoveryCount += 1;
+  job.recovering = true;
+  job.status = '等待连接恢复后继续接收';
+  s.terminal = true;
+  s.started = false;
+  s.checkpoint = s.resumePending = null;
+  s.recoveryStage = 'draining';
+  s.checkpointBytes = null;
+  // Extra time belongs only to the current prefix scan. Reconnection cannot
+  // restart that allowance or extend the original connection budget.
+  s.recoveryBaseUntil ??= Date.now()+PEER_RECEIVE_RECOVERY_MS;
+  s.recoveryUntil = s.recoveryBaseUntil;
+  s.prefixHardUntil = null;
+  s.prefixProgressAllowed = false;
+  s.prefixScannedBytes = 0;
+  s.prefixProgressAt = -Infinity;
+  s.prefixExtensionMs = 0;
+  armStreamRecoveryTimer(job);
+  // If ICE merely disconnected while the ordered channel survived, force
+  // that channel out of service. A resume always needs a new verified one.
+  if (onlyPeer && !closing && s.channel.readyState === 'open') {
+    try { s.channel.close(); } catch {
+      stopStreamReceive(job,'失败：连接中断，请重新选择保存位置',true);
+      // The close failed; the still-open channel must not later be marked
+      // ready and expose old frames to a new receive.
+      if (state.peers.get(s.peer.id) === s.peer) dropPeer(s.peer.id,s.peer.generation);
+      return true;
+    }
+  }
+  void s.receiver.pause().then(checkpoint => {
+    if (state.active !== job || job.streamSession !== s || !job.recovering) return;
+    if (!checkpoint) { stopStreamReceive(job,'失败：流式写入失败',true); return; }
+    s.checkpoint = checkpoint;
+    s.checkpointBytes = checkpoint.offset;
+    s.recoveryStage = 'waiting-peer';
+    job.received = checkpoint.offset;
+    renderRoomFiles();
+    broadcastRoomView();
+    tryResumeStream();
+  });
+  return true;
+}
+function tryResumeStream() {
+  const job = state.active, s = job?.streamSession;
+  if (!s || !job.recovering || s.stopStatus || !s.checkpoint) return;
+  if (Date.now() >= s.recoveryUntil) {
+    stopStreamReceive(job,'失败：连接恢复超时，请手动重试',true); return;
+  }
+  const offer = state.offers.get(`${job.peerId}:${job.offerId}`);
+  const peer = streamPeer({peerId:job.peerId});
+  if (!peer || peer === s.peer || peer.channel === s.channel || peer.id !== job.peerId) {
+    s.recoveryStage = 'waiting-peer'; return;
+  }
+  const file = offer?.files.find(f=>f.id===job.fileId && f.name===job.name && f.size===job.size);
+  if (!file || !['pending','queued'].includes(file.status)) {
+    s.recoveryStage = 'waiting-catalog'; return;
+  }
+  if (peer.streamReceiveVersion !== STREAM_VERSION) {
+    s.recoveryStage = 'waiting-capability';
+    if (!peer.streamHelloRequested) {
+      peer.streamHelloRequested = true;
+      if (!sendPeer(peer,{kind:'stream-hello',version:STREAM_VERSION}))
+        stopStreamReceive(job,'失败：流式请求发送失败',true);
+    }
+    return;
+  }
+  if (peer.streamResumeVersion !== STREAM_RESUME_VERSION) {
+    s.recoveryStage = 'unsupported';
+    stopStreamReceive(job,'失败：连接中断，请重新选择保存位置',true); return;
+  }
+  const attempt = peer.nextReceiveAttempt+1;
+  if (!validStreamAttempt(attempt)) {
+    stopStreamReceive(job,'失败：流式请求发送失败',true); return;
+  }
+  peer.nextReceiveAttempt = attempt;
+  s.peer = peer;
+  s.channel = peer.channel;
+  s.scope = {attempt,offerId:job.offerId,fileId:job.fileId};
+  s.resumePending = s.checkpoint;
+  s.recoveryStage = 'verifying-prefix';
+  s.terminal = s.started = s.cancelSent = false;
+  s.creditWritten = s.checkpoint.offset;
+  s.creditAt = performance.now();
+  job.recovering = false;
+  job.status = '等待发送端';
+  file.status = 'queued';
+  // An ACK alone is not recovery. Only a matched large prefix is eligible
+  // for the separate, hard-capped verification allowance on this channel.
+  s.prefixProgressAllowed = s.checkpoint.offset >= STREAM_PREFIX_PROGRESS_MIN_BYTES;
+  s.prefixHardUntil = s.recoveryBaseUntil + Math.min(STREAM_PREFIX_EXTRA_MAX_MS,
+    Math.ceil(s.checkpoint.offset / STREAM_PREFIX_BUDGET_BYTES_PER_SECOND) * 1000);
+  if (!streamControl(s,'stream-request',{resumeVersion:STREAM_RESUME_VERSION,...s.checkpoint,
+      ...(s.prefixProgressAllowed ? {prefixProgress:1} : {})}))
+    stopStreamReceive(job,'失败：流式请求发送失败');
+  renderRoomFiles();
+  broadcastRoomView();
+}
 function suspendReceivesForSignalRecovery(onlyPeer = null, closing = false) {
   const matches = job => !onlyPeer || job?.peerId === onlyPeer.id;
   const queued = new Set(state.queue);
@@ -3322,10 +3840,14 @@ function suspendReceivesForSignalRecovery(onlyPeer = null, closing = false) {
     if (!matches(job) || (active !== job && !queued.has(job) && !job.recovering)) continue;
     affected = true;
     if (job.streamMode) {
+      if (trySuspendStream(job,onlyPeer,closing)) continue;
+      if (job.streamSession?.terminal && ['draining','committing'].includes(job.streamSession.receiver.phase))
+        continue;
       if (job.timer) clearTimeout(job.timer);
       job.timer = null;
       job.recovering = false;
-      stopStreamReceive(job,'失败：连接中断，请重新选择保存位置',true);
+      stopStreamReceive(job,job.peerRecoveryCount >= PEER_RECEIVE_RECOVERY_MAX ?
+        '失败：连接多次中断，请手动重试' : '失败：连接中断，请重新选择保存位置',true);
       continue;
     }
     if (job.timer) clearTimeout(job.timer);
@@ -3369,7 +3891,7 @@ function suspendReceivesForSignalRecovery(onlyPeer = null, closing = false) {
     if (job.recovering) armPeerRecoveryWait(job);
     else noteRecoveryTerminal(job);
   }
-  if (matches(active)) state.active = null;
+  if (matches(active) && !(active?.streamSession && !active.streamSession.stopStatus)) state.active = null;
   state.queue = state.queue.filter(job => !matches(job));
   if (onlyPeer && affected) {
     for (const [key, offer] of state.offers) {
@@ -3384,7 +3906,7 @@ function restartHandoffReceives(offer) {
   if (!peer?.ready || peer.receiveDrain) return;
   let restored = 0, expired = 0;
   for (const job of state.jobs) {
-    if (!job.recovering || job.cancelled || job.url ||
+    if (job.streamMode || !job.recovering || job.cancelled || job.url ||
         job.offerId !== offer.offerId) continue;
     // File IDs are random per offer; also compare metadata so a new,
     // unrelated file can never silently replace the intended download.
@@ -3523,6 +4045,7 @@ function recoverStalledReceive(job, peer, origin) {
   peer.ready = false;
   peer.reason = '正在检查 P2P 连接';
   suspendReceivesForSignalRecovery(peer);
+  if (peer.receiveDrain && job.recovering) peer.receiveDrain.stalledJob = job;
   void restorePeerAfterTransientDisconnect(peer);
   return true;
 }
@@ -3680,6 +4203,27 @@ function settledReceiveRecord(job) {
 function canClearReceiveRecord(job) {
   return settledReceiveRecord(job) && !job.url && (job.streamSaved === true ||
     job.status.startsWith('失败') || ['已取消','已撤回','发送设备已离线'].includes(job.status));
+}
+function canRetryStreamAsOrdinary(job, offer, file) {
+  const origin = streamOrdinaryRetryOrigins.get(job), metrics = job.streamMetrics;
+  return Boolean(job.streamMode && !job.streamSaved && !job.url && !job.cancelled &&
+    job.status.startsWith('失败') && settledReceiveRecord(job) &&
+    metrics?.localFailure?.stage === 'write' && metrics.cleanupState === 'confirmed' &&
+    metrics.channelBarrierPending === false &&
+    !streamPickerPending && !streamWriterSession && state.code && streamPeer(offer) &&
+    origin?.offer === offer && origin.file === file &&
+    state.offers.get(`${job.peerId}:${job.offerId}`) === offer &&
+    offer.files.includes(file) && file.status === 'failed' &&
+    file.id === job.fileId && file.name === job.name && file.size === job.size);
+}
+function retryStreamAsOrdinary(job, offer, file) {
+  // Recheck on click: the previous render cannot authorize a changed channel or offer.
+  if (!canRetryStreamAsOrdinary(job, offer, file)) { renderRoomFiles(); return; }
+  // Replace only this settled stream record. Do not preserve its partial bytes
+  // or its writer state, and do not release any other verified copy.
+  state.jobs.splice(state.jobs.indexOf(job), 1);
+  file.status = 'pending';
+  acceptFile(offer, file);
 }
 function forgetReceiveRecord(job, message) {
   // No access to the destination filesystem. Only browser-local receive
@@ -4177,7 +4721,8 @@ function renderPeers() {
   if (gates !== renderedReceiveRetryGates) {
     renderedReceiveRetryGates = gates;
     if (state.jobs.some(job => !job.streamMode &&
-        (job.status.startsWith('失败') || job.status === '已取消'))) renderRoomFiles();
+        (job.status.startsWith('失败') || job.status === '已取消')) ||
+        (QA_MODE && [...state.peers.values()].some(peer => peer.streamProbe))) renderRoomFiles();
   }
   const list = $('peer-list');
   list.replaceChildren();
@@ -4224,11 +4769,57 @@ function renderPeers() {
   renderSentFiles();
   qaRender();
 }
+function streamOutcomeSnapshot(s) {
+  const stats = s.done || s.receiver.stats;
+  return {
+    acceptedBytes:stats.accepted,
+    writtenBytes:stats.written,
+    pendingBytes:s.done ? 0 : stats.pendingBytes,
+    peakPendingBytes:stats.peakPending,
+    writeCalls:stats.writeCalls ?? null,
+    maxWriteBytes:stats.maxWriteBytes ?? null,
+    stagingCapacityBytes:stats.stagingCapacityBytes ?? null,
+    stagingOwnedBytes:stats.stagingOwnedBytes ?? null,
+    writerPhase:s.done?.status || s.receiver.phase,
+    saved:s.done?.status === 'saved',
+    localFailure:stats.failure ? {...stats.failure} : null,
+    cleanupState:stats.cleanupState,
+    cleanupFailureCode:stats.cleanupFailureCode,
+    cleanupUncertain:stats.cleanupState === 'unconfirmed',
+    channelBarrierPending:Boolean(s.stopStatus && !s.terminal),
+    ...(s.lastStall ? {lastStall:{...s.lastStall}} : {}),
+    ...(s.lastCleanupWait ? {lastCleanupWait:{...s.lastCleanupWait}} : {}),
+    ...(s.recoveryStage ? {recovery:{
+      stage:s.recoveryStage,checkpointBytes:s.checkpointBytes,
+      // Remote-reported scan progress, not a verified digest.
+      senderReportedScanBytes:s.prefixScannedBytes,
+      prefixExtensionMs:s.prefixExtensionMs,
+      remainingMs:!s.stopStatus && !s.done && s.recoveryUntil !== null ?
+        Math.min(PEER_RECEIVE_RECOVERY_MS+STREAM_PREFIX_EXTRA_MAX_MS,
+          Math.max(0,s.recoveryUntil-Date.now())) : null,
+    }} : {}),
+  };
+}
 // Ordinary diagnostics never echo a sender-supplied error string or file
 // metadata. Use fixed codes to distinguish post-file-end failure stages.
 function receiveFailureCode(job) {
   const status = String(job.status || '');
   if (!status.startsWith('失败')) return null;
+  if (job.streamMode) {
+    if (job.streamMetrics?.cleanupUncertain) return 'stream-cleanup-unconfirmed';
+    if (job.streamMetrics?.localFailure) return job.streamMetrics.localFailure.code;
+    const code = ({
+      '失败：流式传输超时，请重新连接设备':'stream-transfer-timeout',
+      '失败：流式写入超时':'stream-write-timeout',
+      '失败：流式文件启动信息不匹配':'stream-start-invalid',
+      '失败：发送端流式传输失败':'stream-sender-failed',
+      '失败：流式数据块或写入额度无效':'invalid-frame',
+      '失败：流式请求发送失败':'request-failed',
+      '失败：写入确认发送失败':'stream-credit-send-failed',
+      '失败：文件 SHA-256 或大小校验失败':'checksum-or-size',
+    })[status];
+    if (code) return code;
+  }
   if (status.includes('文件大小不匹配')) return 'size-mismatch';
   if (status.includes('文件 SHA-256 校验失败')) return 'checksum-mismatch';
   if (status.includes('发送端缺少有效校验值')) return 'invalid-digest';
@@ -4289,13 +4880,15 @@ function receiveJobOutcome(job) {
     resumedBytes: job.resumedBytes || 0,
     resumeCount: job.resumeCount || 0,
     ...(recovery ? { recovery } : {}),
-    ...(job.streamMode ? {stream:{
-      writtenBytes:job.streamMetrics?.writtenBytes ?? job.streamSession?.receiver.stats.written ?? job.received,
-      peakPendingBytes:job.streamMetrics?.peakPendingBytes ?? job.streamSession?.receiver.stats.peakPending ?? null,
-      saved:job.streamSaved===true,cleanupUncertain:job.streamMetrics?.cleanupUncertain===true,
-    }} : {}),
+    ...(job.streamMode ? {stream:job.streamMetrics || (job.streamSession ?
+      streamOutcomeSnapshot(job.streamSession) : {
+        writtenBytes:job.received, peakPendingBytes:null,
+        saved:job.streamSaved===true, cleanupUncertain:false,
+      })} : {}),
   };
 }
+// Keep a complete six-file recovery run visible without exporting file identities.
+const RECEIVE_DIAGNOSTIC_LIMIT = 6;
 function diagnosticsSnapshot() {
   if (mirroredRoom?.view?.diagnostics) {
     const summary = {...mirroredRoom.view.diagnostics};
@@ -4331,11 +4924,13 @@ function diagnosticsSnapshot() {
     receiveWakeLock: receiveWakeSnapshot(),
     receive: {
       totalJobs: state.jobs.length,
-      recent: state.jobs.slice(-3).map(receiveJobOutcome),
+      omittedJobs: Math.max(0, state.jobs.length - RECEIVE_DIAGNOSTIC_LIMIT),
+      recent: state.jobs.slice(-RECEIVE_DIAGNOSTIC_LIMIT).map(receiveJobOutcome),
     },
     ...(QA_MODE ? { qa: {
       enabled: true, armed: Boolean(qaArmed), countdownPending: qaTimer !== null,
       triggered: qaTriggerAt !== null, lastOutcome: qaLastOutcome,
+      streamOpenFailure:lastStreamOpenFailure,
       // Relative time to the locally received P2P start notification;
       // filename, member ID, room code and address are intentionally omitted.
       receiveWindows: state.jobs.filter(job => job.qaTriggerAt !== undefined).slice(-6).map(job => ({
@@ -4437,6 +5032,8 @@ function diagnosticsSnapshot() {
           notReceiving: peer.transferEvents?.['binary-ignored:not-receiving'] || 0,
         },
         lastEvent: peer.lastTransferEvent || 'none',
+        ...(streamSendSnapshot(peer) ? {streamSend:streamSendSnapshot(peer)} : {}),
+        ...(peer.transferEvents?.['stream-stall-reconnect'] ? {streamStallReconnects:peer.transferEvents['stream-stall-reconnect']} : {}),
         activeReceiveStage: state.active?.peerId !== peer.id ? null
           : state.active.status === '等待发送端' ? 'awaiting-response'
           : state.active.status === '发送端已响应，等待文件启动' ? 'awaiting-file-start'
@@ -4881,7 +5478,7 @@ function renderRoomFiles() {
   const shownJobs = new Set();
   let receiveCount = 0, pendingCount = 0;
 
-  function appendFileRow(container, file, offer, job) {
+  function appendFileRow(container, file, offer, job, groupActions) {
     const row = elem('div', job ? 'file-row job-row' : 'file-row');
     row.append(fileDirectionIcon('down'));
     const info = elem('div', 'item-info');
@@ -4889,6 +5486,7 @@ function renderRoomFiles() {
     const ordinaryFailed = job && !job.streamMode && job.status.startsWith('失败');
     const retryGate = job && !job.streamMode ? receiveRetryGate(state.peers.get(job.peerId)) : null;
     const retryAvailable = retryGate === 'ready' && Boolean(offer && originalRetryFile(job));
+    const streamOrdinaryRetryAvailable = job?.streamMode && offer && canRetryStreamAsOrdinary(job, offer, file);
     if (job) {
       const tone = job.status.startsWith('失败') ? ' failed' : job.streamSaved ? ' saved' : '';
       const showProgress = !job.cancelled && !job.url && !job.streamSaved &&
@@ -4910,6 +5508,9 @@ function renderRoomFiles() {
           'Original file unavailable. Ask the sender to share it again.');
       }
       info.append(elem('span', 'transfer-status' + tone, `${statusText} · ${size}`));
+      if (streamOrdinaryRetryAvailable) {
+        info.append(elem('span', '', uiText('将从头接收，可能占用更多内存。')));
+      }
       if (showProgress) {
         const progress = elem('div', 'progress');
         const percent = job.size ? Math.min(100, job.received / job.size * 100) : 0;
@@ -4939,12 +5540,16 @@ function renderRoomFiles() {
     if (!job && file.status === 'pending') {
       const button = addButton(actions, '接收', () => acceptFile(offer, file));
       button.disabled = mirrorActionsUnavailable() || !state.peers.get(offer.peerId)?.ready;
+      if (!button.disabled) groupActions.ordinary = true;
       if (offer && streamUiPeer(offer) && typeof window.showSaveFilePicker === 'function') {
         const peer = state.peers.get(offer.peerId);
         if (peer.streamReceiveVersion === STREAM_VERSION) {
           const stream = addButton(actions,'接收并保存（测试）',()=>chooseStreamFile(offer,file),'secondary small-button');
           stream.disabled = streamPickerDisabled(offer,file);
-        } else addButton(actions,'检测流式支持',()=>detectStreamCapability(offer),'secondary small-button');
+        } else {
+          addStreamProbeButton(actions, offer, peer);
+          groupActions.probe = true;
+        }
       }
     } else if (job?.streamSaved) {
       // Confirmed save is already described in the row; only record cleanup remains.
@@ -4970,7 +5575,15 @@ function renderRoomFiles() {
           if (peer.streamReceiveVersion === STREAM_VERSION) {
             const button = addButton(actions,'重新选择保存位置',()=>chooseStreamFile(offer,file),'secondary small-button');
             button.disabled = streamPickerDisabled(offer,file);
-          } else addButton(actions,'检测流式支持',()=>detectStreamCapability(offer),'secondary small-button');
+          } else {
+            addStreamProbeButton(actions, offer, peer);
+            groupActions.probe = true;
+          }
+        }
+        if (streamOrdinaryRetryAvailable) {
+          groupActions.ordinary = true;
+          const button = addButton(actions,'改用普通接收',()=>retryStreamAsOrdinary(job,offer,file),'secondary small-button');
+          trackReceiveAction(button, job, 'retry-ordinary');
         }
       } else if (retryAvailable) {
         const button = elem('button', 'secondary small-button', uiText('重试'));
@@ -5013,9 +5626,17 @@ function renderRoomFiles() {
     top.append(elem('strong', '', peer ? peerDisplayName(peer) : uiText('已离线设备')),
       elem('small', '', fileCountText(entries.length)));
     group.append(top);
+    const groupActions = {probe:false, ordinary:false};
     for (const {offer, file, job} of entries) {
-      appendFileRow(group, file, offer, job);
+      appendFileRow(group, file, offer, job, groupActions);
       receiveCount += 1;
+    }
+    if (groupActions.probe && streamProbePhase(peer) === 'unconfirmed') {
+      const hint = elem('div', 'item-info stream-probe-feedback');
+      hint.append(elem('span', '', groupActions.ordinary ?
+        tr('未确认对端支持流式接收，可使用普通接收。', 'Couldn’t confirm streaming support. You can still use Receive.') :
+        tr('未确认对端支持流式接收。', 'Couldn’t confirm streaming support.')));
+      group.append(hint);
     }
     // Retained jobs are not live shares and cannot join Receive all.
     const pending = entries.filter(({offer, file}) => offer && file.status === 'pending');
@@ -5246,6 +5867,7 @@ function leaveRoomLocally() {
   }
   if (!state.code && !ownerRoomChannel) return;
   state.leaving = true;
+  lastStreamOpenFailure = null;
   stopReconnect();
   stopSignalKeepalive();
   signalRecover = null;
@@ -5273,6 +5895,7 @@ function leaveRoomLocally() {
   for (const peer of state.peers.values()) {
     clearTimeout(peer.connectTimer);
     clearTimeout(peer.receiveDrain?.timer);
+    clearStreamProbe(peer);
     peer.pc.close();
   }
   state.peers.clear();

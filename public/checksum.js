@@ -10,6 +10,14 @@ export function createIncrementalSha256() {
   return sha256.create();
 }
 
+// Snapshot the pinned js-sha256 instance without finalizing the running
+// digest. All its own fields are scalar except the private 17-word block.
+// This is constant-size state, not a copy of the retained file prefix.
+export function snapshotSha256Hex(hash) {
+  const copy = Object.assign(sha256.create(), hash, {blocks:hash.blocks.slice()});
+  return copy.hex();
+}
+
 // Cancellation is cooperative: a pending read/native digest may finish,
 // but never begin another read or publish a result for an obsolete job.
 export async function sha256Hex(blobOrBuffer, isCurrent = () => true) {

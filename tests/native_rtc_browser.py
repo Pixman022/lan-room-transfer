@@ -149,15 +149,98 @@ window.__rtcPickerFixture=async()=>{
   const handle=await root.getFileHandle(name,{create:true});
   window.showSaveFilePicker=async()=>handle;
   renderRoomFiles();
-  window.__rtcSaved=async()=>{
+  window.__rtcSaved=async jobName=>{
     const saved=await handle.getFile();
-    const job=state.jobs.find(j=>j.streamSaved);
-    return {bytes:saved.size,
-      digest:Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await saved.arrayBuffer())),
-        n=>n.toString(16).padStart(2,'0')).join(''),
-      saved:!!job?.streamSaved,metrics:job?.streamMetrics||null,url:job?.url||null};
+    const job=state.jobs.find(j=>j.streamSaved && (!jobName || j.name===jobName));
+    // Bounded readback from the actual OPFS file; Python hashlib computes
+    // the expected digest from the independently generated source.
+    const digest=await sha256Hex(saved);
+    return {bytes:saved.size,digest,saved:!!job?.streamSaved,
+      metrics:job?.streamMetrics||null,url:job?.url||null,chunks:job?.chunks.length};
   };
   window.__rtcRemove=()=>root.removeEntry(name);
+};
+
+window.__rtcQuotaPicker=async()=>{
+  const root=await navigator.storage.getDirectory(), name='rtc-quota-prior.bin';
+  const handle=await root.getFileHandle(name,{create:true});
+  const initial=await handle.createWritable();
+  await initial.write(new TextEncoder().encode('prior destination'));
+  await initial.close();
+  let successfulWrites=0, aborted=0;
+  window.showSaveFilePicker=async()=>({createWritable:async options=>{
+    const writable=await handle.createWritable(options);
+    return {async write(bytes){
+      if(successfulWrites)throw new DOMException('fixture quota','QuotaExceededError');
+      await writable.write(bytes);
+      successfulWrites++;
+    }, close:()=>writable.close(),async abort(){await writable.abort();aborted++;}};
+  }});
+  window.__rtcQuotaReport=async(name)=>{
+    const job=state.jobs.find(j=>j.name===name);
+    return {metrics:job?.streamMetrics,streamMode:!!job?.streamMode,
+      status:job?.status,url:job?.url,
+      prior:await (await handle.getFile()).text(),successfulWrites,aborted};
+  };
+  window.__rtcQuotaRemove=()=>root.removeEntry(name);
+  renderRoomFiles();
+};
+window.__rtcPinStream=()=>{
+  const job=state.active, s=job?.streamSession;
+  if(!s?.started) throw Error('stream not started');
+  window.__rtcStreamPin={job,s,peer:s.peer,channel:s.channel,ws:state.ws};
+};
+window.__rtcStreamResumeEvidence=name=>{
+  const p=window.__rtcStreamPin, job=state.jobs.find(j=>j.name===name);
+  const peer=job && state.peers.get(job.peerId);
+  return {sameJob:job===p.job, sameWriter:p.s.done?.status==='saved',
+    newSocket:state.ws!==p.ws,newPeer:peer!==p.peer,newChannel:peer?.channel!==p.channel,
+    verified:!!peer?.ready&&!!peer.verified,native:peer?.channel instanceof RTCDataChannel,
+    resumedBytes:job?.resumedBytes,resumeCount:job?.resumeCount,saved:job?.streamSaved,
+    recovering:job?.recovering,phase:p.s.receiver.phase,
+    senderReportedScanBytes:p.s.prefixScannedBytes,prefixExtensionMs:p.s.prefixExtensionMs,
+    stallRecoveries:job?.stallRecoveryCount,lastStall:job?.streamMetrics?.lastStall||p.s.lastStall};
+};
+// Drop exactly one ordered stream-end in the fault fixture. Leave all
+// application peer verification, timers, payload frames and storage real.
+window.__rtcDropOneStreamEnd=()=>{
+  const peer=[...state.peers.values()][0], channel=peer?.channel;
+  if(!peer?.ready||!peer.verified||!(channel instanceof RTCDataChannel)) throw Error('no verified native channel');
+  const send=channel.send.bind(channel);
+  window.__rtcDroppedStreamEnd=0;
+  channel.send=data=>{
+    if(typeof data==='string'&&JSON.parse(data).kind==='stream-end'&&!window.__rtcDroppedStreamEnd){
+      window.__rtcDroppedStreamEnd=1;
+      return;
+    }
+    return send(data);
+  };
+};
+window.__rtcSeedDestination=async()=>{
+  const root=await navigator.storage.getDirectory();
+  const handle=await root.getFileHandle('rtc-app-fixture.bin',{create:true});
+  const w=await handle.createWritable();
+  await w.write('prior committed contents');
+  await w.close();
+};
+window.__rtcWatchStreamSource=name=>{
+  const file=[...state.outbound.values()].flatMap(files=>[...files.values()])
+    .find(f=>f.name===name);
+  const peer=[...state.peers.values()][0], channel=peer.channel;
+  if (!file || !peer.ready || !peer.verified) throw Error('stream probe needs verified peer and source');
+  const slice=file.slice.bind(file);
+  const before=peer.transferEvents?.['stream-credit:received']||0;
+  let reads=0,bytes=0,maxRead=0;
+  file.slice=(start,end)=>{
+    const part=slice(start,end);
+    reads++;bytes+=part.size;maxRead=Math.max(maxRead,part.size);
+    return part;
+  };
+  window.__rtcStreamSourceResult=()=>{
+    file.slice=slice;
+    return {reads,bytes,maxRead,credits:(peer.transferEvents?.['stream-credit:received']||0)-before,
+      sameChannel:state.peers.get(peer.id)===peer && peer.channel===channel && peer.ready && peer.verified};
+  };
 };
 """
 
@@ -249,6 +332,23 @@ window.__rtcReleaseSource=()=>{
   release();
 };
 window.__rtcCloseSignal=()=>state.ws.close();
+window.__rtcBatchReport=()=>diagnosticsSnapshot().receive;
+window.__rtcTransferReport=()=>diagnosticsSnapshot();
+window.__rtcDrainSnapshot=()=>diagnosticsSnapshot().peers[0].transfer;
+window.__rtcClosedTransfers=()=>diagnosticsSnapshot().closedTransferHistory;
+window.__rtcObserveBatch=names=>{
+  const original=startSendingFile, requests=[];
+  startSendingFile=(peer, request)=>{
+    const file=state.outbound.get(request.offerId)?.get(request.fileId);
+    const index=names.indexOf(file?.name);
+    if(index>=0) requests.push([index+1,request.offset ?? 0]);
+    return original(peer,request);
+  };
+  window.__rtcEndBatch=()=>{
+    startSendingFile=original;
+    return requests;
+  };
+};
 window.__rtcStallWaiting=()=>{
   const peer=pinned?.peer,job=pinned?.job;
   return !!job?.recovering && job.stallRecoveryCount===1 &&
@@ -629,7 +729,70 @@ def signal_close_attempt(a, b):
           json.dumps(evidence, ensure_ascii=False))
     print("PASS: five-file Receive All queue survived actual socket closure with five verified downloads",
           json.dumps(queue_result, ensure_ascii=False))
-    return "passed"
+
+
+def interrupted_batch_attempt(a, b):
+    # R10 + R11 on loopback. The first interruption emulates browser offline
+    # and closes the signaling socket. The second catches file 2 in flight
+    # with file 1 already verified and files 3–6 still waiting.
+    prefix = 256 * 1024
+    fixtures = [(f"double-break-{i}.bin", bytes([i]) * size) for i, size in
+                enumerate([3*prefix+1, 2*prefix+17, 8193, 32768, 1, 0], start=1)]
+    names = [name for name, _ in fixtures]
+    a.evaluate("names => window.__rtcObserveBatch(names)", names)
+    _, pinned = stage_gated_receive(a, b, *fixtures[0], fixtures[1:])
+    a.evaluate("name => window.__rtcGateSource(name)", names[1])
+    for index in (0, 1):
+        if index:
+            a.wait_for_function("() => window.__rtcSourceHeld()", timeout=45000)
+            b.wait_for_function("""() => {
+              const e=window.__rtcReceiveEvidence();
+              return e.receiving && e.received===256*1024 && e.native && e.verified;
+            }""", timeout=8000)
+            pinned = b.evaluate("window.__rtcPinReceive()")
+        queue = b.evaluate("names => window.__rtcQueueEvidence(names)", names)
+        assert queue["verified"] == index and queue["remaining"] == 5-index, queue
+        assert pinned["received"] == prefix and queue["active"], (pinned, queue)
+        try:
+            if index == 0:
+                b.context.set_offline(True)
+                offline = time.monotonic()
+            b.evaluate("window.__rtcCloseSignal()")
+            b.wait_for_function("count => window.__rtcReceiveEvidence().disconnects > count",
+                                arg=pinned["disconnects"], timeout=8000)
+            if index == 0:
+                time.sleep(max(0, offline + 10 - time.monotonic()))
+                assert not b.evaluate("window.__rtcEvidence().signal")
+        finally:
+            try:
+                a.evaluate("window.__rtcReleaseSource()")
+            finally:
+                if index == 0:
+                    b.context.set_offline(False)
+        b.wait_for_function("name => window.__rtcResumeEvidence(name).saved",
+                            arg=names[index], timeout=45000)
+        resume = b.evaluate("name => window.__rtcResumeEvidence(name)", names[index])
+        assert all(resume[k] for k in ("sameJob","newSocket","newPeer","native","verified")), resume
+        assert resume["resumedBytes"] == prefix and resume["resumeCount"] == 1, resume
+
+    for name, data in fixtures:
+        row = b.locator("#incoming-requests .file-row").filter(has_text=name)
+        verify_ordinary_download(b, row, name, data)
+    requests = a.evaluate("window.__rtcEndBatch()")
+    assert requests == [[1,0],[1,prefix],[2,0],[2,prefix],[3,0],[4,0],[5,0],[6,0]], requests
+    report = b.evaluate("window.__rtcBatchReport()")
+    records = report["recent"]
+    assert len(records) == 6 and report["omittedJobs"] == report["totalJobs"] - 6, report
+    assert all(r["phase"] == "verified" and r["saveReady"] and r["receivedAllBytes"]
+               and r["failure"] is None for r in records), records
+    for key in ("connectionRestarts", "resumeCount"):
+        assert [r[key] for r in records] == [1,1,0,0,0,0], records
+    assert [r["resumedBytes"] for r in records] == [prefix,prefix,0,0,0,0], records
+    final = b.evaluate("names => window.__rtcQueueEvidence(names)", names)
+    assert final["total"] == final["unique"] == final["verified"] == 6, final
+    assert final["remaining"] == 0 and not final["active"], final
+    print("BATCH_R10_R11", json.dumps({"scope":"same-host-native-chromium",
+          "requests":requests, "downloadsByteAndSha256Verified":6}), flush=True)
 
 
 def receive_stall_attempt(a, b):
@@ -657,6 +820,47 @@ def receive_stall_attempt(a, b):
         verify_ordinary_download(b, queued, filename, data)
     print("PASS: ordinary idle watchdog drained a still-connected native RTC send, resumed verified prefix and preserved queued file",
           json.dumps(evidence, ensure_ascii=False), flush=True)
+
+
+def unanswered_drain_attempt(a, b):
+    # Keep a real source read outstanding through all three drain requests.
+    # The old sender cannot ACK until the read returns. No peer, path check,
+    # timer, ACK or channel is replaced by the test.
+    offset = 9 * 1024 * 1024 + 256 * 1024
+    fixtures = [("drain-first.bin", bytes(range(253)) * 41000 + b"!")]
+    fixtures += [(f"drain-next-{i}.bin", bytes([i]) * size)
+                 for i, size in enumerate([65537, 8193, 32768, 1, 0], start=1)]
+    names = [name for name, _ in fixtures]
+    a.evaluate("names => window.__rtcObserveBatch(names)", names)
+    _, pinned = stage_gated_receive(a, b, *fixtures[0], fixtures[1:], offset=offset)
+    before = b.evaluate("window.__rtcDrainSnapshot()")
+    try:
+        a.wait_for_function("() => window.__rtcOldSendCancelled()", timeout=45000)
+        b.wait_for_function("() => window.__rtcClosedTransfers().some(t=>t.drainReconnects)",
+                            timeout=35000)
+        history = b.evaluate("window.__rtcClosedTransfers()")
+        closed = next(t for t in reversed(history) if t.get("drainReconnects"))
+        assert closed["drainRequestsSent"] - before["drainRequestsSent"] == 3, closed
+        assert closed.get("drainAcksReceived", 0) == before["drainAcksReceived"], closed
+        assert closed["requestsSent"] == before["requestsSent"], closed
+    finally:
+        a.evaluate("window.__rtcReleaseSource()")
+    for name, data in fixtures:
+        row = b.locator("#incoming-requests .file-row").filter(has_text=name)
+        verify_ordinary_download(b, row, name, data)
+    evidence = b.evaluate("name => window.__rtcStallResult(name)", names[0])
+    assert all(evidence[k] for k in ("sameJob","sameSocket","verified","native","saved")), evidence
+    assert not evidence["samePeer"] and not evidence["sameChannel"], evidence
+    assert evidence["disconnects"] == pinned["disconnects"], evidence
+    assert evidence["resumedBytes"] == offset and evidence["resumeCount"] == 1, evidence
+    assert evidence["stallRecoveries"] == 1 and evidence["lastStallOrigin"] == "receiver", evidence
+    requests = a.evaluate("window.__rtcEndBatch()")
+    assert requests == [[1,0],[1,offset],[2,0],[3,0],[4,0],[5,0],[6,0]], requests
+    records = b.evaluate("window.__rtcBatchReport().recent")
+    assert [r["connectionRestarts"] for r in records] == [1,0,0,0,0,0], records
+    assert all(r["phase"] == "verified" and r["saveReady"] for r in records), records
+    print("DRAIN_REPLACEMENT_BATCH", json.dumps({"requests": requests, "verified": 6,
+          "drainRequests": 3, "acks": 0, **evidence}), flush=True)
 
 
 def midpath_recovery_attempt(a, b):
@@ -896,8 +1100,263 @@ def ordinary_buffer_benchmark(a, b):
     # Restore the production limits after the test.
     a.evaluate("window.__rtcBenchConfigure([512,384]); window.__rtcBenchResult()")
 
-def app_attempt(browser, *, midpath=None):
-    contexts = [browser.new_context(accept_downloads=True) for _ in range(2)]
+
+def stream_quota_ordinary_attempt(a, b):
+    name, other_name = "quota-ordinary.bin", "unrelated-copy.txt"
+    payload, other = b"S"*(1024*1024+18)+b"{", b"unrelated retained download"
+    a.locator("#send-files").set_input_files([
+        {"name":name,"mimeType":"application/octet-stream","buffer":payload},
+        {"name":other_name,"mimeType":"text/plain","buffer":other},
+    ])
+    incoming=b.locator("#incoming-requests .file-row")
+    row=incoming.filter(has=b.get_by_text(name,exact=True))
+    other_row=incoming.filter(has=b.get_by_text(other_name,exact=True))
+    button=other_row.get_by_role("button",name="接收",exact=True)
+    button.click(timeout=15000)
+    other_link=other_row.locator("a.download-link")
+    other_link.wait_for(timeout=15000)
+    prior_url=other_link.get_attribute("href")
+    b.evaluate("window.__rtcQuotaPicker()")
+    try:
+        row.get_by_role("button",name="检测流式支持",exact=True).click(timeout=15000)
+        row.get_by_role("button",name="接收并保存（测试）",exact=True).click(timeout=15000)
+        retry=row.get_by_role("button",name="改用普通接收",exact=True)
+        retry.wait_for(timeout=30000)
+        failed=b.evaluate("name=>window.__rtcQuotaReport(name)",name)
+        assert failed["prior"]=="prior destination" and failed["successfulWrites"]==1 and failed["aborted"]==1,failed
+        metrics=failed["metrics"]
+        assert metrics["localFailure"]=={"stage":"write","code":"storage-quota"} and metrics["writtenBytes"]>0,failed
+        assert metrics["cleanupState"]=="confirmed" and not metrics["channelBarrierPending"] and not failed["url"],failed
+        assert other_link.get_attribute("href")==prior_url
+        b.set_viewport_size({"width":390,"height":844})
+        # Mobile opens on Share; activate the actual Receive tab after resizing.
+        b.locator("#receive-tab").click(timeout=10000)
+        assert b.locator("#receive-tab").get_attribute("aria-selected")=="true"
+        zh_hint=row.get_by_text("将从头接收，可能占用更多内存。",exact=True)
+        zh_hint.wait_for(state="visible",timeout=10000)
+        b.locator("#room-language").click(timeout=10000)
+        en_hint=row.get_by_text("Starts from the beginning and may use more memory.",exact=True)
+        en_hint.wait_for(state="visible",timeout=10000)
+        row.get_by_role("button",name="Use ordinary Receive instead",exact=True).wait_for(state="visible",timeout=10000)
+        assert row.evaluate("node=>node.scrollWidth <= node.clientWidth + 2"), "390 px row overflows in English"
+        b.locator("#room-language").click(timeout=10000)
+        zh_hint.wait_for(state="visible",timeout=10000)
+        assert row.evaluate("node=>node.scrollWidth <= node.clientWidth + 2"), "390 px row overflows in Chinese"
+        retry.click(timeout=15000)
+        row.locator("a.download-link").wait_for(timeout=30000)
+        result=b.evaluate("name=>window.__rtcQuotaReport(name)",name)
+        assert not result["streamMode"] and result["prior"]=="prior destination"
+        assert other_link.get_attribute("href")==prior_url
+        verify_ordinary_download(b,row,name,payload)
+        verify_ordinary_download(b,other_row,other_name,other)
+        print("STREAM_QUOTA_ORDINARY_NATIVE",json.dumps({"writtenBeforeFailure":metrics["writtenBytes"],
+              "cleanupConfirmed":True,"priorDestinationPreserved":True,"unrelatedDownloadPreserved":True,
+              "ordinaryBytes":len(payload),"ordinarySha256":hashlib.sha256(payload).hexdigest()}),flush=True)
+        return "passed"
+    finally:
+        b.evaluate("window.__rtcQuotaRemove()")
+
+def stream_resume_attempt(a, b):
+    # Use native RTC, actual signaling reconnect and one authorized OPFS
+    # transaction. No prefix reread or Blob retention on the receiver.
+    name = "native-stream-resume.bin"
+    offset = 64 * 1024 * 1024
+    block = bytes(range(256)) * 4096
+    expected = hashlib.sha256()
+    with tempfile.TemporaryDirectory(prefix="samewave-native-resume-") as directory:
+        fixture = Path(directory) / name
+        with fixture.open("wb") as output:
+            for i in range(67):
+                piece = bytes([i]) + block[1:]
+                output.write(piece)
+                expected.update(piece)
+            tail = b"stream-tail-fixture"
+            output.write(tail)
+            expected.update(tail)
+        size = fixture.stat().st_size
+        a.locator("#send-files").set_input_files(str(fixture))
+        a.locator("#sent-files").get_by_text(name, exact=True).wait_for(timeout=8000)
+        a.evaluate("([name,offset])=>window.__rtcGateSource(name,offset)", [name,offset])
+        b.evaluate("window.__rtcPickerFixture()")
+        b.evaluate("window.__rtcSeedDestination()")
+        row = b.locator("#incoming-requests .file-row").filter(has_text=name)
+        row.wait_for(timeout=15000)
+        detect = row.get_by_role("button", name="检测流式支持", exact=True)
+        if detect.count(): detect.click(timeout=8000)
+        row.get_by_role("button", name="接收并保存（测试）", exact=True).click()
+        a.wait_for_function("() => window.__rtcSourceHeld()", timeout=60000)
+        b.wait_for_function("offset => window.__rtcReceiveEvidence().received===offset",arg=offset,timeout=60000)
+        b.evaluate("window.__rtcPinStream()")
+        original = b.evaluate("name=>window.__rtcSaved(name)",name)
+        assert original["digest"]==hashlib.sha256(b"prior committed contents").hexdigest(),original
+        try:
+            b.evaluate("window.__rtcCloseSignal()")
+            b.wait_for_function("""name => {
+              const e=window.__rtcStreamResumeEvidence(name);
+              return e.recovering && e.phase==='paused';
+            }""",arg=name,timeout=8000)
+        finally:
+            a.evaluate("window.__rtcReleaseSource()")
+        row.locator(".transfer-status.saved").filter(has_text="已保存").wait_for(timeout=100000)
+        result = b.evaluate("name=>window.__rtcSaved(name)",name)
+        evidence = b.evaluate("name=>window.__rtcStreamResumeEvidence(name)",name)
+        assert all(evidence[k] for k in ("sameJob","sameWriter","newSocket","newPeer","newChannel","verified","native","saved")),evidence
+        assert evidence["resumedBytes"]==offset and evidence["resumeCount"]==1,evidence
+        assert result["bytes"]==size and result["digest"]==expected.hexdigest(),result
+        assert 16*1024*1024 <= evidence["senderReportedScanBytes"] < offset,evidence
+        assert result["metrics"]["peakPendingBytes"]<=512*1024 and result["chunks"]==0 and result["url"] is None,result
+        b.evaluate("window.__rtcRemove()")
+        print("STREAM_RESUME_NATIVE",json.dumps({"evidence":evidence,"result":result}),flush=True)
+        return "passed"
+
+
+def stream_end_stall_attempt(a, b):
+    # Suppress only the old end marker after actual data transfer. Do not
+    # fabricate the idle timer, writer state, source bytes or path approval.
+    transport = b.evaluate("window.__rtcEvidence().peers[0]")
+    if transport["attempt"] >= 4:
+        print("STREAM_STALL_RTC_BLOCKED", "initial verified link exhausted ICE retry budget", flush=True)
+        return "blocked"
+    name = "native-stream-missing-end.bin"
+    offset = 4 * 1024 * 1024
+    payload = bytes(range(251)) * 21000 + b"!"
+    a.locator("#send-files").set_input_files(
+        [{"name":name,"mimeType":"application/octet-stream","buffer":payload}])
+    a.locator("#sent-files").get_by_text(name, exact=True).wait_for(timeout=8000)
+    a.evaluate("([name,offset])=>window.__rtcGateSource(name,offset)", [name,offset])
+    a.evaluate("window.__rtcDropOneStreamEnd()")
+    b.evaluate("window.__rtcPickerFixture()")
+    b.evaluate("window.__rtcSeedDestination()")
+    row = b.locator("#incoming-requests .file-row").filter(has_text=name)
+    row.wait_for(timeout=15000)
+    detect = row.get_by_role("button", name="检测流式支持", exact=True)
+    if detect.count(): detect.click(timeout=8000)
+    row.get_by_role("button", name="接收并保存（测试）", exact=True).click()
+    a.wait_for_function("() => window.__rtcSourceHeld()",timeout=30000)
+    b.wait_for_function("offset=>window.__rtcReceiveEvidence().received===offset",arg=offset,timeout=30000)
+    b.evaluate("window.__rtcPinStream()")
+    a.evaluate("window.__rtcReleaseSource()")
+    a.wait_for_function("() => window.__rtcDroppedStreamEnd===1",timeout=15000)
+    b.wait_for_function("size=>window.__rtcReceiveEvidence().received===size",arg=len(payload),timeout=15000)
+    original = b.evaluate("name=>window.__rtcSaved(name)",name)
+    assert original["digest"]==hashlib.sha256(b"prior committed contents").hexdigest(),original
+    try:
+        row.locator(".transfer-status.saved, .transfer-status.failed").wait_for(timeout=125000)
+        assert row.locator(".transfer-status.saved").count()==1,row.inner_text()
+        result = b.evaluate("name=>window.__rtcSaved(name)",name)
+        e = b.evaluate("name=>window.__rtcStreamResumeEvidence(name)",name)
+        assert all(e[k] for k in ("sameJob","sameWriter","newPeer","newChannel","verified","native","saved")),e
+        assert not e["newSocket"] and e["resumedBytes"]==len(payload) and e["resumeCount"]==1,e
+        assert e["stallRecoveries"]==1 and e["lastStall"]["kind"]=="awaiting-end",e
+        assert e["lastStall"]["pendingBytes"]==0,e
+        assert result["bytes"]==len(payload) and result["digest"]==hashlib.sha256(payload).hexdigest(),result
+        assert result["metrics"]["peakPendingBytes"]<=512*1024 and result["chunks"]==0 and result["url"] is None,result
+        print("STREAM_STALL_NATIVE",json.dumps({"evidence":e,"result":result}),flush=True)
+        return "passed"
+    except Exception:
+        for label,page in (("sender",a),("receiver",b)):
+            print("STREAM_STALL_NATIVE_FAILURE",label,json.dumps(page.evaluate("window.__rtcTransferReport()")),flush=True)
+        raise
+    finally:
+        b.evaluate("window.__rtcRemove()")
+
+
+def requested_large_stream_sizes():
+    sizes = [int(x) for x in os.getenv("SAMEWAVE_NATIVE_STREAM_MIB", "100,500,1024").split(",")]
+    assert all(size in (100, 500, 1024, 2048, 4096) for size in sizes), sizes
+    return sizes
+
+
+def log_large_stream_storage(page, size_mib, stage):
+    try:
+        estimate = page.evaluate("() => navigator.storage.estimate()")
+        print("LARGE_NATIVE_STREAM_STORAGE", size_mib, stage,
+              json.dumps({"quota":estimate.get("quota"),"usage":estimate.get("usage")}), flush=True)
+    except Exception:
+        print("LARGE_NATIVE_STREAM_STORAGE_UNAVAILABLE", size_mib, stage, flush=True)
+
+
+def large_stream_attempt(a, b, *, sizes):
+    # Real application sender, native verified RTC and transactional OPFS.
+    # The OS picker is replaced only by an authorized temporary OPFS handle.
+    # Generate and verify large files in bounded chunks; never materialize a
+    # whole 1 GiB file in the Playwright or readback process.
+    block = bytes(range(256)) * 4096
+    with tempfile.TemporaryDirectory(prefix="samewave-stream-native-") as directory:
+        for sequence, size_mib in enumerate(sizes):
+            size = size_mib * len(block) + 19
+            name = f"native-stream-{size_mib}MiB-{sequence+1}.bin"
+            fixture = Path(directory) / name
+            expected = hashlib.sha256()
+            with fixture.open("wb") as source:
+                for i in range(size_mib):
+                    # Distinguish block offsets and the final partial frame.
+                    piece = bytes([(i+sequence) % 251]) + block[1:]
+                    source.write(piece)
+                    expected.update(piece)
+                tail = b"stream-tail-fixture"
+                assert len(tail) == 19
+                source.write(tail)
+                expected.update(tail)
+            a.locator("#send-files").set_input_files(str(fixture))
+            b.evaluate("window.__rtcPickerFixture()")
+            row = b.locator("#incoming-requests .file-row").filter(has_text=name)
+            row.wait_for(timeout=15000)
+            detect = row.get_by_role("button", name="检测流式支持", exact=True)
+            if detect.count():
+                detect.click(timeout=15000)
+            a.evaluate("name=>window.__rtcWatchStreamSource(name)", name)
+            receive = row.get_by_role("button", name="接收并保存（测试）", exact=True)
+            receive.wait_for(timeout=15000)
+            log_large_stream_storage(b, size_mib, "before")
+            started = time.monotonic()
+            try:
+                receive.click(timeout=15000)
+                row.locator(".transfer-status.saved, .transfer-status.failed").wait_for(
+                    timeout=240000 * max(1, (size_mib+1023)//1024))
+                assert row.locator(".transfer-status.saved").count()==1,row.inner_text()
+                elapsed = time.monotonic() - started
+                counters = a.evaluate("window.__rtcStreamSourceResult()")
+                saved = b.evaluate("name=>window.__rtcSaved(name)", name)
+                assert saved["saved"] and saved["bytes"] == size and saved["digest"] == expected.hexdigest(), saved
+                assert saved["url"] is None and saved["chunks"] == 0, saved
+                assert saved["metrics"]["peakPendingBytes"] <= 512 * 1024, saved
+                frames = (size + 16383) // 16384
+                metrics = saved["metrics"]
+                assert metrics["stagingCapacityBytes"] == 512 * 1024 and metrics["stagingOwnedBytes"] == 0, saved
+                assert 0 < metrics["maxWriteBytes"] <= 128 * 1024, saved
+                assert 0 < metrics["writeCalls"] <= frames, saved
+                assert counters["sameChannel"] and counters["bytes"] == size, counters
+                assert 0 < counters["maxRead"] <= 256 * 1024 and counters["reads"] < frames, counters
+                assert 0 < counters["credits"] <= (frames + 3) // 4 + int(elapsed * 4) + 2, counters
+                print("LARGE_NATIVE_STREAM", json.dumps({
+                    "sizeMiB": size_mib, "sourceBytes": size, "elapsedMs": round(elapsed * 1000),
+                    "MiBps": round(size / 1048576 / elapsed, 3), "frames": frames,
+                    "peakPending": metrics["peakPendingBytes"], "sequence": sequence+1,
+                    "writeCalls": metrics["writeCalls"], "maxWriteBytes": metrics["maxWriteBytes"],
+                    "stagingOwnedBytes": metrics["stagingOwnedBytes"],
+                    "readback": True, **counters,
+                }), flush=True)
+                log_large_stream_storage(b, size_mib, "after")
+            except Exception:
+                log_large_stream_storage(b, size_mib, "failure")
+                for label, page in (("sender", a), ("receiver", b)):
+                    try:
+                        print("LARGE_NATIVE_STREAM_FAILURE", size_mib, label,
+                              json.dumps(page.evaluate("window.__rtcTransferReport()")), flush=True)
+                    except Exception as diagnostic_error:
+                        print("LARGE_NATIVE_STREAM_DIAGNOSTICS_UNAVAILABLE", label,
+                              type(diagnostic_error).__name__, flush=True)
+                raise
+            finally:
+                b.evaluate("window.__rtcRemove()")
+                fixture.unlink()
+    return "passed"
+
+
+def app_attempt(browser, *, midpath=None, receiver_context=None):
+    contexts = [browser.new_context(accept_downloads=True),
+                receiver_context or browser.new_context(accept_downloads=True)]
     pages = []
     errors = []
     try:
@@ -973,16 +1432,44 @@ def app_attempt(browser, *, midpath=None):
         with b.expect_download(timeout=30000) as info:
             link.click(timeout=30000)
         assert Path(info.value.path()).read_bytes() == b"native normal"
+        stream_resume_attempt(a, b)
         heartbeat_fault_attempt(a, b)
         signal_close_attempt(a, b)
+        interrupted_batch_attempt(a, b)
         receive_stall_attempt(a, b)
+        unanswered_drain_attempt(a, b)
         ordinary_buffer_benchmark(a, b)
         assert not errors, errors
         print("PASS: actual app signalling, verified native RTC, streamed OPFS commit and normal download", json.dumps(result))
         return "passed"
     finally:
         for context in contexts:
-            context.close()
+            if context is not receiver_context:
+                context.close()
+
+
+def isolated_large_stream_attempts(playwright, browser, binary):
+    # A Playwright new_context() is off-the-record; its OPFS quota can be
+    # much smaller or fluctuate with runner resources. Use a fresh, normal,
+    # disposable receiver profile per size, not the user's actual profile
+    # and not an artificially increased quota. Keep earlier ordinary
+    # receive Blobs, previous offers and storage files out of this test.
+    repeat = int(os.getenv("SAMEWAVE_LARGE_STREAM_REPEAT", "1"))
+    assert 1 <= repeat <= 4, repeat
+    for size_mib in requested_large_stream_sizes():
+        with tempfile.TemporaryDirectory(prefix="samewave-normal-profile-") as profile:
+            receiver_context = playwright.chromium.launch_persistent_context(
+                profile, headless=True, accept_downloads=True,
+                **({"executable_path":binary} if binary else {}))
+            try:
+                result = app_attempt(browser,
+                    midpath=lambda a,b:large_stream_attempt(a,b,sizes=[size_mib]*repeat),
+                    receiver_context=receiver_context)
+                print("LARGE_NATIVE_STREAM_RTC_RESULT",size_mib,result,flush=True)
+                if os.getenv("SAMEWAVE_REQUIRE_LARGE_STREAM_PASS"):
+                    assert result == "passed", "Large-stream acceptance blocked; no verified native transfer"
+            finally:
+                receiver_context.close()
 
 
 with sync_playwright() as p:
@@ -993,6 +1480,24 @@ with sync_playwright() as p:
         print("ORDINARY_SEGMENTED_RESUME_RTC_RESULT", result, flush=True)
         browser.close()
         assert result == "passed", "no strictly verified native ordinary resume observed"
+        raise SystemExit(0)
+    if os.getenv("SAMEWAVE_LARGE_STREAM_ONLY"):
+        isolated_large_stream_attempts(p,browser,binary)
+        browser.close()
+        raise SystemExit(0)
+    if os.getenv("SAMEWAVE_STREAM_QUOTA_FALLBACK_ONLY"):
+        result=app_attempt(browser, midpath=stream_quota_ordinary_attempt)
+        print("STREAM_QUOTA_ORDINARY_RTC_RESULT",result,flush=True)
+        browser.close()
+        assert result=="passed", "quota fallback native acceptance did not run on a verified channel"
+        raise SystemExit(0)
+    if os.getenv("SAMEWAVE_STREAM_STALL_ONLY"):
+        print("STREAM_STALL_RTC_RESULT", app_attempt(browser, midpath=stream_end_stall_attempt), flush=True)
+        browser.close()
+        raise SystemExit(0)
+    if os.getenv("SAMEWAVE_STREAM_RESUME_ONLY"):
+        print("STREAM_RESUME_RTC_RESULT", app_attempt(browser, midpath=stream_resume_attempt), flush=True)
+        browser.close()
         raise SystemExit(0)
     if os.getenv("SAMEWAVE_MIDPATH_BIDIRECTIONAL_ONLY"):
         print("MIDPATH_BIDIRECTIONAL_RTC_RESULT", app_attempt(browser, midpath=midpath_bidirectional_attempt), flush=True)
@@ -1019,5 +1524,7 @@ with sync_playwright() as p:
     print("MIDPATH_BOUNDARY_RTC_RESULT", app_attempt(browser, midpath=midpath_boundary_attempt), flush=True)
     print("MIDPATH_BIDIRECTIONAL_RTC_RESULT", app_attempt(browser, midpath=midpath_bidirectional_attempt), flush=True)
     print("MIDPATH_RTC_RESULT", app_attempt(browser, midpath=midpath_recovery_attempt), flush=True)
+    print("STREAM_STALL_RTC_RESULT", app_attempt(browser, midpath=stream_end_stall_attempt), flush=True)
     print("APP_RTC_RESULT", app_attempt(browser))
+    isolated_large_stream_attempts(p,browser,binary)
     browser.close()

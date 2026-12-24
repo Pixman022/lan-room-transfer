@@ -28,7 +28,10 @@ test('wire frames bind a valid connection attempt and reject wrong magic/attempt
   const raw=Uint8Array.from([1,2,3,4]).buffer;
   const frame=encodeStreamFrame(Number.MAX_SAFE_INTEGER,raw);
   assert.equal(frame.byteLength,H+4);
-  assert.deepEqual(new Uint8Array(decodeStreamFrame(frame,Number.MAX_SAFE_INTEGER)),new Uint8Array(raw));
+  const payload=decodeStreamFrame(frame,Number.MAX_SAFE_INTEGER);
+  assert.equal(payload.buffer,frame,'decode borrows the validated frame without copying');
+  assert.equal(payload.byteOffset,H);
+  assert.deepEqual(payload,new Uint8Array(raw));
   assert.equal(decodeStreamFrame(frame,1),null);
   assert.equal(decodeStreamFrame(new ArrayBuffer(H),1),null);
   assert.equal(decodeStreamFrame(new ArrayBuffer(H+C+1),1),null);
@@ -42,4 +45,14 @@ test('wire frames bind a valid connection attempt and reject wrong magic/attempt
   assert.equal(sameStreamAttempt({...scope,version:STREAM_VERSION},scope),true);
   for(const extra of [{version:2},{attempt:2},{offerId:'c'},{fileId:'d'}])
     assert.equal(sameStreamAttempt({...scope,version:STREAM_VERSION,...extra},scope),false);
+});
+
+test('resume send window starts at acknowledged offset and rejects invalid checkpoints',()=>{
+  const r=createStreamSendWindow(600000,16384);
+  assert.equal(r.sent,16384);assert.equal(r.written,16384);
+  assert.equal(r.acknowledge(16384),false);
+  r.recordSent(16384);
+  assert.equal(r.acknowledge(32768),true);
+  assert.equal(createStreamSendWindow(19,19).credit,0);
+  for (const offset of [-1,1,1.5,600001,NaN]) assert.throws(()=>createStreamSendWindow(600000,offset));
 });

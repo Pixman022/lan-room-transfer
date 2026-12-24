@@ -1,0 +1,87 @@
+name: Samewave integrated stream acceptance
+on:
+  push:
+    branches: [qa/samewave-stream-integrated-release-base]
+permissions:
+  contents: read
+jobs:
+  mixed-versions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: |
+          python -m pip install -r requirements.txt 'playwright>=1.55,<2'
+          python -m playwright install --with-deps chromium
+      - name: Require ordinary defaults, unanswered manual probe, older QA base stream and three wire-level passes
+        shell: bash
+        run: |
+          export PYTHONDONTWRITEBYTECODE=1
+          root="$(mktemp -d)"
+          trap 'git worktree remove --force "$root/formal" 2>/dev/null || true; rmdir "$root" 2>/dev/null || true' EXIT
+          git worktree add --detach "$root/formal" 87e3691775e51048bfca2bcc683503fb595f7f80
+          python -u tests/mixed_version_rtc_browser.py "$GITHUB_SHA" "$root/formal" .
+  native-regressions:
+    runs-on: ubuntu-latest
+    name: Native ${{ matrix.case }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - case: ordinary-segmented-resume
+            flag: SAMEWAVE_ORDINARY_SEGMENTED_RESUME_ONLY
+            result: ORDINARY_SEGMENTED_RESUME_RTC_RESULT passed
+          - case: stream-nonzero-resume
+            flag: SAMEWAVE_STREAM_RESUME_ONLY
+            result: STREAM_RESUME_RTC_RESULT passed
+          - case: stream-quota-explicit-ordinary-retry
+            flag: SAMEWAVE_STREAM_QUOTA_FALLBACK_ONLY
+            result: STREAM_QUOTA_ORDINARY_RTC_RESULT passed
+          - case: stream-100-MiB
+            flag: SAMEWAVE_LARGE_STREAM_ONLY
+            size: '100'
+            result: LARGE_NATIVE_STREAM_RTC_RESULT 100 passed
+          - case: stream-500-MiB
+            flag: SAMEWAVE_LARGE_STREAM_ONLY
+            size: '500'
+            result: LARGE_NATIVE_STREAM_RTC_RESULT 500 passed
+          - case: stream-1024-MiB
+            flag: SAMEWAVE_LARGE_STREAM_ONLY
+            size: '1024'
+            result: LARGE_NATIVE_STREAM_RTC_RESULT 1024 passed
+    env:
+      NATIVE_CASE_FLAG: ${{ matrix.flag }}
+      EXPECTED_RESULT: ${{ matrix.result }}
+      SAMEWAVE_NATIVE_STREAM_MIB: ${{ matrix.size || '100' }}
+      SAMEWAVE_REQUIRE_LARGE_STREAM_PASS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: |
+          python -m pip install -r requirements.txt 'playwright>=1.55,<2'
+          python -m playwright install --with-deps chromium
+      - name: Require actual verified native save or OPFS readback; do not count a blocked attempt
+        shell: bash
+        run: |
+          set -o pipefail
+          python server.py > "$RUNNER_TEMP/samewave-server.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:8765/health >/dev/null; then break; fi
+            sleep .3
+          done
+          curl -fsS http://127.0.0.1:8765/health >/dev/null
+          env "$NATIVE_CASE_FLAG=1" python -u tests/native_rtc_browser.py | tee "$RUNNER_TEMP/samewave-native.log"
+          grep -Fx "$EXPECTED_RESULT" "$RUNNER_TEMP/samewave-native.log"

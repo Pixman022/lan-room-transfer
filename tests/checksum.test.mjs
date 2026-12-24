@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { sha256Hex, isSha256Hex, verifySha256, createIncrementalSha256 } from '../public/checksum.js';
+import { sha256Hex, isSha256Hex, verifySha256, createIncrementalSha256, snapshotSha256Hex } from '../public/checksum.js';
 
 test('SHA-256 matches known bytes, Blob, and empty file', async () => {
   const hello = '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824';
@@ -114,4 +114,17 @@ test('obsolete native verification does not start a digest after its read settle
   current=false;
   release(new ArrayBuffer(5));
   await rejected;
+});
+
+test('incremental SHA-256 checkpoints are independent, including empty and partial blocks', () => {
+  const bytes = new Uint8Array(17001).map((_,i)=>i%251);
+  for (const offset of [0,1,55,56,63,64,65,16384,17001]) {
+    const hash = createIncrementalSha256();
+    if (offset) hash.update(bytes.subarray(0,offset));
+    const expected = createHash('sha256').update(bytes.subarray(0,offset)).digest('hex');
+    assert.equal(snapshotSha256Hex(hash),expected);
+    assert.equal(snapshotSha256Hex(hash),expected);
+    hash.update(bytes.subarray(offset));
+    assert.equal(hash.hex(),createHash('sha256').update(bytes).digest('hex'));
+  }
 });
