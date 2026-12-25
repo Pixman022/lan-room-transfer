@@ -6440,6 +6440,42 @@ test('receiver diagnostics allowlist exact path failures and omit arbitrary send
   for(const secret of ['private-token','private-file.bin','192.168.1.2'])
     assert.ok(!JSON.stringify(report).includes(secret),secret);
 });
+test('ordinary receive diagnostics preserve six recent outcomes in creation order with a bounded omission count',()=>{
+  const t=harness();
+  const jobs=[
+    {status:'失败：旧传输未确认结束，请重新配对',resumedBytes:101},
+    {status:'失败：连接恢复超时，请手动重试',resumedBytes:102},
+    {status:'已取消',resumedBytes:103,cancelled:true},
+    {status:'发送设备已离线',resumedBytes:104},
+    {status:'传输中',resumedBytes:105},
+    {status:'校验通过，点击保存',resumedBytes:106,received:1024,url:'blob:private-receive-url'},
+    {status:'失败：private-file.bin private-token 192.0.2.44',resumedBytes:107},
+  ].map((job,i)=>({peerId:'private-peer',offerId:'private-offer',fileId:'private-file-'+i,
+    name:'private-file.bin',size:1024,received:0,...job}));
+  t.state.jobs.push(...jobs.slice(0,6));
+  let report=t.run('diagnosticsSnapshot().receive');
+  assert.equal(report.totalJobs,6);
+  assert.equal(report.omittedJobs,0);
+  assert.equal(report.recent.length,6);
+  assert.deepEqual(Array.from(report.recent,r=>r.resumedBytes),[101,102,103,104,105,106]);
+  assert.deepEqual(Array.from(report.recent,r=>r.phase),['failed','failed','cancelled','offline','receiving','verified']);
+  assert.equal(report.recent[0].failure,'recovery-drain-timeout');
+  assert.equal(report.recent[1].failure,'recovery-timeout');
+  assert.equal(report.recent[5].receivedAllBytes,true);
+  assert.equal(report.recent[5].saveReady,true);
+  assert.equal(report.recent[5].phase,'verified','ordinary Blob save-ready is not an independently observed disk save');
+  t.state.jobs.push(jobs[6]);
+  report=t.run('diagnosticsSnapshot().receive');
+  assert.equal(report.totalJobs,7);
+  assert.equal(report.omittedJobs,1);
+  assert.equal(report.recent.length,6);
+  assert.deepEqual(Array.from(report.recent,r=>r.resumedBytes),[102,103,104,105,106,107]);
+  assert.equal(report.recent[5].failure,'other-failure');
+  assert.equal(report.recent[5].saveReady,false);
+  for(const secret of ['private-peer','private-offer','private-file-','private-token','192.0.2.44','private-receive-url'])
+    assert.ok(!JSON.stringify(report).includes(secret),secret);
+});
+
 test('normal mirror omits owner QA timing diagnostics',()=>{
   const t=harness();
   t.run("mirroredRoom={view:{diagnostics:{signal:'connected',qa:{enabled:true,receiveWindows:[{sizeBytes:7}]},peerCount:0}},lastUpdate:Date.now(),stale:false}");
