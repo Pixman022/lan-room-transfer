@@ -438,9 +438,12 @@ function shieldKey(code) { return `samewave-shields:${code}`; }
 function readLocalShields(code, id, fallback = new Set()) {
   try {
     const stored = JSON.parse(window.localStorage.getItem(shieldKey(code)) || 'null');
-    if (stored?.id === id && stored.revision === readRoomExitRevision(code) &&
-        Array.isArray(stored.peers) && stored.peers.every(value =>
+    if (!stored) return fallback ?? new Set();
+    if (stored.id === id && stored.revision === readRoomExitRevision(code)) {
+      if (Array.isArray(stored.peers) && stored.peers.every(value =>
           typeof value === 'string' && value.length > 0 && value.length <= 128)) return new Set(stored.peers);
+      return fallback; // A malformed record for this identity is not an empty policy.
+    }
     return new Set();
   } catch { return fallback; }
 }
@@ -596,8 +599,8 @@ async function choosePeerShield(id) {
   }
   const shield = !peerShielded(peer), revision = currentRoomExitRevision;
   if (shield && !await confirmAction(tr('屏蔽设备','Block device'),
-      tr('仅停止本设备与该设备的文件分享和接收，不会将其移出配对。相关传输将停止，已分享的信息和已接收的数据无法撤回。对方以新身份加入时，需重新屏蔽。',
-        'Stops file sharing and receiving between your device and this member, without removing them from the pairing. Related transfers will stop. Previously shared information and received data cannot be recalled. Block again if they join with a new identity.'),
+      tr('仅停止本设备与该设备的文件分享和接收，不会将其移出配对。相关传输将停止，已分享的信息和已发送的数据无法撤回。对方以新身份加入时，需重新屏蔽。',
+        'Stops file sharing and receiving between your device and this member, without removing them from the pairing. Related transfers will stop. Previously shared information and sent data cannot be recalled. Block again if they join with a new identity.'),
       tr('屏蔽','Block'))) return;
   const current = state.peers.get(id);
   if (!current || !roomPresenceConfirmed() || state.code !== code ||
@@ -1014,7 +1017,7 @@ async function openMirroredRoom(code) {
         applyMirroredView(data.view);
       } else if (data.type === 'notice' && data.code === code && connected &&
           typeof data.message === 'string' && ['success','info','warning','error'].includes(data.tone)) {
-        showToast(data.message, data.tone);
+        showToast(data.message, data.tone, data.visualOnly === true);
       } else if (data.type === 'handoff' && data.code === code) {
         updateMirrorResources(mirror, data);
       } else if (data.type === 'pending' && data.code === code) {
@@ -1248,13 +1251,13 @@ function feedback(text, error = false) {
   scheduleRoomView();
 }
 let toastTimer = null;
-function showToast(message, tone = 'success') {
+function showToast(message, tone = 'success', visualOnly = false) {
   if (toastTimer !== null) clearTimeout(toastTimer);
   lastToastText = canonicalUiText(message);
   const toast = $('toast');
   // The stable peer-live-status region announces the arrival and each
   // readiness transition (also in mirrors). Arrival toast is visual only.
-  if (lastToastText.startsWith('新设备已加入配对：')) toast.setAttribute('aria-hidden','true');
+  if (visualOnly) toast.setAttribute('aria-hidden','true');
   else toast.removeAttribute('aria-hidden');
   toast.dataset.tone = tone;
   toast.setAttribute('aria-live', tone === 'error' ? 'assertive' : 'polite');
@@ -1271,11 +1274,12 @@ function showToast(message, tone = 'success') {
 }
 // Send a transient notice only once to other tabs of this device rather
 // than repeating it in every heartbeat snapshot.
-function notify(message, tone = 'info') {
+function notify(message, tone = 'info', visualOnly = false) {
   const text = canonicalUiText(message);
-  showToast(text, tone);
+  showToast(text, tone, visualOnly);
   if (ownerRoomChannel && !mirroredRoom && state.code === ownerRoomChannel.code) {
-    ownerRoomChannel.channel.postMessage({type:'notice', code:state.code, message:text, tone});
+    ownerRoomChannel.channel.postMessage({type:'notice', code:state.code, message:text, tone,
+      ...(visualOnly ? {visualOnly:true} : {})});
   }
 }
 function setEntryLoading(loading) {
@@ -1754,7 +1758,8 @@ async function handleServer(msg) {
       reconnectAttempts = 0;
       const sameMember = state.code === msg.code && state.id === msg.id;
       state.code = msg.code; state.id = msg.id; state.token = msg.token; state.generation = msg.generation;
-      const loadedShields = readLocalShields(msg.code,msg.id,null);
+      const knownPolicy = sameMember && state.shieldPolicyKnown ? state.shielded : null;
+      const loadedShields = readLocalShields(msg.code,msg.id,knownPolicy);
       // An existing live owner can retain its known state through a storage
       // read failure. A newly resumed/replacement owner cannot trust an
       // incomplete mirror snapshot or pretend there was no prior shield.
@@ -1789,7 +1794,7 @@ async function handleServer(msg) {
         await createPeer(msg.id, msg.name, false, msg.generation);
         // The server distinguishes a new member from authenticated resumption.
         // The welcome inventory and older servers (no field) never emit arrivals.
-        if (arrived) notify(`新设备已加入配对：${msg.name}`);
+        if (arrived) notify(`新设备已加入配对：${msg.name}`, 'info', true);
       }
       renderPeers(); break;
     case 'peer-offline':

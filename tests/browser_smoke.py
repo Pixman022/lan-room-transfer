@@ -183,7 +183,9 @@ window.__smokeStageVerifiedDownload = async (name, bytes) => {
         assert 'radial-gradient' in avatar
         assert avatar == local.locator('#home-device-avatar').evaluate('node => getComputedStyle(node).backgroundImage')
         assert avatar == remote.locator('#peer-list .device-icon').evaluate('node => getComputedStyle(node).backgroundImage')
-    assert a.locator('#peer-list .device-row button').count() == 0
+    assert a.locator('#peer-list .device-row button').count() == 1
+    assert a.locator('#peer-list .peer-shield-button').count() == 1
+    assert a.locator('#peer-list .peer-shield-button').get_attribute('aria-label') == '屏蔽 Mobile Phone'
     assert a.locator('#send-target').count() == 0
     assert a.locator('#transfer-jobs').count() == 0
 

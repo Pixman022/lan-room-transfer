@@ -1018,6 +1018,8 @@ def shield_attempt(browser):
         assert follower.evaluate("document.documentElement.scrollWidth <= innerWidth")
         held = b"blocked active receive" * 65536
         stage_gated_receive(b,a,"shield-active.bin",held,[("shield-queued.bin",b"queued before block")])
+        outgoing=b"blocked outgoing receive" * 65536
+        stage_gated_receive(a,b,"shield-outgoing.bin",outgoing)
         follower.locator("#peer-list").get_by_role("button", name="屏蔽 Shield Device B", exact=True).click()
         follower.locator("#action-confirm-accept").click()
         a.locator("#peer-list .device-row").filter(has_text="Shield Device B").get_by_text("已屏蔽",exact=True).wait_for()
@@ -1026,6 +1028,11 @@ def shield_attempt(browser):
             row(a,name).locator(".transfer-status").filter(has_text="已取消").wait_for()
         assert a.evaluate("names=>{const e=window.__rtcQueueEvidence(names);return !e.active && e.remaining===0 && e.verified===0}", ["shield-active.bin","shield-queued.bin"])
         b.evaluate("window.__rtcReleaseSource()")
+        a.evaluate("window.__rtcReleaseSource()")
+        for page in (a,b):
+            page.wait_for_function("window.__rtcBenchIdle()",timeout=10000)
+        assert b.evaluate("window.__rtcReceiveEvidence().received <= 256 * 1024")
+        assert b.evaluate("window.__rtcQueueEvidence(['shield-outgoing.bin']).verified") == 0
         assert a.locator("#peer-list .device-row").count()==2
         assert "已屏蔽" in a.locator("#peer-live-status").text_content()
         # New metadata cannot cross the shield, but C can receive from both.
@@ -1047,6 +1054,7 @@ def shield_attempt(browser):
             native_ready(page)
         a.locator("#peer-list .device-row").filter(has_text="Shield Device B").get_by_text("已屏蔽",exact=True).wait_for()
         assert "新设备已加入配对：Shield Device B" not in a.locator("#toast-message").text_content()
+        assert row(b,"shield-a-new.bin").count()==0
         a.close()
         native_ready(follower)
         follower.locator("#peer-list .device-row").filter(has_text="Shield Device B").get_by_text("已屏蔽",exact=True).wait_for()
@@ -1055,6 +1063,11 @@ def shield_attempt(browser):
         block_button(follower,"Unblock Shield Device B").wait_for()
         assert "Blocked" in follower.locator("#peer-live-status").text_content()
         assert follower.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        follower.locator("#share-tab").click()
+        share(follower,"shield-owner-fresh.bin",b"fresh after owner takeover")
+        verify_receive(c,"shield-owner-fresh.bin",b"fresh after owner takeover")
+        assert row(b,"shield-owner-fresh.bin").count()==0
+        assert row(b,"shield-a-new.bin").count()==0
         new_payload=b"fresh after authenticated reconnect"
         share(b,"shield-resumed.bin",new_payload)
         verify_receive(c,"shield-resumed.bin",new_payload)
@@ -1067,7 +1080,7 @@ def shield_attempt(browser):
         assert follower.evaluate("names=>{const e=window.__rtcQueueEvidence(names);return !e.active && e.remaining===0 && e.verified===0}", ["shield-active.bin","shield-queued.bin"])
         verify_receive(follower,"shield-resumed.bin",new_payload,label="Receive")
         assert not errors,errors
-        print("PASS: native ordinary 3-peer local block, held receive/queue revoked, verified saves retained, two unaffected peer downloads, reconnect and mirrored takeover, safe unblocking", flush=True)
+        print("PASS: native ordinary 3-peer local block, both held send/receive halted and queue revoked, verified saves retained, three unaffected peer downloads, reconnect and mirrored takeover, safe unblocking", flush=True)
     finally:
         for context in contexts:
             context.close()
