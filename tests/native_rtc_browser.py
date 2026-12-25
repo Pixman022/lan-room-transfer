@@ -249,6 +249,20 @@ window.__rtcReleaseSource=()=>{
   release();
 };
 window.__rtcCloseSignal=()=>state.ws.close();
+window.__rtcBatchReport=()=>diagnosticsSnapshot().receive;
+window.__rtcObserveBatch=names=>{
+  const original=startSendingFile, requests=[];
+  startSendingFile=(peer, request)=>{
+    const file=state.outbound.get(request.offerId)?.get(request.fileId);
+    const index=names.indexOf(file?.name);
+    if(index>=0) requests.push([index+1,request.offset ?? 0]);
+    return original(peer,request);
+  };
+  window.__rtcEndBatch=()=>{
+    startSendingFile=original;
+    return requests;
+  };
+};
 window.__rtcStallWaiting=()=>{
   const peer=pinned?.peer,job=pinned?.job;
   return !!job?.recovering && job.stallRecoveryCount===1 &&
@@ -632,6 +646,70 @@ def signal_close_attempt(a, b):
     return "passed"
 
 
+def interrupted_batch_attempt(a, b):
+    # R10 + R11 on loopback. The first interruption emulates browser offline
+    # and closes the signaling socket. The second catches file 2 in flight
+    # with file 1 already verified and files 3–6 still waiting.
+    prefix = 256 * 1024
+    fixtures = [(f"double-break-{i}.bin", bytes([i]) * size) for i, size in
+                enumerate([3*prefix+1, 2*prefix+17, 8193, 32768, 1, 0], start=1)]
+    names = [name for name, _ in fixtures]
+    a.evaluate("names => window.__rtcObserveBatch(names)", names)
+    _, pinned = stage_gated_receive(a, b, *fixtures[0], fixtures[1:])
+    a.evaluate("name => window.__rtcGateSource(name)", names[1])
+    for index in (0, 1):
+        if index:
+            a.wait_for_function("() => window.__rtcSourceHeld()", timeout=45000)
+            b.wait_for_function("""() => {
+              const e=window.__rtcReceiveEvidence();
+              return e.receiving && e.received===256*1024 && e.native && e.verified;
+            }""", timeout=8000)
+            pinned = b.evaluate("window.__rtcPinReceive()")
+        queue = b.evaluate("names => window.__rtcQueueEvidence(names)", names)
+        assert queue["verified"] == index and queue["remaining"] == 5-index, queue
+        assert pinned["received"] == prefix and queue["active"], (pinned, queue)
+        try:
+            if index == 0:
+                b.context.set_offline(True)
+                offline = time.monotonic()
+            b.evaluate("window.__rtcCloseSignal()")
+            b.wait_for_function("count => window.__rtcReceiveEvidence().disconnects > count",
+                                arg=pinned["disconnects"], timeout=8000)
+            if index == 0:
+                time.sleep(max(0, offline + 10 - time.monotonic()))
+                assert not b.evaluate("window.__rtcEvidence().signal")
+        finally:
+            try:
+                a.evaluate("window.__rtcReleaseSource()")
+            finally:
+                if index == 0:
+                    b.context.set_offline(False)
+        b.wait_for_function("name => window.__rtcResumeEvidence(name).saved",
+                            arg=names[index], timeout=45000)
+        resume = b.evaluate("name => window.__rtcResumeEvidence(name)", names[index])
+        assert all(resume[k] for k in ("sameJob","newSocket","newPeer","native","verified")), resume
+        assert resume["resumedBytes"] == prefix and resume["resumeCount"] == 1, resume
+
+    for name, data in fixtures:
+        row = b.locator("#incoming-requests .file-row").filter(has_text=name)
+        verify_ordinary_download(b, row, name, data)
+    requests = a.evaluate("window.__rtcEndBatch()")
+    assert requests == [[1,0],[1,prefix],[2,0],[2,prefix],[3,0],[4,0],[5,0],[6,0]], requests
+    report = b.evaluate("window.__rtcBatchReport()")
+    records = report["recent"]
+    assert len(records) == 6 and report["omittedJobs"] == report["totalJobs"] - 6, report
+    assert all(r["phase"] == "verified" and r["saveReady"] and r["receivedAllBytes"]
+               and r["failure"] is None for r in records), records
+    for key in ("connectionRestarts", "resumeCount"):
+        assert [r[key] for r in records] == [1,1,0,0,0,0], records
+    assert [r["resumedBytes"] for r in records] == [prefix,prefix,0,0,0,0], records
+    final = b.evaluate("names => window.__rtcQueueEvidence(names)", names)
+    assert final["total"] == final["unique"] == final["verified"] == 6, final
+    assert final["remaining"] == 0 and not final["active"], final
+    print("BATCH_R10_R11", json.dumps({"scope":"same-host-native-chromium",
+          "requests":requests, "downloadsByteAndSha256Verified":6}), flush=True)
+
+
 def receive_stall_attempt(a, b):
     # Hold an actual source read after one real 256 KiB batch. The native
     # transport stays connected; let the real 30 s receive watchdog expire.
@@ -975,6 +1053,7 @@ def app_attempt(browser, *, midpath=None):
         assert Path(info.value.path()).read_bytes() == b"native normal"
         heartbeat_fault_attempt(a, b)
         signal_close_attempt(a, b)
+        interrupted_batch_attempt(a, b)
         receive_stall_attempt(a, b)
         ordinary_buffer_benchmark(a, b)
         assert not errors, errors
