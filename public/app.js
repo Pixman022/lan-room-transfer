@@ -117,6 +117,7 @@ let lastFeedbackText = '', lastToastText = '';
 // so language changes never change retry, recovery or mirror behavior.
 const englishMessages = {
   '无法保存屏蔽设置，请检查浏览器存储权限':'Could not save the block. Check browser storage permissions.',
+  '另一个标签页仍使用旧版本。请刷新或关闭旧标签页后再屏蔽设备。':'Another tab uses an older version. Refresh or close it before blocking devices.',
   '连接暂未就绪，仍保持屏蔽，请稍后重试':'Still blocked. Wait for the connection and try again.',
   '无法安全解除屏蔽，请稍后重试':'Could not safely unblock. Try again later.',
   '已屏蔽所有设备':'All devices blocked',
@@ -460,6 +461,9 @@ function persistLocalShields(next) {
 function peerShielded(peer) {
   return Boolean(peer && (mirroredRoom ? peer.shielded : state.shielded.has(peer.id)));
 }
+const SHIELD_VERSION = 1;
+function mirrorSupportsShield() { return !mirroredRoom || mirroredRoom.view?.shieldVersion === SHIELD_VERSION; }
+const OLD_OWNER_SHIELD_NOTICE = '另一个标签页仍使用旧版本。请刷新或关闭旧标签页后再屏蔽设备。';
 function shieldPolicyUncertain(peer) {
   return mirroredRoom ? Boolean(peer?.shieldPolicyUncertain) : state.shieldPolicyUncertain;
 }
@@ -592,6 +596,7 @@ async function completeShieldRelease(peer) {
 async function choosePeerShield(id) {
   const peer = state.peers.get(id), mirror = mirroredRoom, code = state.code;
   if (!peer || peer.shieldRelease || !roomPresenceConfirmed() || mirrorActionsUnavailable()) return;
+  if (!mirrorSupportsShield()) { notify(OLD_OWNER_SHIELD_NOTICE,'info'); return; }
   if (shieldPolicyUncertain(peer)) {
     if (mirror) sendMirrorAction({kind:'shield-retry',ownerTabId:mirror.transportTabId});
     else retryShieldPolicy();
@@ -599,8 +604,8 @@ async function choosePeerShield(id) {
   }
   const shield = !peerShielded(peer), revision = currentRoomExitRevision;
   if (shield && !await confirmAction(tr('屏蔽设备','Block device'),
-      tr('仅停止本设备与该设备的文件分享和接收，不会将其移出配对。相关传输将停止，已分享的信息和已发送的数据无法撤回。对方以新身份加入时，需重新屏蔽。',
-        'Stops file sharing and receiving between your device and this member, without removing them from the pairing. Related transfers will stop. Previously shared information and sent data cannot be recalled. Block again if they join with a new identity.'),
+      tr('仅停止本设备与该设备的文件分享和接收，不会将其移出配对。相关传输将停止，已分享的信息和已发送的数据无法撤回。对方以新身份加入时，需重新屏蔽。如有其他未更新的标签页，请先刷新或关闭。',
+        'Stops file sharing and receiving between your device and this member, without removing them from the pairing. Related transfers will stop. Previously shared information and sent data cannot be recalled. Block again if they join with a new identity. Refresh or close any other tabs running an older version first.'),
       tr('屏蔽','Block'))) return;
   const current = state.peers.get(id);
   if (!current || !roomPresenceConfirmed() || state.code !== code ||
@@ -662,6 +667,7 @@ function closeOwnerRoomChannel(notifyChanging = true) {
 function roomViewSnapshot() {
   return {
     code: state.code, name: deviceName(), transportTabId: localRoomTabId,
+    shieldVersion:SHIELD_VERSION,
     connected: state.ws?.readyState === WebSocket.OPEN && Boolean(state.generation),
     roomEntry: state.lastRoomEntry,
     ...(QA_MODE && ownerRoomChannel?.saveChannel ? {
@@ -4462,6 +4468,7 @@ function renderPeers() {
   list.replaceChildren();
   const peers = [...state.peers.values()];
   const present = roomPresenceConfirmed();
+  const shieldCompatible = mirrorSupportsShield();
   // The header reports overall connectivity; rows report each device.
   // Keep insertion order so a readiness change never moves a device.
   $('device-count').textContent = present
@@ -4506,11 +4513,17 @@ function renderPeers() {
     shieldButton.setAttribute('aria-label', uncertain ? tr('重新读取屏蔽设置','Retry block settings') : blocked
       ? tr(`解除屏蔽 ${nameLabel.textContent}`, `Unblock ${nameLabel.textContent}`)
       : tr(`屏蔽 ${nameLabel.textContent}`, `Block ${nameLabel.textContent}`));
-    shieldButton.disabled = !present || mirrorActionsUnavailable();
+    shieldButton.disabled = !present || mirrorActionsUnavailable() || !shieldCompatible;
+    if (!shieldCompatible) shieldButton.setAttribute('aria-describedby','peer-shield-compat');
     shieldButton.setAttribute('aria-disabled', String(shieldButton.disabled || Boolean(peer.shieldRelease)));
     if (focusedShield === peer.id && !shieldButton.disabled) nextShieldFocus = shieldButton;
     list.append(row);
     statusParts.push(tr(`${nameLabel.textContent}，${displayStatus}`, `${nameLabel.textContent}, ${displayStatus}`));
+  }
+  if (!shieldCompatible && peers.length) {
+    const note = elem('p','empty peer-shield-compat',uiText(OLD_OWNER_SHIELD_NOTICE));
+    note.id = 'peer-shield-compat';
+    list.append(note);
   }
   // Keep one stable, polite status outside the collapsible/rebuilt device
   // list. Announce current visible states only when the localized text changes.

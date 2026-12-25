@@ -789,3 +789,5 @@ html[data-home-theme="dark"] .orbit-brand-mark .sw-s3-peach {fill:#EFA67F;}
   font-size:11px; white-space:nowrap;
 }
 #room-screen .device-row .peer-shield-button[aria-disabled="true"] {opacity:.55;cursor:default;}
+
+#room-screen .peer-shield-compat {grid-column:1/-1; text-align:left; margin:4px 0;}

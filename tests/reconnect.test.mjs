@@ -6701,3 +6701,22 @@ test('local shield preserves known policy on live-owner read fault, but an uncer
   assert.equal(t.state.shieldPolicyUncertain,false);
   assert.ok(t.state.shielded.has('receiver'));
 });
+
+test('local shield disables delegation to an old transport owner and restores it after an updated snapshot', async () => {
+  const t=harness();
+  t.run(`window.mirrorCommands=[]; mirroredRoom={code:'5832',savedBlobs:new Map(),savedUrls:new Map(),sources:new Map(),
+    channel:{postMessage(message){window.mirrorCommands.push(message);},close(){}}};
+    window.oldView={code:'5832',name:'Amber Fox',connected:true,roomEntry:'joined',transportTabId:'old-owner',
+      peers:[{id:'remote',name:'Phone',ready:true}],ownOffers:[],offers:[],jobs:[],diagnostics:{},feedback:'',feedbackError:false};
+    applyMirroredView(window.oldView)`);
+  assert.equal(t.run('mirrorSupportsShield()'),false);
+  await t.run("choosePeerShield('remote')");
+  assert.equal(t.run('window.mirrorCommands.length'),0);
+  assert.match(t.elements.get('toast-message').textContent,/旧版本/);
+  t.run("globalThis.confirm=()=>true;applyMirroredView({...window.oldView,shieldVersion:1,transportTabId:'updated-owner'})");
+  assert.equal(t.run('mirrorSupportsShield()'),true);
+  await t.run("choosePeerShield('remote')");
+  assert.equal(t.run('window.mirrorCommands.length'),1);
+  assert.equal(t.run("window.mirrorCommands[0].action.kind"),'shield');
+  assert.equal(t.run("window.mirrorCommands[0].action.ownerTabId"),'updated-owner');
+});
