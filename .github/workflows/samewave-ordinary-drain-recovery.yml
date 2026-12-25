@@ -17,7 +17,8 @@ jobs:
         with:
           node-version: '22'
       - name: Require bounded safe replacement and terminal failure guards
-        run: node --test --test-name-pattern='receiver stall with three unanswered drain requests|drain replay: all three|sender resends its pending ordered' tests/reconnect.test.mjs
+        run: |
+          node --test --test-name-pattern='receiver stall with three unanswered drain requests|drain replay: all three|sender resends its pending ordered' tests/reconnect.test.mjs
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
