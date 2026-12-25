@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 import unittest
 from types import SimpleNamespace
@@ -8,7 +9,7 @@ from unittest.mock import patch
 from aiohttp import WSServerHandshakeError, WSMsgType
 from aiohttp.test_utils import AioHTTPTestCase, TestClient, TestServer
 
-from server import RoomRegistry, SUGGEST_RATE_LIMIT, JOIN_RATE_LIMIT, client_rate_key, create_app, prune_rate_counters, send
+from server import RoomRegistry, SUGGEST_RATE_LIMIT, JOIN_RATE_LIMIT, client_rate_key, create_app, prune_rate_counters, send, log_socket_close
 
 
 class ClosedSocketTests(unittest.IsolatedAsyncioTestCase):
@@ -18,6 +19,42 @@ class ClosedSocketTests(unittest.IsolatedAsyncioTestCase):
             async def send_json(self, _):
                 raise ConnectionResetError('Cannot write to closing transport')
         await send(ClosingWebSocket(), {'type': 'peer-offline'})
+
+
+class SocketCloseDiagnosticTests(unittest.TestCase):
+    def test_policy_close_preserves_observed_reply_code(self):
+        ws = SimpleNamespace(close_code=1000, exception=lambda: None)
+        with patch("server.print", create=True) as output:
+            log_socket_close(ws, False, None, policy_close=True)
+        event = json.loads(output.call_args.args[0])
+        self.assertEqual(event["cause"], "policy-close")
+        self.assertEqual(event["closeCode"], 1000)
+
+    def test_fixed_close_categories_and_no_sensitive_exception_text(self):
+        cases = [
+            (1006, TimeoutError("private-pairing-token"), False, "transport-timeout"),
+            (1006, ConnectionResetError("192.0.2.10"), False, "transport-error"),
+            (1006, None, False, "abnormal-close"),
+            (1000, None, False, "normal-close"),
+            (1008, None, False, "policy-close"),
+            (4001, None, False, "session-replaced"),
+            (1006, TimeoutError("old-session-token"), True, "session-replaced"),
+            (4321, None, False, "other-close"),
+        ]
+        for code, error, replaced, expected in cases:
+            with self.subTest(cause=expected):
+                ws = SimpleNamespace(close_code=code, exception=lambda: error)
+                with patch("server.print", create=True) as output, patch("server.time.monotonic", return_value=120):
+                    log_socket_close(ws, replaced, 100)
+                output.assert_called_once()
+                event = json.loads(output.call_args.args[0])
+                self.assertEqual(event, {
+                    "event": "signal-socket-close",
+                    "cause": expected,
+                    "closeCode": "other" if code == 4321 else code,
+                    "secondsSinceAckSent": 20,
+                })
+                self.assertEqual(output.call_args.kwargs, {"flush": True})
 
 
 class RateClientIpTests(unittest.TestCase):
@@ -272,7 +309,7 @@ class WebSocketAdmissionTests(AioHTTPTestCase):
         a = await self.client.ws_connect("/ws", headers=origin)
         b = await self.client.ws_connect("/ws", headers=origin)
         try:
-            with patch("server.WS_MESSAGE_RATE_LIMIT", 3):
+            with patch("server.WS_MESSAGE_RATE_LIMIT", 3), patch("server.print", create=True) as output:
                 for ws, name in ((a, "A"), (b, "B")):
                     await ws.send_json({"type": "enter", "code": "NATLIMIT", "name": name})
                     self.assertEqual((await ws.receive_json(timeout=2))["type"], "welcome")
@@ -285,6 +322,8 @@ class WebSocketAdmissionTests(AioHTTPTestCase):
                 self.assertIn((await a.receive(timeout=2)).type, (WSMsgType.CLOSE, WSMsgType.CLOSED))
                 self.assertEqual(a.close_code, 1008)
                 self.assertEqual((await b.receive_json(timeout=2))["type"], "peer-offline")
+                output.assert_called_once()
+                self.assertEqual(json.loads(output.call_args.args[0])["cause"], "policy-close")
                 await b.send_json({"type": "keepalive", "seq": 1})
                 self.assertEqual(await b.receive_json(timeout=2),
                                  {"type": "keepalive-ack", "seq": 1})
@@ -457,6 +496,61 @@ class RoomLifecycleIntegrationTests(AioHTTPTestCase):
                 return
             await asyncio.sleep(0.01)
         self.fail("WebSocket teardown did not reach the expected room state")
+
+    async def test_unadmitted_socket_close_never_logs_room_liveness(self):
+        origin = {"Origin": str(self.server.make_url("/"))[:-1]}
+        with patch("server.print", create=True) as output:
+            unjoined = await self.client.ws_connect("/ws", headers=origin)
+            await unjoined.send_json({"type": "keepalive", "seq": 1})
+            self.assertEqual((await unjoined.receive_json(timeout=2))["type"], "error")
+            await unjoined.close()
+
+            with patch("server.WS_ENTRY_TIMEOUT_SECONDS", 0.05):
+                idle = await self.client.ws_connect("/ws", headers=origin)
+            self.assertIn((await idle.receive(timeout=2)).type, (WSMsgType.CLOSE, WSMsgType.CLOSED))
+            await idle.close()
+            output.assert_not_called()
+            self.assertFalse(self.registry.rooms)
+
+            joined, _ = await self.enter("CLOSELOG", "Device")
+            await joined.close()
+            await self.until(lambda: output.call_count >= 1)
+            output.assert_called_once()
+            self.assertEqual(json.loads(output.call_args.args[0])["event"], "signal-socket-close")
+
+    async def test_log_write_failure_preserves_peer_cleanup(self):
+        code = "CLOSELOG"
+        a, _ = await self.enter(code, "A")
+        b, info = await self.enter(code, "B")
+        self.assertEqual((await a.receive_json(timeout=2))["type"], "peer-online")
+        member = self.registry.rooms[code].members[info["id"]]
+        with patch("server.print", create=True, side_effect=BrokenPipeError) as output:
+            await b.close()
+            await self.until(lambda: output.call_count == 1)
+            self.assertIsNone(member.ws)
+            self.assertIsNotNone(member.offline_since)
+            self.assertEqual(await a.receive_json(timeout=2), {
+                "type": "peer-offline", "id": info["id"], "generation": info["generation"],
+            })
+            await a.close()
+            await self.until(lambda: code not in self.registry.rooms)
+            self.assertEqual(output.call_count, 2)
+
+    async def test_joined_socket_close_records_only_redacted_liveness(self):
+        with patch("server.print", create=True) as output:
+            ws, welcome = await self.enter("SENSITIVE123", "Private Device")
+            await ws.send_json({"type": "keepalive", "seq": 1})
+            self.assertEqual(await ws.receive_json(timeout=2), {"type": "keepalive-ack", "seq": 1})
+            await ws.close()
+            await self.until(lambda: output.call_count == 1)
+            raw = output.call_args.args[0]
+            event = json.loads(raw)
+            self.assertEqual(event["event"], "signal-socket-close")
+            self.assertEqual(event["cause"], "normal-close")
+            self.assertEqual(event["closeCode"], 1000)
+            self.assertIsInstance(event["secondsSinceAckSent"], int)
+            for secret in ("SENSITIVE123", "Private Device", welcome["id"], welcome["token"], welcome["generation"]):
+                self.assertNotIn(secret, raw)
 
     async def test_creator_leaves_and_last_disconnect_releases_room_immediately(self):
         code = "TESTROOM26"

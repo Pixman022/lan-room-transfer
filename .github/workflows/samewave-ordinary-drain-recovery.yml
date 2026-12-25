@@ -1,7 +1,7 @@
 name: Samewave ordinary drain recovery gate
 on:
   push:
-    branches: [qa/samewave-ordinary-drain-recovery]
+    branches: [qa/samewave-ordinary-drain-recovery, qa/samewave-drain-server-integrated]
   workflow_dispatch:
 permissions:
   contents: read
