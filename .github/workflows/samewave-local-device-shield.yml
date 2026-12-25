@@ -1,0 +1,37 @@
+name: Samewave local device shield gate
+on:
+  push:
+    branches: [qa/samewave-local-device-shield]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  local-device-shield:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Require arrival and local device shield invariants
+        run: |
+          node --test --test-name-pattern='arrival notice|local shield' tests/reconnect.test.mjs
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: |
+          pip install -r requirements.txt 'playwright>=1.55,<2'
+          python -m playwright install --with-deps chromium
+      - name: Require three verified native devices and actual ordinary downloads
+        run: |
+          python server.py &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8765/health >/dev/null; then break; fi
+            sleep .3
+          done
+          SAMEWAVE_LOCAL_SHIELD_ONLY=1 python -u tests/native_rtc_browser.py

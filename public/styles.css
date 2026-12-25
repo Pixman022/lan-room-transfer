@@ -773,3 +773,19 @@ html[data-home-theme="dark"] .orbit-brand-mark .sw-s3-peach {fill:#EFA67F;}
 @media(max-height:690px) {
   .home-intro {margin-bottom:20px;}
 }
+
+/* Keep the file-exchange action in the same device row. The avatar and
+   44px action retain their hit areas; long names/status can wrap safely. */
+#room-screen .device-row {
+  display:grid; grid-template-columns:auto minmax(0,1fr) auto;
+  grid-template-areas:"avatar name shield" "avatar status shield";
+  column-gap:8px; row-gap:2px; align-items:center;
+}
+#room-screen .device-row .device-icon {grid-area:avatar;}
+#room-screen .device-row .item-info {grid-area:name;}
+#room-screen .device-row > .device-status {grid-area:status; max-width:none; text-align:left;}
+#room-screen .device-row .peer-shield-button {
+  grid-area:shield; min-width:44px; min-height:44px; margin:0; padding:4px 8px;
+  font-size:11px; white-space:nowrap;
+}
+#room-screen .device-row .peer-shield-button[aria-disabled="true"] {opacity:.55;cursor:default;}

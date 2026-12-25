@@ -116,6 +116,10 @@ let lastFeedbackText = '', lastToastText = '';
 // Presentation only. Keep protocol values and receive-job statuses canonical
 // so language changes never change retry, recovery or mirror behavior.
 const englishMessages = {
+  '无法保存屏蔽设置，请检查浏览器存储权限':'Could not save the block. Check browser storage permissions.',
+  '连接暂未就绪，仍保持屏蔽，请稍后重试':'Still blocked. Wait for the connection and try again.',
+  '无法安全解除屏蔽，请稍后重试':'Could not safely unblock. Try again later.',
+  '已屏蔽所有设备':'All devices blocked',
   "配对码必须是 4–16 位字母或数字": "Enter a 4–16 character alphanumeric pairing code.",
   "配对码需要 4–16 位字母或数字": "Enter a 4–16 character alphanumeric pairing code.",
   "配对设备已达到上限": "The device limit has been reached.",
@@ -405,6 +409,7 @@ const state = {
   ws: null, code: '', id: '', token: '', generation: '', leaving: false, peers: new Map(),
   outbound: new Map(), ownOffers: [], offers: new Map(), jobs: [], queue: [], active: null,
   signalErrors: 0, lastSignalError: '', lastRoomEntry: null,
+  shielded: new Set(),
 };
 
 // Serialize file selections at the transport owner, including mirrored tabs.
@@ -425,6 +430,148 @@ let currentRoomExitRevision = null;
 // A deliberate Leave ends every tab of this room in the current browser
 // profile; closing a tab never changes this revision.
 function roomExitKey(code) { return `lan-room-group-exit:${code}`; }
+// Local file policy, scoped to the authenticated room member and exit
+// revision. Read before RTC creation, including replacement-tab takeover.
+function shieldKey(code) { return `samewave-shields:${code}`; }
+function readLocalShields(code, id, fallback = new Set()) {
+  try {
+    const stored = JSON.parse(window.localStorage.getItem(shieldKey(code)) || 'null');
+    if (stored?.id === id && stored.revision === readRoomExitRevision(code) &&
+        Array.isArray(stored.peers) && stored.peers.every(value =>
+          typeof value === 'string' && value.length > 0 && value.length <= 128)) return new Set(stored.peers);
+    return fallback;
+  } catch { return fallback; }
+}
+function persistLocalShields(next) {
+  if (mirroredRoom || !state.code || !state.id || !state.generation ||
+      currentRoomExitRevision !== readRoomExitRevision(state.code)) return false;
+  try {
+    const key = shieldKey(state.code);
+    const value = JSON.stringify({id:state.id, revision:currentRoomExitRevision, peers:[...next]});
+    window.localStorage.setItem(key, value);
+    return true;
+  } catch { return false; }
+}
+function peerShielded(peer) {
+  return Boolean(peer && (mirroredRoom ? peer.shielded : state.shielded.has(peer.id)));
+}
+function peerTransferReady(peer) { return Boolean(peer?.ready && !peerShielded(peer)); }
+// Only fixed readiness and ordered-drain controls, no file metadata.
+const SHIELD_TRANSPORT_CONTROLS = new Set(['ready','route-proof','route-proof-request','file-drain-request','file-drain-ack']);
+function cancelShieldedJobs(id) {
+  const queued = new Set(state.queue);
+  state.queue = state.queue.filter(job => job.peerId !== id);
+  for (const job of state.jobs) {
+    if (job.peerId !== id || job.url || job.streamSaved ||
+        (!job.recovering && state.active !== job && !queued.has(job) && !job.verification && !job.streamSession)) continue;
+    clearTimeout(job.timer);
+    clearTimeout(job.handoffRetryTimer);
+    job.timer = job.handoffRetryTimer = null;
+    job.recovering = false;
+    job.verification = null;
+    if (job.streamSession) {
+      stopStreamReceive(job, '已取消', true);
+      clearTimeout(job.timer);
+      job.timer = null;
+    } else {
+      job.cancelled = true;
+      job.resumeAttempt = null;
+      discardReceivePrefix(job);
+      job.received = 0;
+      job.status = '已取消';
+      noteRecoveryTerminal(job);
+    }
+    if (state.active === job) state.active = null;
+  }
+  discardPeerOffers(id);
+  queueMicrotask(startNext);
+}
+function shieldFailure() { notify('无法保存屏蔽设置，请检查浏览器存储权限', 'error'); }
+function resetShieldRelease(peer) {
+  if (!peer.shieldRelease) return;
+  clearTimeout(peer.receiveDrain?.timer);
+  peer.receiveDrain = null;
+  peer.shieldRelease = null;
+}
+function blockPeerFiles(peer) {
+  if (state.peers.get(peer.id) !== peer || peerShielded(peer) || !roomPresenceConfirmed()) return;
+  const next = new Set(state.shielded).add(peer.id);
+  if (!persistLocalShields(next)) { shieldFailure(); return; }
+  // A stream cancel identifies only the already-authorized active stream.
+  // Send before installing policy; normal entry never enables this protocol.
+  const stream = state.active?.streamSession;
+  if (stream?.peer === peer) streamControl(stream, 'stream-cancel');
+  state.shielded = next;
+  resetShieldRelease(peer);
+  clearTimeout(peer.receiveDrain?.timer);
+  peer.receiveDrain = null;
+  for (const token of peer.sending.values()) token.cancel();
+  // Stop any previously authorized ordinary send in the opposite direction.
+  sendPeer(peer, {kind:'file-drain-request', nonce:crypto.randomUUID()});
+  if (qaArmed?.peerId === peer.id) qaCancelPlan();
+  cancelShieldedJobs(peer.id);
+  renderPeers(); renderRoomFiles();
+  broadcastRoomHandoff();
+  broadcastRoomView();
+}
+async function releasePeerShield(peer) {
+  if (state.peers.get(peer.id) !== peer || !peerShielded(peer) || peer.shieldRelease ||
+      !roomPresenceConfirmed()) return;
+  if (!peer.ready || !peer.verified || peer.channel?.readyState !== 'open' ||
+      peer.channel.ordered !== true || peer.sending.size) {
+    notify('连接暂未就绪，仍保持屏蔽，请稍后重试', 'info'); return;
+  }
+  const release = {channel:peer.channel};
+  peer.shieldRelease = release;
+  renderPeers();
+  let verdict;
+  try { verdict = await inspectPeerPath(peer); } catch { /* Stay shielded. */ }
+  if (state.peers.get(peer.id) !== peer || peer.shieldRelease !== release) return;
+  if (peer.channel !== release.channel || !peer.ready || !verdict?.allowed || !roomPresenceConfirmed()) {
+    resetShieldRelease(peer); renderPeers();
+    notify('无法安全解除屏蔽，请稍后重试', 'error'); return;
+  }
+  // Stay closed until ordered ACK: delayed raw frames must not become a new file.
+  peer.receiveDrain = {nonce:null, timer:null, tries:0, failed:false};
+  beginReceiveDrain(peer);
+}
+function completeShieldRelease(peer) {
+  const release = peer.shieldRelease;
+  if (!release || state.peers.get(peer.id) !== peer) return;
+  if (peer.channel !== release.channel || !peer.ready || !peerShielded(peer) || !roomPresenceConfirmed()) {
+    resetShieldRelease(peer); renderPeers(); return;
+  }
+  const next = new Set(state.shielded);
+  next.delete(peer.id);
+  if (!persistLocalShields(next)) { resetShieldRelease(peer); renderPeers(); shieldFailure(); return; }
+  state.shielded = next;
+  peer.shieldRelease = null;
+  // Only previously disclosed withdrawals, after restoring exchange.
+  for (const control of peer.shieldedWithdrawals || []) sendPeer(peer, control);
+  peer.shieldedWithdrawals = [];
+  peer.syncedOffers.clear();
+  syncSharedOffers(peer);
+  requestSharedOffers(peer, true);
+  renderPeers(); renderRoomFiles();
+  broadcastRoomHandoff();
+  broadcastRoomView();
+}
+async function choosePeerShield(id) {
+  const peer = state.peers.get(id), mirror = mirroredRoom, code = state.code;
+  if (!peer || peer.shieldRelease || !roomPresenceConfirmed() || mirrorActionsUnavailable()) return;
+  const shield = !peerShielded(peer), revision = currentRoomExitRevision;
+  if (shield && !await confirmAction(tr('屏蔽设备','Block device'),
+      tr('仅停止本设备与该设备的文件分享和接收，不会将其移出配对。相关传输将停止，已分享的信息和已接收的数据无法撤回。对方以新身份加入时，需重新屏蔽。',
+        'Stops file sharing and receiving between your device and this member, without removing them from the pairing. Related transfers will stop. Previously shared information and received data cannot be recalled. Block again if they join with a new identity.'),
+      tr('屏蔽','Block'))) return;
+  const current = state.peers.get(id);
+  if (!current || !roomPresenceConfirmed() || state.code !== code ||
+      currentRoomExitRevision !== revision || mirroredRoom !== mirror ||
+      peerShielded(current) === shield || mirrorActionsUnavailable()) return;
+  if (mirror) sendMirrorAction({kind:'shield',peerId:id,blocked:shield,ownerTabId:mirror.transportTabId});
+  else if (shield) blockPeerFiles(current);
+  else void releasePeerShield(current);
+}
 function readRoomExitRevision(code) {
   try { return window.localStorage.getItem(roomExitKey(code)) || ''; }
   catch { return ''; }
@@ -484,9 +631,10 @@ function roomViewSnapshot() {
       streamPickerBusy:streamPickerPending || Boolean(streamWriterSession)
     } : {}),
     peers: [...state.peers.values()].map(peer => ({
-      id: peer.id, name: peer.name, ready: peer.ready, reason: peer.reason,
+      id: peer.id, name: peer.name, ready: peerTransferReady(peer), reason: peer.reason,
+      shielded:peerShielded(peer), shieldRelease:Boolean(peer.shieldRelease),
       receiveRetryGate: ownerReceiveRetryGate(peer),
-      ...(QA_MODE && ownerRoomChannel?.saveChannel && peer.ready && peer.verified &&
+      ...(QA_MODE && ownerRoomChannel?.saveChannel && peerTransferReady(peer) && peer.verified &&
           peer.channel?.ordered === true && peer.channel.readyState === 'open' && peer.streamChannelId ?
         {streamChannelId:peer.streamChannelId, streamReceiveVersion:peer.streamReceiveVersion || 0} : {}),
     })),
@@ -525,6 +673,7 @@ function broadcastRoomHandoff(releasedJobKey = null) {
     code: state.code,
     session: state.id && state.token ? { id: state.id, token: state.token } : null,
     transportTabId: localRoomTabId,
+    shielded:[...state.shielded],
     sources: [...state.outbound].map(([offerId, files]) => ({
       offerId, files: [...files].map(([fileId, file]) => ({ fileId, file })),
     })),
@@ -571,6 +720,7 @@ function sendMirrorAction(action) {
 }
 function updateMirrorResources(mirror, message) {
   mirror.session = message.session || null;
+  if (Array.isArray(message.shielded)) mirror.shielded = message.shielded;
   mirror.transportTabId = message.transportTabId || mirror.transportTabId;
   mirror.sources = new Map((message.sources || []).map(offer => [
     offer.offerId, new Map(offer.files.map(item => [item.fileId, item.file])),
@@ -730,6 +880,7 @@ function promoteMirroredRoom(mirror) {
   const view = mirror.view;
   state.code = mirror.code;
   state.id = mirror.session?.id || '';
+  state.shielded = new Set(mirror.shielded || (view.peers || []).filter(peer => peer.shielded).map(peer => peer.id));
   state.token = mirror.session?.token || '';
   state.generation = '';
   state.lastRoomEntry = view.roomEntry;
@@ -854,7 +1005,14 @@ function handleMirroredAction(action, tabId) {
     case 'rename': saveDeviceName(action.name); break;
     case 'share': if (Array.isArray(action.files)) shareFiles(action.files, tabId); break;
     case 'withdraw': withdrawSharedFile(action.offerId, action.fileId); break;
-    case 'accept': if (offer && file && state.peers.get(offer.peerId)?.ready) acceptFile(offer, file); break;
+    case 'accept': if (offer && file && peerTransferReady(state.peers.get(offer.peerId))) acceptFile(offer, file); break;
+    case 'shield': {
+      const peer = state.peers.get(action.peerId);
+      if (action.ownerTabId !== localRoomTabId || !peer || typeof action.blocked !== 'boolean') break;
+      if (action.blocked) blockPeerFiles(peer);
+      else void releasePeerShield(peer);
+      break;
+    }
     case 'stream-detect':
       if (action.ownerTabId === localRoomTabId && offer &&
           streamPeer(offer)?.streamChannelId === action.streamChannelId) detectStreamCapability(offer);
@@ -1051,6 +1209,10 @@ function showToast(message, tone = 'success') {
   if (toastTimer !== null) clearTimeout(toastTimer);
   lastToastText = canonicalUiText(message);
   const toast = $('toast');
+  // The stable peer-live-status region announces the arrival and each
+  // readiness transition (also in mirrors). Arrival toast is visual only.
+  if (lastToastText.startsWith('新设备已加入配对：')) toast.setAttribute('aria-hidden','true');
+  else toast.removeAttribute('aria-hidden');
   toast.dataset.tone = tone;
   toast.setAttribute('aria-live', tone === 'error' ? 'assertive' : 'polite');
   $('toast-icon').replaceChildren(lucideIcon(tone === 'success' ? 'check' :
@@ -1119,10 +1281,11 @@ function updateConnectionSummary() {
     return;
   }
   const peers = [...state.peers.values()];
-  const ready = peers.filter(peer => peer.ready).length;
+  const ready = peers.filter(peerTransferReady).length;
   status.textContent = uiText(!peers.length ? '等待其他设备'
-    : ready === peers.length ? '文件直连就绪'
-      : ready ? '部分设备可直传' : '直连未就绪');
+    : peers.every(peerShielded) ? '已屏蔽所有设备'
+      : ready === peers.length ? '文件直连就绪'
+        : ready ? '部分设备可直传' : '直连未就绪');
   status.dataset.state = !peers.length ? 'room' : ready === peers.length ? 'ready' : 'waiting';
 }
 function sendSignal(to, signal) {
@@ -1162,6 +1325,7 @@ function drainAckDispositionSnapshot(peer) {
   };
 }
 function sendPeer(peer, control) {
+  if (peerShielded(peer) && !SHIELD_TRANSPORT_CONTROLS.has(control.kind)) return false;
   if (!peer?.ready || peer.channel?.readyState !== 'open') {
     if (TRANSFER_CONTROLS.has(control.kind)) countTransfer(peer, 'send-unavailable');
     return false;
@@ -1540,7 +1704,11 @@ async function handleServer(msg) {
       }
       stopReconnect();
       reconnectAttempts = 0;
+      const sameMember = state.code === msg.code && state.id === msg.id;
       state.code = msg.code; state.id = msg.id; state.token = msg.token; state.generation = msg.generation;
+      state.shielded = readLocalShields(msg.code, msg.id, sameMember ? state.shielded : new Set());
+      // A follower's coalesced snapshot may predate the shield.
+      for (const id of state.shielded) cancelShieldedJobs(id);
       noteSignalTransition('entry', state.lastRoomEntry);
       trace('room.joined', { roomCode: state.code, id: state.id, token: state.token,
         generation: state.generation, peers: msg.peers, resumed: restored });
@@ -2152,6 +2320,7 @@ function attachChannel(peer, channel) {
 
 async function receiveChannel(peer, data) {
   if (typeof data !== 'string') {
+    if (peerShielded(peer)) return;
     handleBinary(peer, data);
     return;
   }
@@ -2161,6 +2330,7 @@ async function receiveChannel(peer, data) {
   // JSON syntax alone does not establish a valid P2P control envelope.
   if (!msg || typeof msg !== 'object' || Array.isArray(msg) ||
       typeof msg.kind !== 'string') return;
+  if (peerShielded(peer) && !SHIELD_TRANSPORT_CONTROLS.has(msg.kind)) return;
   tracePeer(peer, 'datachannel.receive', { message: msg });
   if (TRANSFER_CONTROLS.has(msg.kind)) countTransfer(peer, msg.kind + ':received');
   if (msg.kind === 'ready') {
@@ -2259,7 +2429,8 @@ async function receiveChannel(peer, data) {
     noteDrainAckDisposition(peer, 'accepted');
     clearTimeout(drain.timer);
     peer.receiveDrain = null;
-    requestSharedOffers(peer, true);
+    if (peer.shieldRelease) completeShieldRelease(peer);
+    else requestSharedOffers(peer, true);
   } else if (msg.kind === 'file-list') {
     if (peer.receiveDrain) {
       noteRecoveryCatalogBlocked(peer, msg, 'drain-pending');
@@ -2488,6 +2659,7 @@ function appendLargeReceiveFrame(parts, data) {
 }
 
 function handleBinary(peer, data) {
+  if (peerShielded(peer)) return;
   const job = state.active;
   if (job?.streamSession?.peer === peer) {
     handleStreamReceiveBinary(job, data);
@@ -2626,6 +2798,7 @@ async function requireTransferPath(peer, token, phase) {
 }
 
 async function startSendingFile(peer, request) {
+  if (peerShielded(peer)) return;
   const offer = state.outbound.get(request.offerId);
   const file = offer?.get(request.fileId);
   const stream = request.kind === 'stream-request';
@@ -2669,7 +2842,7 @@ async function startSendingFile(peer, request) {
     stream: stream ? { ...scope, window: createStreamSendWindow(file.size) } : null };
   peer.sending.set(request.fileId, token);
   const isCurrentSend = () => !token.cancelled && state.peers.get(peer.id) === peer &&
-    peer.ready && peer.channel === channel && channel?.readyState === 'open' &&
+    peerTransferReady(peer) && peer.channel === channel && channel?.readyState === 'open' &&
     peer.pc.connectionState === 'connected' &&
     ['connected', 'completed'].includes(peer.pc.iceConnectionState);
   // A slow receiver cannot cause unbounded reads or network buffering.
@@ -2861,7 +3034,7 @@ let streamPickerLifecycle = 0;
 let streamWriterSession = null;
 function streamPeer(offer) {
   const peer = offer && state.peers.get(offer.peerId);
-  return QA_MODE && !mirroredRoom && !state.leaving && peer?.ready && peer.verified &&
+  return QA_MODE && !mirroredRoom && !state.leaving && peerTransferReady(peer) && peer.verified &&
     peer.channel?.ordered === true && peer.channel.readyState === 'open' ? peer : null;
 }
 function streamUiPeer(offer) {
@@ -2869,7 +3042,7 @@ function streamUiPeer(offer) {
   const peer = offer && state.peers.get(offer.peerId);
   return QA_MODE && !mirroredRoom.stale && !mirroredRoom.streamOwnerChanging &&
     state.generation && mirroredRoom.view?.streamDelegation &&
-    peer?.ready && peer.streamChannelId ? peer : null;
+    peerTransferReady(peer) && peer.streamChannelId ? peer : null;
 }
 function detectStreamCapability(offer) {
   if (mirroredRoom) {
@@ -3184,6 +3357,10 @@ function beginReceiveDrain(peer) {
     if (state.peers.get(peer.id) !== peer || peer.receiveDrain !== drain ||
         drain.nonce !== nonce || !peer.ready) return;
     if (drain.tries >= RECEIVE_DRAIN_MAX) {
+      if (peer.shieldRelease) {
+        resetShieldRelease(peer); renderPeers();
+        notify('无法安全解除屏蔽，请稍后重试', 'error'); return;
+      }
       drain.failed = true;
       drain.deadlineExpired = true;
       drain.timer = null;
@@ -3340,6 +3517,7 @@ function suspendReceivesForSignalRecovery(onlyPeer = null, closing = false) {
   let affected = false;
   // Retain receive intent for this peer only; unrelated devices continue.
   // Stop accepting raw frames until a new channel or an ordered drain ACK.
+  if (onlyPeer?.shieldRelease) resetShieldRelease(onlyPeer);
   if (onlyPeer?.receiveDrain) {
     clearTimeout(onlyPeer.receiveDrain.timer);
     onlyPeer.receiveDrain.nonce = null;
@@ -3409,7 +3587,7 @@ function suspendReceivesForSignalRecovery(onlyPeer = null, closing = false) {
 }
 function restartHandoffReceives(offer) {
   const peer = state.peers.get(offer.peerId);
-  if (!peer?.ready || peer.receiveDrain) return;
+  if (!peerTransferReady(peer) || peer.receiveDrain) return;
   let restored = 0, expired = 0;
   for (const job of state.jobs) {
     if (!job.recovering || job.cancelled || job.url ||
@@ -3461,6 +3639,7 @@ function restartHandoffReceives(offer) {
   } else if (expired) renderRoomFiles();
 }
 function acceptFile(offer, file) {
+  if (peerShielded(state.peers.get(offer.peerId))) return;
   if (state.jobs.some(job => job.streamMode && job.peerId === offer.peerId &&
       job.offerId === offer.offerId && job.fileId === file.id)) return;
   if (mirroredRoom) {
@@ -3481,7 +3660,7 @@ function startNext() {
   if (state.active || state.queue.length === 0) return;
   const job = state.queue.shift();
   const peer = state.peers.get(job.peerId);
-  if (!peer?.ready || peer.receiveDrain) {
+  if (!peerTransferReady(peer) || peer.receiveDrain) {
     discardReceivePrefix(job);
     job.status = peer?.receiveDrain ? '失败：旧传输未确认结束，请重新配对' : '失败：设备暂不可用';
     noteRecoveryBlocked(job, peer?.receiveDrain ? 'drain-pending' : 'peer-unready');
@@ -3510,7 +3689,7 @@ async function requestResumedFile(job, peer) {
   const attempt = {id:crypto.randomUUID(),offset:job.received,requested:false,digest:null};
   job.resumeAttempt = attempt;
   const current = () => state.active === job && job.resumeAttempt === attempt &&
-    !job.cancelled && state.peers.get(peer.id) === peer && peer.ready && !peer.receiveDrain;
+    !job.cancelled && state.peers.get(peer.id) === peer && peerTransferReady(peer) && !peer.receiveDrain;
   job.status = '正在验证已接收的数据';
   armJobTimer(job, RESUME_PREFIX_TIMEOUT_MS, '文件校验超时');
   renderRoomFiles();
@@ -3784,6 +3963,7 @@ function clearReceiveRecord(job) {
   forgetReceiveRecord(job, '已清除接收记录');
 }
 function ownerReceiveRetryGate(peer) {
+  if (peerShielded(peer)) return 'shielded';
   if (peer.receiveDrain?.failed) return 'pair-again';
   if (peer.ready && !peer.receiveDrain) return 'ready';
   if (peer.exhaustedAt || /^拒绝传输|^直连多次尝试未成功/.test(peer.reason || '')) return 'unavailable';
@@ -3841,7 +4021,7 @@ function qaFileChoices() {
   const choices = [];
   for (const [key, offer] of state.offers) {
     const peer = state.peers.get(offer.peerId);
-    if (!peer?.ready) continue;
+    if (!peerTransferReady(peer)) continue;
     for (const file of offer.files) {
       if (file.status === 'pending') {
         choices.push({ key: `${key}:${file.id}`, offer, file, peer });
@@ -3879,7 +4059,7 @@ function qaRender() {
   $('qa-arm').disabled = !choices.length || Boolean(qaArmed) ||
     qaTimer !== null || Boolean(state.active) || state.queue.length > 0;
   $('qa-start').disabled = !qaArmedTarget() || qaTimer !== null ||
-    state.peers.size < 2 || [...state.peers.values()].some(peer => !peer.ready);
+    state.peers.size < 2 || [...state.peers.values()].some(peer => !peerTransferReady(peer));
   $('qa-cancel').disabled = !qaArmed && qaTimer === null;
 }
 function qaArmSelected() {
@@ -3936,7 +4116,7 @@ function qaScheduleStart() {
 function qaStartAll() {
   if (!QA_MODE || qaTimer !== null || !qaArmedTarget()) return false;
   const peers = [...state.peers.values()];
-  if (peers.length < 2 || peers.some(peer => !peer.ready ||
+  if (peers.length < 2 || peers.some(peer => !peerTransferReady(peer) ||
       peer.channel?.readyState !== 'open')) {
     setQaStatus('需要三台设备均完成配对且直连就绪');
     qaRender();
@@ -3957,7 +4137,7 @@ function qaStartAll() {
 // Each receiver asks for the current file catalog once it has independently
 // verified the P2P link. Early announcements may have been ignored before then.
 function requestSharedOffers(peer, refresh = false) {
-  if (!peer?.ready || (peer.catalogRequested && !refresh)) return;
+  if (!peerTransferReady(peer) || (peer.catalogRequested && !refresh)) return;
   const nextSeq = peer.catalogRefreshSeq + 1;
   const request = refresh
     ? { kind: 'file-list-request', refreshSeq: nextSeq }
@@ -3973,7 +4153,7 @@ function requestSharedOffers(peer, refresh = false) {
 // File objects remain in the uploader's browser; the signalling server stores none.
 // Each verified peer gets the current room file catalog, including later joiners.
 function syncSharedOffers(peer) {
-  if (!peer?.ready) return;
+  if (!peerTransferReady(peer)) return;
   for (const offer of state.ownOffers) {
     if (peer.syncedOffers.has(offer.offerId)) continue;
     if (sendPeer(peer, { kind: 'file-list', offerId: offer.offerId, files: offer.files,
@@ -4077,7 +4257,7 @@ async function addDistinctSharedFiles(files, ownerTabId, isCurrent) {
   broadcastRoomHandoff();
   for (const peer of state.peers.values()) syncSharedOffers(peer);
   renderSentFiles();
-  const ready = [...state.peers.values()].filter(peer => peer.ready).length;
+  const ready = [...state.peers.values()].filter(peerTransferReady).length;
   const large = accepted.some(file => file.size > LARGE_FILE_WARNING_BYTES);
   if (skipped || uncertain) {
     notify('已添加 ' + accepted.length + ' 个文件' + (skipped ? '，跳过 ' + skipped + ' 个重复文件' : '') +
@@ -4101,7 +4281,9 @@ function withdrawSharedFile(offerId, fileId) {
   fileMap?.delete(fileId);
   for (const peer of state.peers.values()) {
     peer.sending.get(fileId)?.cancel();
-    sendPeer(peer, { kind: 'file-withdraw', offerId, fileId });
+    const control = { kind: 'file-withdraw', offerId, fileId };
+    if (peerShielded(peer) && peer.syncedOffers.has(offerId)) (peer.shieldedWithdrawals ??= []).push(control);
+    else sendPeer(peer, control);
   }
   if (!offer.files.length) {
     state.ownOffers = state.ownOffers.filter(item => item !== offer);
@@ -4149,6 +4331,7 @@ function peerDisplayName(peer) {
 // Fixed, user-facing readiness labels; never echo browser exception text
 // or candidate addresses in ordinary diagnostics or the peer subtitle.
 function peerReadinessText(peer) {
+  if (peerShielded(peer)) return peer.shieldRelease ? '正在解除屏蔽' : '已屏蔽';
   if (peer.ready) return '可直传';
   const reason = String(peer.reason || '');
   if (reason.startsWith('拒绝传输') || reason.startsWith('路径检查失败')) return '直连检查未通过';
@@ -4182,11 +4365,13 @@ function syncPeerDisclosure() {
     avatars.append(avatar);
   }
   if (peers.length > 4) avatars.append(elem('span','peer-preview-extra',`+${peers.length-4}`));
-  const ready = present ? peers.filter(peer => peer.ready).length : 0;
+  const ready = present ? peers.filter(peerTransferReady).length : 0;
   const blocked = present ? peers.filter(peer => peerReadinessText(peer) === '直连检查未通过').length : 0;
   const failed = present ? peers.filter(peer => peerReadinessText(peer) === '直连暂不可用').length : 0;
-  const waiting = peers.length - ready - blocked - failed;
+  const shielded = present ? peers.filter(peerShielded).length : 0;
+  const waiting = peers.length - ready - blocked - failed - shielded;
   const parts = present ? [
+    shielded ? tr(`${shielded} 台已屏蔽`,`${shielded} blocked`) : '',
     ready ? tr(`${ready} 台可直传`,`${ready} ready`) : '',
     waiting ? tr(`${waiting} 台未就绪`,`${waiting} waiting`) : '',
     blocked ? tr(`${blocked} 台直连检查未通过`,`${blocked} failed direct connection check`) : '',
@@ -4209,6 +4394,8 @@ function renderPeers() {
         (job.status.startsWith('失败') || job.status === '已取消'))) renderRoomFiles();
   }
   const list = $('peer-list');
+  const focusedShield = document.activeElement?.dataset?.shieldPeer;
+  let nextShieldFocus;
   list.replaceChildren();
   const peers = [...state.peers.values()];
   const present = roomPresenceConfirmed();
@@ -4234,8 +4421,8 @@ function renderPeers() {
     nameLabel.title = nameLabel.textContent;
     info.append(nameLabel);
     row.append(info);
-    const connected = present && peer.ready;
-    const status = !present ? '在线状态待确认' : peerReadinessText(peer);
+    const connected = present && peerTransferReady(peer);
+    const status = peerShielded(peer) ? peerReadinessText(peer) : !present ? '在线状态待确认' : peerReadinessText(peer);
     const tone = connected ? 'ready' : !present ? 'unknown'
       : ['直连检查未通过', '直连暂不可用'].includes(status) ? 'failed' : 'waiting';
     const displayStatus = ({
@@ -4244,8 +4431,20 @@ function renderPeers() {
       '正在恢复直连':tr('重新连接中','Reconnecting'),
       '直连暂不可用':tr('暂不可直传','Transfer unavailable'),
       '在线状态待确认':tr('状态待确认','Unconfirmed'),
+      '已屏蔽':tr('已屏蔽','Blocked'),
+      '正在解除屏蔽':tr('正在解除屏蔽','Unblocking'),
     })[status] || uiText(status);
     row.append(elem('span', 'device-status ' + tone, displayStatus));
+    const blocked = peerShielded(peer);
+    const shieldButton = addButton(row, blocked ? tr('解除','Unblock') : tr('屏蔽','Block'),
+      () => void choosePeerShield(peer.id), 'quiet-button peer-shield-button');
+    shieldButton.dataset.shieldPeer = peer.id;
+    shieldButton.setAttribute('aria-label', blocked
+      ? tr(`解除屏蔽 ${nameLabel.textContent}`, `Unblock ${nameLabel.textContent}`)
+      : tr(`屏蔽 ${nameLabel.textContent}`, `Block ${nameLabel.textContent}`));
+    shieldButton.disabled = !present || mirrorActionsUnavailable();
+    shieldButton.setAttribute('aria-disabled', String(shieldButton.disabled || Boolean(peer.shieldRelease)));
+    if (focusedShield === peer.id && !shieldButton.disabled) nextShieldFocus = shieldButton;
     list.append(row);
     statusParts.push(tr(`${nameLabel.textContent}，${displayStatus}`, `${nameLabel.textContent}, ${displayStatus}`));
   }
@@ -4260,6 +4459,7 @@ function renderPeers() {
         `${peers.length} device${peers.length === 1 ? '' : 's'}: ${statusParts.join('; ')}`);
   if (live.textContent !== liveText) live.textContent = liveText;
   syncPeerDisclosure();
+  nextShieldFocus?.focus();
   updateConnectionSummary();
   renderDiagnostics();
   renderSentFiles();
@@ -4421,7 +4621,7 @@ function diagnosticsSnapshot() {
         peer.ready ? 'ready' : peer.exhaustedAt ? 'exhausted' : 'in-progress')],
       candidatesSent: peer.candidateCount || 0,
       candidatesReceived: peer.remoteCandidateCount || 0,
-      canTransfer: Boolean(peer.ready),
+      canTransfer: peerTransferReady(peer),
       transfer: {
         requestsSent: peer.transferEvents?.['request-file:sent'] || 0,
         requestsReceived: peer.transferEvents?.['request-file:received'] || 0,
@@ -4778,7 +4978,7 @@ function renderSentFiles() {
   container.hidden = shared.length === 0;
   $('drop-zone').dataset.compact = String(shared.length > 0);
   const present = roomPresenceConfirmed();
-  const readyCount = [...state.peers.values()].filter(peer => peer.ready).length;
+  const readyCount = [...state.peers.values()].filter(peerTransferReady).length;
   const availability = $('shared-availability');
   availability.hidden = !shared.length || (present && readyCount > 0);
   availability.textContent = !present ? tr('连接恢复后可接收','Available after reconnecting')
@@ -4945,6 +5145,7 @@ function renderRoomFiles() {
           'The previous transfer did not finish. Pair again.');
         else if (retryGate === 'unavailable') statusText = tr('直连暂不可用，请重新配对',
           'Direct connection unavailable. Pair again.');
+        else if (retryGate === 'shielded') statusText = tr('已屏蔽该设备','Device blocked');
         else if (retryGate === 'waiting') statusText = tr('暂无法重试，等待直连就绪',
           'Retry unavailable until the devices reconnect.');
         else statusText = tr('原文件暂不可用，请发送端重新分享',
@@ -4979,7 +5180,7 @@ function renderRoomFiles() {
     const actions = elem('div', 'job-actions');
     if (!job && file.status === 'pending') {
       const button = addButton(actions, '接收', () => acceptFile(offer, file));
-      button.disabled = mirrorActionsUnavailable() || !state.peers.get(offer.peerId)?.ready;
+      button.disabled = mirrorActionsUnavailable() || !peerTransferReady(state.peers.get(offer.peerId));
       if (offer && streamUiPeer(offer) && typeof window.showSaveFilePicker === 'function') {
         const peer = state.peers.get(offer.peerId);
         if (peer.streamReceiveVersion === STREAM_VERSION) {
@@ -5066,7 +5267,7 @@ function renderRoomFiles() {
       const button = addButton(foot, tr(`接收全部 (${pending.length})`, `Receive all (${pending.length})`),
         () => pending.forEach(({ offer, file }) => acceptFile(offer, file)),
         'primary small-button');
-      button.disabled = mirrorActionsUnavailable() || !peer?.ready;
+      button.disabled = mirrorActionsUnavailable() || !peerTransferReady(peer);
       group.append(foot);
     }
     rows.push(group);
@@ -5317,6 +5518,7 @@ function leaveRoomLocally() {
     peer.pc.close();
   }
   state.peers.clear();
+  state.shielded.clear();
   state.code = ''; state.id = ''; state.token = '';
   state.generation = ''; state.lastRoomEntry = null;
   closedTransferHistory.length = 0;
@@ -5333,7 +5535,10 @@ async function leaveRoomEverywhere() {
   if ((mirroredRoom?.code || state.code) !== code || currentRoomExitRevision !== revision) return;
   // Persistent room-scoped revision closes tabs delayed by background
   // throttling and prevents their queued Web Lock from reviving this room.
-  try { window.localStorage.setItem(roomExitKey(code), crypto.randomUUID()); }
+  try {
+    window.localStorage.setItem(roomExitKey(code), crypto.randomUUID());
+    window.localStorage.removeItem(shieldKey(code));
+  }
   catch { /* BroadcastChannel still reaches active tabs. */ }
   (mirroredRoom?.channel || ownerRoomChannel?.channel)?.postMessage({
     type: 'leave-all', code,

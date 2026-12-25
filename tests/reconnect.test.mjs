@@ -32,7 +32,8 @@ function harness({debug = false, realRoutePolicy = false, realChecksum = false, 
         append() {}, replaceChildren() {},
         addEventListener(type, callback) { (this.handlers[type] ??= []).push(callback); },
         emit(type, event = {}) { for (const handler of this.handlers[type] ?? []) handler(event); },
-        setAttribute() {}, removeAttribute() {}, focus() {}, blur() {}, select() {},
+        attributes:{}, setAttribute(key,value) {this.attributes[key]=String(value);},
+        removeAttribute(key) {delete this.attributes[key];}, focus() {}, blur() {}, select() {},
   });
   const element = id => {
     if (compactDom && typeof id === 'symbol') return newElement(id);
@@ -6545,6 +6546,8 @@ test('arrival notice is localized and never repeated for resumes, duplicate pres
   assert.equal(t.run('lastToastText'), '');
   await t.run('handleServer({type:"peer-online",id:"new",name:"New Peer",generation:"g1",resumed:false})');
   assert.equal(t.elements.get('toast-message').textContent, '新设备已加入配对：New Peer');
+  assert.equal(t.elements.get('toast').attributes['aria-hidden'],'true');
+  assert.match(t.elements.get('peer-live-status').textContent,/New Peer/);
   const timer = t.run('toastTimer');
   await t.run('handleServer({type:"peer-online",id:"new",name:"New Peer",generation:"g1",resumed:false})');
   assert.equal(t.run('toastTimer'), timer);
@@ -6556,4 +6559,114 @@ test('arrival notice is localized and never repeated for resumes, duplicate pres
   t.run('homeEnglish = true');
   await t.run('handleServer({type:"peer-online",id:"next",name:"Next Peer",generation:"g1",resumed:false})');
   assert.equal(t.elements.get('toast-message').textContent, 'New device joined: Next Peer');
+  t.run("notify('设备名称已修改')");
+  assert.equal(t.elements.get('toast').attributes['aria-hidden'],undefined);
+  assert.equal(t.elements.get('toast').attributes['aria-live'],'polite');
+});
+
+test('local shield closes both file directions, cancels matching jobs and preserves other peer and saved data', async () => {
+  const {sender:t,a} = await linkedFilePeers();
+  t.run("currentRoomExitRevision = readRoomExitRevision(state.code)");
+  t.run("let shieldNonce=0; crypto.randomUUID=()=>String(++shieldNonce)");
+  a.channel.ordered=true;
+  const sent=[],otherSent=[];
+  a.channel.send=data=>sent.push(data);
+  await t.run('createPeer("third","Third Peer",true,"third-generation",1)');
+  const other=t.state.peers.get('third');
+  other.ready=true;other.verified=true;other.channel.readyState='open';other.channel.ordered=true;
+  other.channel.send=data=>otherSent.push(JSON.parse(data));
+  const makeJob=(peerId,id,status)=>({peerId,offerId:'remote',fileId:id,name:id+'.bin',size:5,
+    received:2,chunks:[new ArrayBuffer(2)],status,url:null,cancelled:false});
+  const active=makeJob('receiver','ongoing','传输中'), queued=makeJob('receiver','queued','排队中');
+  const recovering=makeJob('receiver','recovery','等待连接恢复后继续接收');
+  recovering.recovering=true; recovering.handoffRetryTimer=t.run('setTimeout(()=>{},900)');
+  active.timer=t.run('setTimeout(()=>{},900)');active.verification={pending:true};
+  const saved={...makeJob('receiver','saved','校验通过，点击保存'),url:'blob:saved',blob:new Blob(['hello']),received:5};
+  const third=makeJob('third','third','排队中');
+  t.state.jobs=[active,queued,recovering,saved,third];t.state.active=active;t.state.queue=[queued,third];
+  const metadata={peerId:'receiver',offerId:'remote',files:[{id:'fresh',name:'hidden.bin',size:5,status:'pending'}]};
+  t.state.offers.set('receiver:remote',metadata);
+  t.state.ownOffers=[{offerId:'ours',files:[{id:'file',name:'private.bin',size:5}]}];
+  t.state.outbound.set('ours',new Map([['file',new Blob(['hello'])]]));
+  const token={cancelled:false,cancel(){this.cancelled=true;}};
+  a.sending.set('file',token);
+  t.run("blockPeerFiles(state.peers.get('receiver'))");
+  await Promise.resolve();
+  assert.ok(t.state.shielded.has('receiver'));
+  assert.ok(token.cancelled);
+  for(const job of [active,queued,recovering]) {
+    assert.equal(job.cancelled,true);assert.equal(job.status,'已取消');
+    assert.equal(job.received,0);assert.equal(job.chunks.length,0);assert.equal(job.verification,null);
+    assert.equal(job.timer,null);assert.equal(job.handoffRetryTimer,null);
+  }
+  assert.equal(saved.url,'blob:saved');assert.equal(saved.blob.size,5);
+  assert.equal(t.state.active,third,'unrelated queued receive continues');
+  assert.equal(t.state.offers.has('receiver:remote'),false);
+  assert.equal(t.state.peers.size,2,'no membership change');
+  assert.equal(t.run("ownerReceiveRetryGate(state.peers.get('receiver'))"),'shielded');
+  assert.ok(sent.every(x=>typeof x==='string' && JSON.parse(x).kind==='file-drain-request'));
+  assert.ok(otherSent.some(x=>x.kind==='request-file'));
+  t.run("syncSharedOffers(state.peers.get('receiver'));requestSharedOffers(state.peers.get('receiver'),true);syncSharedOffers(state.peers.get('third'))");
+  assert.ok(otherSent.some(x=>x.kind==='file-list' && x.files[0].name==='private.bin'));
+  await t.run("receiveChannel(state.peers.get('receiver'),JSON.stringify({kind:'file-list',offerId:'new',files:[{id:'f',name:'new.bin',size:1}]}))");
+  await t.run("receiveChannel(state.peers.get('receiver'),JSON.stringify({kind:'request-file',offerId:'ours',fileId:'file'}))");
+  t.run("handleBinary(state.peers.get('receiver'),new ArrayBuffer(2))");
+  assert.equal(t.state.offers.has('receiver:new'),false);
+  assert.equal(third.received,0);
+  assert.ok(sent.every(x=>typeof x==='string' && JSON.parse(x).kind==='file-drain-request'));
+  a.sending.clear();
+  // Fresh route + exact ordered ACK, not a replay or unsolicited catalog.
+  await t.run("releasePeerShield(state.peers.get('receiver'))");
+  assert.ok(t.state.shielded.has('receiver'));
+  const nonce=a.receiveDrain.nonce;
+  await t.run("receiveChannel(state.peers.get('receiver'),JSON.stringify({kind:'file-drain-ack',nonce:'obsolete'}))");
+  assert.ok(t.state.shielded.has('receiver'));
+  await t.run("receiveChannel(state.peers.get('receiver'),JSON.stringify({kind:'file-drain-ack',nonce:"+JSON.stringify(nonce)+"}))");
+  assert.equal(t.state.shielded.has('receiver'),false);
+  assert.equal(a.receiveDrain,null);
+  assert.ok(sent.some(x=>typeof x==='string' && JSON.parse(x).kind==='file-list'));
+  assert.ok(sent.some(x=>typeof x==='string' && JSON.parse(x).kind==='file-list-request'));
+  assert.equal(t.state.jobs.filter(j=>j.peerId==='receiver' && j.recovering).length,0);
+});
+test('local shield persists across same member generation and rejects stale owner actions; new member or exit resets', async () => {
+  const {sender:t,a}=await linkedFilePeers();
+  t.run("currentRoomExitRevision=readRoomExitRevision(state.code); window.shieldMessages=[]; ownerRoomChannel={code:state.code,channel:{postMessage(m){window.shieldMessages.push(m);},close(){}}}");
+  a.channel.ordered=true;a.channel.send=()=>{};
+  t.run("handleMirroredAction({kind:'shield',peerId:'receiver',blocked:true,ownerTabId:'old-owner'},'mirror')");
+  assert.equal(t.state.shielded.size,0);
+  t.run("handleMirroredAction({kind:'shield',peerId:'receiver',blocked:true,ownerTabId:localRoomTabId},'mirror')");
+  assert.ok(t.state.shielded.has('receiver'));
+  assert.ok(t.run("window.shieldMessages.some(m=>m.type==='handoff' && m.shielded.includes('receiver'))"));
+  assert.ok(t.run("roomViewSnapshot().peers[0].shielded"));
+  assert.equal(t.run("roomViewSnapshot().peers[0].ready"),false);
+  const originalId=t.state.id;
+  await t.run("handleServer({type:'peer-offline',id:'receiver',generation:'receiver-generation'})");
+  await t.run("handleServer({type:'peer-online',id:'receiver',name:'Renamed',generation:'next-gen',resumed:true})");
+  assert.ok(t.run("peerShielded(state.peers.get('receiver'))"));
+  assert.equal(t.run("peerReadinessText(state.peers.get('receiver'))"),'已屏蔽');
+  assert.ok(t.run("readLocalShields(state.code,state.id).has('receiver')"));
+  assert.equal(t.run("readLocalShields(state.code,'different-member').size"),0);
+  assert.equal(t.state.id,originalId);
+  t.run("window.localStorage.setItem(roomExitKey(state.code),'next-exit')");
+  assert.equal(t.run("readLocalShields(state.code,state.id).size"),0);
+});
+test('local shield unblocking fails closed on unavailable path, missing drain ACK, or failed storage write', async () => {
+  const {sender:t,a}=await linkedFilePeers();
+  t.run("currentRoomExitRevision=readRoomExitRevision(state.code); window.oldSet=window.localStorage.setItem; window.localStorage.setItem=(k,v)=>{if(k.startsWith('samewave-shields:'))throw Error('denied');window.oldSet(k,v)}");
+  a.channel.ordered=true;a.channel.send=()=>{};
+  t.run("blockPeerFiles(state.peers.get('receiver'))");
+  assert.equal(t.state.shielded.size,0);
+  t.run("window.localStorage.setItem=window.oldSet;blockPeerFiles(state.peers.get('receiver'))");
+  assert.ok(t.state.shielded.has('receiver'));
+  t.run("window.goodPath=inspectSelectedPath;inspectSelectedPath=async()=>({allowed:false})");
+  await t.run("releasePeerShield(state.peers.get('receiver'))");
+  assert.ok(t.state.shielded.has('receiver'));assert.equal(a.shieldRelease,null);
+  t.run("inspectSelectedPath=window.goodPath");
+  await t.run("releasePeerShield(state.peers.get('receiver'))");
+  for(let i=0;i<3;i++){
+    const timer=t.timers.get(a.receiveDrain.timer);assert.ok(timer);timer.cb();
+  }
+  assert.ok(t.state.shielded.has('receiver'));assert.equal(a.shieldRelease,null);
+  assert.equal(a.receiveDrain,null);
+  assert.equal(t.run("sendPeer(state.peers.get('receiver'),{kind:'file-list',files:[]})"),false);
 });

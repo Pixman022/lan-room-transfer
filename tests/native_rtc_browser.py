@@ -955,6 +955,124 @@ def ordinary_buffer_benchmark(a, b):
     # Restore the production limits after the test.
     a.evaluate("window.__rtcBenchConfigure([512,384]); window.__rtcBenchResult()")
 
+
+def shield_attempt(browser):
+    contexts = [browser.new_context(accept_downloads=True) for _ in range(3)]
+    errors = []
+    try:
+        pages = []
+        code = "SHD" + uuid.uuid4().hex[:11].upper()
+        def enter(page):
+            page.on("pageerror", lambda err: errors.append(str(err)))
+            page.goto(BASE + "/")  # ordinary entry, never QA mode
+            page.locator("#room-code-input").fill(code)
+            page.locator("#enter-room").click()
+            page.locator("#room-screen").wait_for(state="visible", timeout=20000)
+
+        for index, context in enumerate(contexts):
+            context.add_init_script("localStorage.setItem('lan-room-device-name', " +
+                                    json.dumps("Shield Device " + "ABC"[index]) + ");")
+            context.route("**/static/app.js", lambda route: inject_observation(route))
+            page = context.new_page()
+            enter(page)
+            pages.append(page)
+            if index == 1:
+                pages[0].locator("#toast-message").filter(has_text="新设备已加入配对：Shield Device B").wait_for(timeout=5000)
+                assert pages[0].locator("#toast").get_attribute("aria-hidden") == "true"
+                assert "Shield Device B" in pages[0].locator("#peer-live-status").text_content()
+
+        a, b, c = pages
+        def native_ready(page):
+            page.wait_for_function("""() => {
+              try {
+                const e=window.__rtcEvidence();
+                return e.signal && e.peers.length===2 && e.peers.every(p=>p.native && p.ready && p.verified && p.remoteReady);
+              } catch { return false; }
+            }""", timeout=60000)
+        for page in pages:
+            native_ready(page)
+        print("SHIELD_NATIVE_MESH_READY", flush=True)
+        def row(page, name):
+            return page.locator("#incoming-requests .file-row").filter(has_text=name)
+        def share(page, name, payload):
+            page.locator("#send-files").set_input_files([
+                {"name":name, "mimeType":"application/octet-stream", "buffer":payload}])
+        def block_button(page, label):
+            return page.locator("#peer-list").get_by_role("button", name=label, exact=True)
+        def verify_receive(page, name, payload, label="接收"):
+            item=row(page,name)
+            item.get_by_role("button", name=label, exact=True).click(timeout=20000)
+            verify_ordinary_download(page,item,name,payload)
+        saved_payload = b"verified before blocking"
+        share(b,"shield-saved.bin",saved_payload)
+        verify_receive(a,"shield-saved.bin",saved_payload)
+
+        # One same-profile follower exercises the actual delegated action and
+        # takeover; 320px viewport verifies the new compact layout.
+        follower = contexts[0].new_page()
+        follower.set_viewport_size({"width":320,"height":760})
+        enter(follower)
+        block_button(follower,"屏蔽 Shield Device B").wait_for(timeout=15000)
+        bbox=block_button(follower,"屏蔽 Shield Device B").bounding_box()
+        assert bbox["width"]>=44 and bbox["height"]>=44 and bbox["x"]+bbox["width"]<=320, bbox
+        assert follower.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        held = b"blocked active receive" * 65536
+        stage_gated_receive(b,a,"shield-active.bin",held,[("shield-queued.bin",b"queued before block")])
+        follower.locator("#peer-list").get_by_role("button", name="屏蔽 Shield Device B", exact=True).click()
+        follower.locator("#action-confirm-accept").click()
+        a.locator("#peer-list .device-row").filter(has_text="Shield Device B").get_by_text("已屏蔽",exact=True).wait_for()
+        follower.locator("#peer-list .device-row").filter(has_text="Shield Device B").get_by_text("已屏蔽",exact=True).wait_for()
+        for name in ("shield-active.bin","shield-queued.bin"):
+            row(a,name).locator(".transfer-status").filter(has_text="已取消").wait_for()
+        assert a.evaluate("names=>{const e=window.__rtcQueueEvidence(names);return !e.active && e.remaining===0 && e.verified===0}", ["shield-active.bin","shield-queued.bin"])
+        b.evaluate("window.__rtcReleaseSource()")
+        assert a.locator("#peer-list .device-row").count()==2
+        assert "已屏蔽" in a.locator("#peer-live-status").text_content()
+        # New metadata cannot cross the shield, but C can receive from both.
+        pa=b"new from A"; pb=b"new from B"
+        share(a,"shield-a-new.bin",pa); share(b,"shield-b-new.bin",pb)
+        verify_receive(c,"shield-a-new.bin",pa)
+        verify_receive(c,"shield-b-new.bin",pb)
+        assert row(a,"shield-b-new.bin").count()==0
+        assert row(b,"shield-a-new.bin").count()==0
+        verify_ordinary_download(a,row(a,"shield-saved.bin"),"shield-saved.bin",saved_payload)
+        print("SHIELD_LOCAL_ISOLATION", flush=True)
+
+        # Authenticated refresh of the blocked member, then same-profile
+        # owner closes. Neither event may silently lift the local policy.
+        b.reload()
+        b.locator("#enter-room").click()
+        b.locator("#room-screen").wait_for(state="visible", timeout=30000)
+        for page in pages:
+            native_ready(page)
+        a.locator("#peer-list .device-row").filter(has_text="Shield Device B").get_by_text("已屏蔽",exact=True).wait_for()
+        assert "新设备已加入配对：Shield Device B" not in a.locator("#toast-message").text_content()
+        a.close()
+        native_ready(follower)
+        follower.locator("#peer-list .device-row").filter(has_text="Shield Device B").get_by_text("已屏蔽",exact=True).wait_for()
+        # Foreground mobile peer UI in English, including the action and status.
+        follower.locator("#room-language").click()
+        block_button(follower,"Unblock Shield Device B").wait_for()
+        assert "Blocked" in follower.locator("#peer-live-status").text_content()
+        assert follower.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        new_payload=b"fresh after authenticated reconnect"
+        share(b,"shield-resumed.bin",new_payload)
+        verify_receive(c,"shield-resumed.bin",new_payload)
+        assert row(follower,"shield-resumed.bin").count()==0
+        follower.locator("#receive-tab").click()
+        verify_ordinary_download(follower,row(follower,"shield-saved.bin"),"shield-saved.bin",saved_payload)
+        block_button(follower,"Unblock Shield Device B").click()
+        block_button(follower,"Block Shield Device B").wait_for(timeout=20000)
+        row(follower,"shield-resumed.bin").wait_for(timeout=20000)
+        assert follower.evaluate("names=>{const e=window.__rtcQueueEvidence(names);return !e.active && e.remaining===0 && e.verified===0}", ["shield-active.bin","shield-queued.bin"])
+        verify_receive(follower,"shield-resumed.bin",new_payload,label="Receive")
+        assert not errors,errors
+        print("PASS: native ordinary 3-peer local block, held receive/queue revoked, verified saves retained, two unaffected peer downloads, reconnect and mirrored takeover, safe unblocking", flush=True)
+    finally:
+        for context in contexts:
+            context.close()
+
+
 def app_attempt(browser, *, midpath=None):
     contexts = [browser.new_context(accept_downloads=True) for _ in range(2)]
     pages = []
@@ -1048,6 +1166,10 @@ def app_attempt(browser, *, midpath=None):
 with sync_playwright() as p:
     binary = os.getenv("CHROMIUM_BINARY")
     browser = p.chromium.launch(headless=True, **({"executable_path": binary} if binary else {}))
+    if os.getenv("SAMEWAVE_LOCAL_SHIELD_ONLY"):
+        shield_attempt(browser)
+        browser.close()
+        raise SystemExit(0)
     if os.getenv("SAMEWAVE_ORDINARY_DRAIN_REPLACEMENT_ONLY"):
         result = app_attempt(browser, midpath=unanswered_drain_attempt)
         print("ORDINARY_DRAIN_REPLACEMENT_RTC_RESULT", result, flush=True)
