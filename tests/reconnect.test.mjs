@@ -6542,6 +6542,8 @@ test('peer status is an atomic polite summary of current visible device states',
 
 test('arrival notice is localized and never repeated for resumes, duplicate presence or legacy servers', async () => {
   const t = harness();
+  t.run('connect({type:"enter",code:"5832",name:"Amber Fox"})');
+  t.FakeWebSocket.sockets[0].open();
   await t.run('handleServer({type:"welcome",code:"5832",id:"local",token:"token",generation:"g",name:"Amber Fox",peers:[{id:"old",name:"Old Peer",generation:"g1"}]})');
   assert.equal(t.run('lastToastText'), '');
   await t.run('handleServer({type:"peer-online",id:"new",name:"New Peer",generation:"g1",resumed:false})');
@@ -6669,4 +6671,33 @@ test('local shield unblocking fails closed on unavailable path, missing drain AC
   assert.ok(t.state.shielded.has('receiver'));assert.equal(a.shieldRelease,null);
   assert.equal(a.receiveDrain,null);
   assert.equal(t.run("sendPeer(state.peers.get('receiver'),{kind:'file-list',files:[]})"),false);
+});
+
+test('local shield re-attests after drain ACK and denies an unsafe changed path', async () => {
+  const {sender:t,a}=await linkedFilePeers();
+  a.channel.ordered=true;a.channel.send=()=>{};
+  t.run("currentRoomExitRevision=readRoomExitRevision(state.code);blockPeerFiles(state.peers.get('receiver'))");
+  await t.run("releasePeerShield(state.peers.get('receiver'))");
+  assert.ok(t.state.shielded.has('receiver'));
+  const nonce=a.receiveDrain.nonce;
+  t.run("inspectSelectedPath=async()=>({allowed:false})");
+  await t.run("receiveChannel(state.peers.get('receiver'),JSON.stringify({kind:'file-drain-ack',nonce:"+JSON.stringify(nonce)+"}))");
+  assert.ok(t.state.shielded.has('receiver'));
+  assert.equal(a.shieldRelease,null);assert.equal(a.receiveDrain,null);
+});
+test('local shield preserves known policy on live-owner read fault, but an uncertain resumed owner denies file exchange until successful retry', async () => {
+  const {sender:t,a}=await linkedFilePeers();
+  a.channel.send=()=>{};
+  t.run("currentRoomExitRevision=readRoomExitRevision(state.code);blockPeerFiles(state.peers.get('receiver'));window.oldGet=window.localStorage.getItem;window.localStorage.getItem=k=>{if(k.startsWith('samewave-shields:'))throw Error('denied');return window.oldGet(k)}");
+  await t.run("handleServer({type:'welcome',code:state.code,id:state.id,token:state.token,generation:'same-owner',name:'Amber Fox',peers:[]})");
+  assert.ok(t.state.shielded.has('receiver'));assert.equal(t.state.shieldPolicyUncertain,false);
+  // Equivalent to a newly promoted tab with stale/omitted snapshot policy.
+  t.run("state.shieldPolicyKnown=false;state.shielded.clear()");
+  await t.run("handleServer({type:'welcome',code:state.code,id:state.id,token:state.token,generation:'promoted-owner',name:'Amber Fox',peers:[]})");
+  assert.equal(t.state.shieldPolicyUncertain,true);
+  assert.equal(t.run("peerTransferReady(state.peers.get('receiver'))"),false);
+  assert.equal(t.run("sendPeer(state.peers.get('receiver'),{kind:'file-list',files:[]})"),false);
+  t.run("window.localStorage.getItem=window.oldGet;retryShieldPolicy()");
+  assert.equal(t.state.shieldPolicyUncertain,false);
+  assert.ok(t.state.shielded.has('receiver'));
 });

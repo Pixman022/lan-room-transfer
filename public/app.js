@@ -120,6 +120,8 @@ const englishMessages = {
   '连接暂未就绪，仍保持屏蔽，请稍后重试':'Still blocked. Wait for the connection and try again.',
   '无法安全解除屏蔽，请稍后重试':'Could not safely unblock. Try again later.',
   '已屏蔽所有设备':'All devices blocked',
+  '屏蔽设置待确认':'Block settings unconfirmed',
+  '无法确认屏蔽设置，请检查浏览器存储权限后重试':'Could not confirm block settings. Check browser storage permissions and retry.',
   "配对码必须是 4–16 位字母或数字": "Enter a 4–16 character alphanumeric pairing code.",
   "配对码需要 4–16 位字母或数字": "Enter a 4–16 character alphanumeric pairing code.",
   "配对设备已达到上限": "The device limit has been reached.",
@@ -409,7 +411,7 @@ const state = {
   ws: null, code: '', id: '', token: '', generation: '', leaving: false, peers: new Map(),
   outbound: new Map(), ownOffers: [], offers: new Map(), jobs: [], queue: [], active: null,
   signalErrors: 0, lastSignalError: '', lastRoomEntry: null,
-  shielded: new Set(),
+  shielded: new Set(), shieldPolicyKnown:false, shieldPolicyUncertain:false,
 };
 
 // Serialize file selections at the transport owner, including mirrored tabs.
@@ -439,7 +441,7 @@ function readLocalShields(code, id, fallback = new Set()) {
     if (stored?.id === id && stored.revision === readRoomExitRevision(code) &&
         Array.isArray(stored.peers) && stored.peers.every(value =>
           typeof value === 'string' && value.length > 0 && value.length <= 128)) return new Set(stored.peers);
-    return fallback;
+    return new Set();
   } catch { return fallback; }
 }
 function persistLocalShields(next) {
@@ -455,7 +457,25 @@ function persistLocalShields(next) {
 function peerShielded(peer) {
   return Boolean(peer && (mirroredRoom ? peer.shielded : state.shielded.has(peer.id)));
 }
-function peerTransferReady(peer) { return Boolean(peer?.ready && !peerShielded(peer)); }
+function shieldPolicyUncertain(peer) {
+  return mirroredRoom ? Boolean(peer?.shieldPolicyUncertain) : state.shieldPolicyUncertain;
+}
+function fileExchangeBlocked(peer) { return peerShielded(peer) || shieldPolicyUncertain(peer); }
+function peerTransferReady(peer) { return Boolean(peer?.ready && !fileExchangeBlocked(peer)); }
+function retryShieldPolicy() {
+  if (!state.shieldPolicyUncertain || mirroredRoom || !roomPresenceConfirmed()) return;
+  const loaded = readLocalShields(state.code,state.id,null);
+  if (!loaded) { notify('无法确认屏蔽设置，请检查浏览器存储权限后重试','error'); return; }
+  state.shielded = loaded;
+  state.shieldPolicyUncertain = false;
+  state.shieldPolicyKnown = true;
+  for (const id of loaded) cancelShieldedJobs(id);
+  for (const peer of state.peers.values()) {
+    syncSharedOffers(peer);
+    requestSharedOffers(peer,true);
+  }
+  renderPeers();renderRoomFiles();broadcastRoomHandoff();broadcastRoomView();
+}
 // Only fixed readiness and ordered-drain controls, no file metadata.
 const SHIELD_TRANSPORT_CONTROLS = new Set(['ready','route-proof','route-proof-request','file-drain-request','file-drain-ack']);
 function cancelShieldedJobs(id) {
@@ -494,7 +514,7 @@ function resetShieldRelease(peer) {
   peer.shieldRelease = null;
 }
 function blockPeerFiles(peer) {
-  if (state.peers.get(peer.id) !== peer || peerShielded(peer) || !roomPresenceConfirmed()) return;
+  if (state.peers.get(peer.id) !== peer || fileExchangeBlocked(peer) || !roomPresenceConfirmed()) return;
   const next = new Set(state.shielded).add(peer.id);
   if (!persistLocalShields(next)) { shieldFailure(); return; }
   // A stream cancel identifies only the already-authorized active stream.
@@ -516,7 +536,7 @@ function blockPeerFiles(peer) {
 }
 async function releasePeerShield(peer) {
   if (state.peers.get(peer.id) !== peer || !peerShielded(peer) || peer.shieldRelease ||
-      !roomPresenceConfirmed()) return;
+      state.shieldPolicyUncertain || !roomPresenceConfirmed()) return;
   if (!peer.ready || !peer.verified || peer.channel?.readyState !== 'open' ||
       peer.channel.ordered !== true || peer.sending.size) {
     notify('连接暂未就绪，仍保持屏蔽，请稍后重试', 'info'); return;
@@ -535,11 +555,21 @@ async function releasePeerShield(peer) {
   peer.receiveDrain = {nonce:null, timer:null, tries:0, failed:false};
   beginReceiveDrain(peer);
 }
-function completeShieldRelease(peer) {
+async function completeShieldRelease(peer) {
   const release = peer.shieldRelease;
   if (!release || state.peers.get(peer.id) !== peer) return;
   if (peer.channel !== release.channel || !peer.ready || !peerShielded(peer) || !roomPresenceConfirmed()) {
     resetShieldRelease(peer); renderPeers(); return;
+  }
+  // The route can change while awaiting the ordered barrier. Re-attest
+  // the current path after the ACK; the policy remains closed across await.
+  let verdict;
+  try { verdict = await inspectPeerPath(peer); } catch { /* Stay shielded. */ }
+  if (state.peers.get(peer.id) !== peer || peer.shieldRelease !== release) return;
+  if (!verdict?.allowed || peer.channel !== release.channel || !peer.ready || !peer.verified ||
+      !roomPresenceConfirmed()) {
+    resetShieldRelease(peer); renderPeers();
+    notify('无法安全解除屏蔽，请稍后重试','error'); return;
   }
   const next = new Set(state.shielded);
   next.delete(peer.id);
@@ -559,6 +589,11 @@ function completeShieldRelease(peer) {
 async function choosePeerShield(id) {
   const peer = state.peers.get(id), mirror = mirroredRoom, code = state.code;
   if (!peer || peer.shieldRelease || !roomPresenceConfirmed() || mirrorActionsUnavailable()) return;
+  if (shieldPolicyUncertain(peer)) {
+    if (mirror) sendMirrorAction({kind:'shield-retry',ownerTabId:mirror.transportTabId});
+    else retryShieldPolicy();
+    return;
+  }
   const shield = !peerShielded(peer), revision = currentRoomExitRevision;
   if (shield && !await confirmAction(tr('屏蔽设备','Block device'),
       tr('仅停止本设备与该设备的文件分享和接收，不会将其移出配对。相关传输将停止，已分享的信息和已接收的数据无法撤回。对方以新身份加入时，需重新屏蔽。',
@@ -633,6 +668,7 @@ function roomViewSnapshot() {
     peers: [...state.peers.values()].map(peer => ({
       id: peer.id, name: peer.name, ready: peerTransferReady(peer), reason: peer.reason,
       shielded:peerShielded(peer), shieldRelease:Boolean(peer.shieldRelease),
+      shieldPolicyUncertain:state.shieldPolicyUncertain,
       receiveRetryGate: ownerReceiveRetryGate(peer),
       ...(QA_MODE && ownerRoomChannel?.saveChannel && peerTransferReady(peer) && peer.verified &&
           peer.channel?.ordered === true && peer.channel.readyState === 'open' && peer.streamChannelId ?
@@ -832,6 +868,7 @@ function closeMirroredRoom() {
   mirroredRoom = null;
   state.code = ''; state.generation = ''; state.lastRoomEntry = null;
   state.id = ''; state.token = '';
+  state.shielded.clear();state.shieldPolicyKnown=state.shieldPolicyUncertain=false;
   state.peers.clear(); state.ownOffers = []; state.offers.clear();
   state.jobs = []; state.queue = []; state.active = null;
   showRoom(false);
@@ -881,6 +918,9 @@ function promoteMirroredRoom(mirror) {
   state.code = mirror.code;
   state.id = mirror.session?.id || '';
   state.shielded = new Set(mirror.shielded || (view.peers || []).filter(peer => peer.shielded).map(peer => peer.id));
+  // A queued Web Lock can be granted before the last broadcast is delivered.
+  // Require an authoritative storage read before permitting a resumed owner.
+  state.shieldPolicyKnown = false;
   state.token = mirror.session?.token || '';
   state.generation = '';
   state.lastRoomEntry = view.roomEntry;
@@ -1006,6 +1046,9 @@ function handleMirroredAction(action, tabId) {
     case 'share': if (Array.isArray(action.files)) shareFiles(action.files, tabId); break;
     case 'withdraw': withdrawSharedFile(action.offerId, action.fileId); break;
     case 'accept': if (offer && file && peerTransferReady(state.peers.get(offer.peerId))) acceptFile(offer, file); break;
+    case 'shield-retry':
+      if (action.ownerTabId===localRoomTabId) retryShieldPolicy();
+      break;
     case 'shield': {
       const peer = state.peers.get(action.peerId);
       if (action.ownerTabId !== localRoomTabId || !peer || typeof action.blocked !== 'boolean') break;
@@ -1283,7 +1326,8 @@ function updateConnectionSummary() {
   const peers = [...state.peers.values()];
   const ready = peers.filter(peerTransferReady).length;
   status.textContent = uiText(!peers.length ? '等待其他设备'
-    : peers.every(peerShielded) ? '已屏蔽所有设备'
+    : peers.some(shieldPolicyUncertain) ? '屏蔽设置待确认'
+      : peers.every(peerShielded) ? '已屏蔽所有设备'
       : ready === peers.length ? '文件直连就绪'
         : ready ? '部分设备可直传' : '直连未就绪');
   status.dataset.state = !peers.length ? 'room' : ready === peers.length ? 'ready' : 'waiting';
@@ -1325,7 +1369,11 @@ function drainAckDispositionSnapshot(peer) {
   };
 }
 function sendPeer(peer, control) {
-  if (peerShielded(peer) && !SHIELD_TRANSPORT_CONTROLS.has(control.kind)) return false;
+  // For a canceled, already-authorized sender only, the terminal notice
+  // references its previously disclosed ID and completes remote cancellation.
+  const canceledTerminal = ['file-canceled','stream-canceled'].includes(control.kind) &&
+    peer?.sending?.get(control.fileId)?.cancelled === true;
+  if (fileExchangeBlocked(peer) && !SHIELD_TRANSPORT_CONTROLS.has(control.kind) && !canceledTerminal) return false;
   if (!peer?.ready || peer.channel?.readyState !== 'open') {
     if (TRANSFER_CONTROLS.has(control.kind)) countTransfer(peer, 'send-unavailable');
     return false;
@@ -1706,7 +1754,14 @@ async function handleServer(msg) {
       reconnectAttempts = 0;
       const sameMember = state.code === msg.code && state.id === msg.id;
       state.code = msg.code; state.id = msg.id; state.token = msg.token; state.generation = msg.generation;
-      state.shielded = readLocalShields(msg.code, msg.id, sameMember ? state.shielded : new Set());
+      const loadedShields = readLocalShields(msg.code,msg.id,null);
+      // An existing live owner can retain its known state through a storage
+      // read failure. A newly resumed/replacement owner cannot trust an
+      // incomplete mirror snapshot or pretend there was no prior shield.
+      state.shieldPolicyUncertain = !loadedShields && state.lastRoomEntry === 'resumed' &&
+        !(sameMember && state.shieldPolicyKnown);
+      state.shieldPolicyKnown = !state.shieldPolicyUncertain;
+      state.shielded = loadedShields ?? (sameMember ? state.shielded : new Set());
       // A follower's coalesced snapshot may predate the shield.
       for (const id of state.shielded) cancelShieldedJobs(id);
       noteSignalTransition('entry', state.lastRoomEntry);
@@ -1721,7 +1776,8 @@ async function handleServer(msg) {
         state.ws?.send(JSON.stringify({ type: 'rename', name: currentDeviceName }));
       }
       feedback('');
-      if (restored) notify(msg.created === true
+      if (state.shieldPolicyUncertain) notify('无法确认屏蔽设置，请检查浏览器存储权限后重试','error');
+      else if (restored) notify(msg.created === true
         ? '原配对已结束，已使用原配对码建立新连接，正在重新建立 P2P 直连'
         : '连接已恢复，正在重建 P2P 直连');
       for (const other of msg.peers) await createPeer(other.id, other.name, true, other.generation);
@@ -2320,7 +2376,7 @@ function attachChannel(peer, channel) {
 
 async function receiveChannel(peer, data) {
   if (typeof data !== 'string') {
-    if (peerShielded(peer)) return;
+    if (fileExchangeBlocked(peer)) return;
     handleBinary(peer, data);
     return;
   }
@@ -2330,7 +2386,7 @@ async function receiveChannel(peer, data) {
   // JSON syntax alone does not establish a valid P2P control envelope.
   if (!msg || typeof msg !== 'object' || Array.isArray(msg) ||
       typeof msg.kind !== 'string') return;
-  if (peerShielded(peer) && !SHIELD_TRANSPORT_CONTROLS.has(msg.kind)) return;
+  if (fileExchangeBlocked(peer) && !SHIELD_TRANSPORT_CONTROLS.has(msg.kind)) return;
   tracePeer(peer, 'datachannel.receive', { message: msg });
   if (TRANSFER_CONTROLS.has(msg.kind)) countTransfer(peer, msg.kind + ':received');
   if (msg.kind === 'ready') {
@@ -2429,7 +2485,7 @@ async function receiveChannel(peer, data) {
     noteDrainAckDisposition(peer, 'accepted');
     clearTimeout(drain.timer);
     peer.receiveDrain = null;
-    if (peer.shieldRelease) completeShieldRelease(peer);
+    if (peer.shieldRelease) await completeShieldRelease(peer);
     else requestSharedOffers(peer, true);
   } else if (msg.kind === 'file-list') {
     if (peer.receiveDrain) {
@@ -2659,7 +2715,7 @@ function appendLargeReceiveFrame(parts, data) {
 }
 
 function handleBinary(peer, data) {
-  if (peerShielded(peer)) return;
+  if (fileExchangeBlocked(peer)) return;
   const job = state.active;
   if (job?.streamSession?.peer === peer) {
     handleStreamReceiveBinary(job, data);
@@ -2798,7 +2854,7 @@ async function requireTransferPath(peer, token, phase) {
 }
 
 async function startSendingFile(peer, request) {
-  if (peerShielded(peer)) return;
+  if (fileExchangeBlocked(peer)) return;
   const offer = state.outbound.get(request.offerId);
   const file = offer?.get(request.fileId);
   const stream = request.kind === 'stream-request';
@@ -3639,7 +3695,7 @@ function restartHandoffReceives(offer) {
   } else if (expired) renderRoomFiles();
 }
 function acceptFile(offer, file) {
-  if (peerShielded(state.peers.get(offer.peerId))) return;
+  if (fileExchangeBlocked(state.peers.get(offer.peerId))) return;
   if (state.jobs.some(job => job.streamMode && job.peerId === offer.peerId &&
       job.offerId === offer.offerId && job.fileId === file.id)) return;
   if (mirroredRoom) {
@@ -3963,6 +4019,7 @@ function clearReceiveRecord(job) {
   forgetReceiveRecord(job, '已清除接收记录');
 }
 function ownerReceiveRetryGate(peer) {
+  if (shieldPolicyUncertain(peer)) return 'shield-policy-unknown';
   if (peerShielded(peer)) return 'shielded';
   if (peer.receiveDrain?.failed) return 'pair-again';
   if (peer.ready && !peer.receiveDrain) return 'ready';
@@ -4331,6 +4388,7 @@ function peerDisplayName(peer) {
 // Fixed, user-facing readiness labels; never echo browser exception text
 // or candidate addresses in ordinary diagnostics or the peer subtitle.
 function peerReadinessText(peer) {
+  if (shieldPolicyUncertain(peer)) return '屏蔽设置待确认';
   if (peerShielded(peer)) return peer.shieldRelease ? '正在解除屏蔽' : '已屏蔽';
   if (peer.ready) return '可直传';
   const reason = String(peer.reason || '');
@@ -4422,7 +4480,7 @@ function renderPeers() {
     info.append(nameLabel);
     row.append(info);
     const connected = present && peerTransferReady(peer);
-    const status = peerShielded(peer) ? peerReadinessText(peer) : !present ? '在线状态待确认' : peerReadinessText(peer);
+    const status = fileExchangeBlocked(peer) ? peerReadinessText(peer) : !present ? '在线状态待确认' : peerReadinessText(peer);
     const tone = connected ? 'ready' : !present ? 'unknown'
       : ['直连检查未通过', '直连暂不可用'].includes(status) ? 'failed' : 'waiting';
     const displayStatus = ({
@@ -4432,14 +4490,15 @@ function renderPeers() {
       '直连暂不可用':tr('暂不可直传','Transfer unavailable'),
       '在线状态待确认':tr('状态待确认','Unconfirmed'),
       '已屏蔽':tr('已屏蔽','Blocked'),
+      '屏蔽设置待确认':tr('屏蔽设置待确认','Block settings unconfirmed'),
       '正在解除屏蔽':tr('正在解除屏蔽','Unblocking'),
     })[status] || uiText(status);
     row.append(elem('span', 'device-status ' + tone, displayStatus));
-    const blocked = peerShielded(peer);
-    const shieldButton = addButton(row, blocked ? tr('解除','Unblock') : tr('屏蔽','Block'),
+    const blocked = peerShielded(peer), uncertain = shieldPolicyUncertain(peer);
+    const shieldButton = addButton(row, uncertain ? tr('重试','Retry') : blocked ? tr('解除屏蔽','Unblock') : tr('屏蔽','Block'),
       () => void choosePeerShield(peer.id), 'quiet-button peer-shield-button');
     shieldButton.dataset.shieldPeer = peer.id;
-    shieldButton.setAttribute('aria-label', blocked
+    shieldButton.setAttribute('aria-label', uncertain ? tr('重新读取屏蔽设置','Retry block settings') : blocked
       ? tr(`解除屏蔽 ${nameLabel.textContent}`, `Unblock ${nameLabel.textContent}`)
       : tr(`屏蔽 ${nameLabel.textContent}`, `Block ${nameLabel.textContent}`));
     shieldButton.disabled = !present || mirrorActionsUnavailable();
@@ -5145,6 +5204,7 @@ function renderRoomFiles() {
           'The previous transfer did not finish. Pair again.');
         else if (retryGate === 'unavailable') statusText = tr('直连暂不可用，请重新配对',
           'Direct connection unavailable. Pair again.');
+        else if (retryGate === 'shield-policy-unknown') statusText = tr('屏蔽设置待确认','Block settings unconfirmed');
         else if (retryGate === 'shielded') statusText = tr('已屏蔽该设备','Device blocked');
         else if (retryGate === 'waiting') statusText = tr('暂无法重试，等待直连就绪',
           'Retry unavailable until the devices reconnect.');
@@ -5519,6 +5579,7 @@ function leaveRoomLocally() {
   }
   state.peers.clear();
   state.shielded.clear();
+  state.shieldPolicyKnown = state.shieldPolicyUncertain = false;
   state.code = ''; state.id = ''; state.token = '';
   state.generation = ''; state.lastRoomEntry = null;
   closedTransferHistory.length = 0;

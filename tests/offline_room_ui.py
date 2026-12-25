@@ -999,7 +999,7 @@ with sync_playwright() as playwright:
             return d.state.peers.get('peer-2') === peer;
         }''')
         assert page.locator('#peer-list .device-row').count() == 3
-        assert page.locator('#peer-list button').count() == 0
+        assert page.locator('#peer-list .peer-shield-button:disabled').count() == 3
         # Fake ready peers do not override the intentionally missing WebSocket:
         # a room cannot claim full connectivity with signalling disconnected.
         assert page.locator('#connection-status').inner_text() == '正在恢复连接'
@@ -1031,6 +1031,17 @@ with sync_playwright() as playwright:
         assert page.locator('#peer-list .device-row strong').all_inner_texts() == device_order
         assert page.locator('#device-count').inner_text() == '3 台'
         assert page.locator('#shared-availability').is_hidden()
+        assert page.locator('#peer-list .peer-shield-button:enabled').count() == 3
+        shield_button=page.locator('#peer-list .peer-shield-button').first
+        assert shield_button.bounding_box()["width"]>=44 and shield_button.bounding_box()["height"]>=44
+        shield_button.focus()
+        page.evaluate("state.shielded.add('peer-2');renderPeers()")
+        assert page.locator('#peer-list .device-status').filter(has_text='已屏蔽').count()==1
+        assert page.locator('#peer-list .peer-shield-button').filter(has_text='解除屏蔽').count()==1
+        assert page.evaluate("document.activeElement?.dataset?.shieldPeer") == 'peer-1'
+        assert '已屏蔽' in page.locator('#peer-live-status').text_content()
+        page.evaluate("state.shielded.clear();renderPeers()")
+        assert page.locator('#peer-list .device-status.ready').count()==2
         # Failure remains separate from active connection attempts. The
         # presentation must not alter the peer's canonical ready flag.
         page.evaluate("""() => {
