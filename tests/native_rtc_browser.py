@@ -251,6 +251,8 @@ window.__rtcReleaseSource=()=>{
 window.__rtcCloseSignal=()=>state.ws.close();
 window.__rtcDrainSnapshot=()=>diagnosticsSnapshot().peers[0].transfer;
 window.__rtcClosedTransfers=()=>diagnosticsSnapshot().closedTransferHistory;
+// Observe only these synthetic fixtures from within the app module scope.
+window.__rtcBatchOutcomes=names=>names.map(name=>receiveJobOutcome(state.jobs.find(j=>j.name===name)));
 window.__rtcObserveBatch=names=>{
   const original=startSendingFile, requests=[];
   startSendingFile=(peer, request)=>{
@@ -708,7 +710,7 @@ def unanswered_drain_attempt(a, b):
     assert evidence["stallRecoveries"] == 1 and evidence["lastStallOrigin"] == "receiver", evidence
     requests = a.evaluate("window.__rtcEndBatch()")
     assert requests == [[1,0],[1,offset],[2,0],[3,0],[4,0],[5,0],[6,0]], requests
-    records = b.evaluate("names => names.map(name => receiveJobOutcome(state.jobs.find(j=>j.name===name)))", names)
+    records = b.evaluate("names => window.__rtcBatchOutcomes(names)", names)
     assert [r["connectionRestarts"] for r in records] == [1,0,0,0,0,0], records
     assert all(r["phase"] == "verified" and r["saveReady"] for r in records), records
     print("DRAIN_REPLACEMENT_BATCH", json.dumps({"requests": requests, "downloadsByteAndSha256Verified": 6,
