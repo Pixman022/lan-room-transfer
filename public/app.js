@@ -350,6 +350,7 @@ function uiText(text) {
   }
   if ((match = /^连接中断，将在 (\d+) 秒后自动恢复…$/.exec(value))) return `Connection interrupted. Reconnecting in ${match[1]} s…`;
   if ((match = /^连接已恢复，正在重新接收 (\d+) 个未完成文件$/.exec(value))) return `Connection restored. Receiving ${match[1]} unfinished files again.`;
+  if ((match = /^新设备已加入配对：(.*)$/.exec(value))) return `New device joined: ${match[1]}`;
   if ((match = /^(.*) 分享了 (\d+) 个文件$/.exec(value))) return `${match[1]} shared ${match[2]} file(s).`;
   if ((match = /^邀请链接：(.*)$/.exec(value))) return `Invite link: ${match[1]}`;
   if ((match = /^恢复传输受阻，(\d+) 秒后自动重试（(\d+\/\d+)）$/.exec(value))) return `Receive interrupted. Retrying in ${match[1]} s (${match[2]})`;
@@ -1559,7 +1560,13 @@ async function handleServer(msg) {
       renderPeers(); renderRoomFiles(); renderSentFiles(); break;
     }
     case 'peer-online':
-      if (msg.id !== state.id) await createPeer(msg.id, msg.name, false, msg.generation);
+      if (msg.id !== state.id) {
+        const arrived = msg.resumed === false && !state.peers.has(msg.id);
+        await createPeer(msg.id, msg.name, false, msg.generation);
+        // The server distinguishes a new member from authenticated resumption.
+        // The welcome inventory and older servers (no field) never emit arrivals.
+        if (arrived) notify(`新设备已加入配对：${msg.name}`);
+      }
       renderPeers(); break;
     case 'peer-offline':
       dropPeer(msg.id, msg.generation);

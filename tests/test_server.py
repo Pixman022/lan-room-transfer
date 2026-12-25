@@ -704,6 +704,7 @@ class SignallingTests(AioHTTPTestCase):
         original_online = await a.receive_json()
         self.assertEqual(original_online["type"], "peer-online")
         self.assertEqual(original_online["generation"], first_b["generation"])
+        self.assertIs(original_online["resumed"], False)
 
         # The replacement arrives before the old websocket has fully closed.
         new_b = await self.client.ws_connect("/ws", headers=origin)
@@ -718,6 +719,7 @@ class SignallingTests(AioHTTPTestCase):
         online = await a.receive_json()
         self.assertEqual(online["type"], "peer-online")
         self.assertEqual(online["generation"], resumed["generation"])
+        self.assertIs(online["resumed"], True)
         await asyncio.sleep(0.04)
         members = self.app["registry"].rooms["REJOIN"].online()
         self.assertEqual(len(members), 2)

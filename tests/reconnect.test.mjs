@@ -6538,3 +6538,22 @@ test('peer status is an atomic polite summary of current visible device states',
   t.run("showRoom(false);renderPeers()");
   assert.equal(t.elements.get('peer-live-status').textContent,'');
 });
+
+test('arrival notice is localized and never repeated for resumes, duplicate presence or legacy servers', async () => {
+  const t = harness();
+  await t.run('handleServer({type:"welcome",code:"5832",id:"local",token:"token",generation:"g",name:"Amber Fox",peers:[{id:"old",name:"Old Peer",generation:"g1"}]})');
+  assert.equal(t.run('lastToastText'), '');
+  await t.run('handleServer({type:"peer-online",id:"new",name:"New Peer",generation:"g1",resumed:false})');
+  assert.equal(t.elements.get('toast-message').textContent, '新设备已加入配对：New Peer');
+  const timer = t.run('toastTimer');
+  await t.run('handleServer({type:"peer-online",id:"new",name:"New Peer",generation:"g1",resumed:false})');
+  assert.equal(t.run('toastTimer'), timer);
+  await t.run('handleServer({type:"peer-offline",id:"new",generation:"g1"})');
+  await t.run('handleServer({type:"peer-online",id:"new",name:"New Peer",generation:"g2",resumed:true})');
+  assert.equal(t.run('toastTimer'), timer);
+  await t.run('handleServer({type:"peer-online",id:"legacy",name:"Legacy",generation:"g1"})');
+  assert.equal(t.run('toastTimer'), timer);
+  t.run('homeEnglish = true');
+  await t.run('handleServer({type:"peer-online",id:"next",name:"Next Peer",generation:"g1",resumed:false})');
+  assert.equal(t.elements.get('toast-message').textContent, 'New device joined: Next Peer');
+});

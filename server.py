@@ -410,7 +410,8 @@ async def ws_session(request, ip, ws, joined):
                     # can reach a browser before its peer object exists and be dropped.
                     # The existing member's WebSocket preserves this message order.
                     await announce(room, {"type": "peer-online", "id": member.id,
-                                          "generation": member.generation, "name": member.name}, member.id)
+                                          "generation": member.generation, "name": member.name,
+                                          "resumed": resumed}, member.id)
                     await send(ws, {"type": "welcome", "code": room.code, "id": member.id,
                                     "generation": member.generation, "token": member.token,
                                     "name": member.name, "peers": peers, "created": created})
