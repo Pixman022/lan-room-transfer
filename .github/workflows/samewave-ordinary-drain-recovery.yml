@@ -1,0 +1,36 @@
+name: Samewave ordinary drain recovery gate
+on:
+  push:
+    branches: [qa/samewave-ordinary-drain-recovery]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  drain-replacement:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Require bounded safe replacement and terminal failure guards
+        run: node --test --test-name-pattern='receiver stall with three unanswered drain requests|drain replay: all three|sender resends its pending ordered' tests/reconnect.test.mjs
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: |
+          pip install -r requirements.txt 'playwright>=1.55,<2'
+          python -m playwright install --with-deps chromium
+      - name: Require actual six-file verified native ordinary downloads
+        run: |
+          python server.py &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8765/health >/dev/null; then break; fi
+            sleep .3
+          done
+          SAMEWAVE_ORDINARY_DRAIN_REPLACEMENT_ONLY=1 python -u tests/native_rtc_browser.py

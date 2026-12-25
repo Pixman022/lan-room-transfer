@@ -69,6 +69,10 @@ function rememberClosedTransfer(peer, cause) {
     pathRechecksFailed: events['route-check-failed'] || 0,
     lastFailedPath: peer.lastFailedPath || null,
     binaryIgnored: events['binary-ignored'] || 0,
+    ...(events['drain-reconnect'] ? {
+      drainReconnects: events['drain-reconnect'],
+      drainRequestsSent: events['file-drain-request:sent'] || 0,
+    } : {}),
     ...(events['file-drain-ack:received'] ? {
       drainAcksReceived: events['file-drain-ack:received'],
       drainAckDisposition: drainAckDispositionSnapshot(peer),
@@ -2811,7 +2815,12 @@ async function startSendingFile(peer, request) {
 // reconnection path instead of issuing a terminal file error over the old
 // channel. Raw binary frames have no attempt ID; don't reuse that channel.
 function recoverSendAfterPathSettling(peer, channel, token) {
-  if (token.stream || token.cancelled || state.peers.get(peer.id) !== peer ||
+  return !token.stream && !token.cancelled &&
+    replaceOrdinaryChannel(peer, channel, 'route-check-reconnect');
+}
+
+function replaceOrdinaryChannel(peer, channel, event) {
+  if (state.peers.get(peer.id) !== peer ||
       state.leaving || !peer.ready || !peer.verified || !peer.localReadySent ||
       !peer.remoteReady || peer.readyAt == null || peer.channel !== channel ||
       channel?.ordered !== true || channel.readyState !== 'open' ||
@@ -2819,7 +2828,7 @@ function recoverSendAfterPathSettling(peer, channel, token) {
       !Number.isInteger(peer.attempt) || peer.attempt < 1 || peer.attempt >= PEER_MAX_ATTEMPTS ||
       (state.active?.peerId === peer.id && state.active.streamMode)) return false;
   try { channel.close(); } catch { return false; }
-  countTransfer(peer, 'route-check-reconnect');
+  countTransfer(peer, event);
   // onclose runs asynchronously. Stop immediately so no send or new job
   // enters the closing channel; the peer's onclose also retains its prefix.
   peer.ready = false;
@@ -3171,6 +3180,15 @@ function beginReceiveDrain(peer) {
       drain.failed = true;
       drain.deadlineExpired = true;
       drain.timer = null;
+      // A still-open stalled channel may never deliver the ordered ACK.
+      // Never reuse it. Preserve the existing recovery deadline and queue
+      // only if a fresh, independently verified connection can be attempted.
+      const stalled = drain.stalledJob;
+      drain.stalledJob = null;
+      if (stalled?.recovering && !stalled.cancelled &&
+          state.jobs.includes(stalled) && stalled.peerId === peer.id &&
+          Date.now() < stalled.peerRecoveryUntil && !peer.sending.size &&
+          replaceOrdinaryChannel(peer, peer.channel, 'drain-reconnect')) return;
       for (const job of state.jobs) {
         if (job.peerId !== peer.id || !job.recovering) continue;
         clearTimeout(job.handoffRetryTimer);
@@ -3526,6 +3544,7 @@ function recoverStalledReceive(job, peer, origin) {
   peer.ready = false;
   peer.reason = '正在检查 P2P 连接';
   suspendReceivesForSignalRecovery(peer);
+  if (peer.receiveDrain && job.recovering) peer.receiveDrain.stalledJob = job;
   void restorePeerAfterTransientDisconnect(peer);
   return true;
 }

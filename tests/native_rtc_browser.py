@@ -249,6 +249,21 @@ window.__rtcReleaseSource=()=>{
   release();
 };
 window.__rtcCloseSignal=()=>state.ws.close();
+window.__rtcDrainSnapshot=()=>diagnosticsSnapshot().peers[0].transfer;
+window.__rtcClosedTransfers=()=>diagnosticsSnapshot().closedTransferHistory;
+window.__rtcObserveBatch=names=>{
+  const original=startSendingFile, requests=[];
+  startSendingFile=(peer, request)=>{
+    const file=state.outbound.get(request.offerId)?.get(request.fileId);
+    const index=names.indexOf(file?.name);
+    if(index>=0) requests.push([index+1,request.offset ?? 0]);
+    return original(peer,request);
+  };
+  window.__rtcEndBatch=()=>{
+    startSendingFile=original;
+    return requests;
+  };
+};
 window.__rtcStallWaiting=()=>{
   const peer=pinned?.peer,job=pinned?.job;
   return !!job?.recovering && job.stallRecoveryCount===1 &&
@@ -659,6 +674,48 @@ def receive_stall_attempt(a, b):
           json.dumps(evidence, ensure_ascii=False), flush=True)
 
 
+def unanswered_drain_attempt(a, b):
+    # Keep a real source read outstanding through all three drain requests.
+    # The old sender cannot ACK until the read returns. No peer, path check,
+    # timer, ACK or channel is replaced by the test.
+    offset = 9 * 1024 * 1024 + 256 * 1024
+    fixtures = [("drain-first.bin", bytes(range(253)) * 41000 + b"!")]
+    fixtures += [(f"drain-next-{i}.bin", bytes([i]) * size)
+                 for i, size in enumerate([65537, 8193, 32768, 1, 0], start=1)]
+    names = [name for name, _ in fixtures]
+    a.evaluate("names => window.__rtcObserveBatch(names)", names)
+    _, pinned = stage_gated_receive(a, b, *fixtures[0], fixtures[1:], offset=offset)
+    before = b.evaluate("window.__rtcDrainSnapshot()")
+    try:
+        a.wait_for_function("() => window.__rtcOldSendCancelled()", timeout=45000)
+        b.wait_for_function("() => window.__rtcClosedTransfers().some(t=>t.drainReconnects)",
+                            timeout=35000)
+        history = b.evaluate("window.__rtcClosedTransfers()")
+        closed = next(t for t in reversed(history) if t.get("drainReconnects"))
+        assert closed["drainRequestsSent"] - before["drainRequestsSent"] == 3, closed
+        assert closed.get("drainAcksReceived", 0) == before["drainAcksReceived"], closed
+        assert closed["requestsSent"] == before["requestsSent"], closed
+    finally:
+        a.evaluate("window.__rtcReleaseSource()")
+    for name, data in fixtures:
+        row = b.locator("#incoming-requests .file-row").filter(has_text=name)
+        verify_ordinary_download(b, row, name, data)
+    evidence = b.evaluate("name => window.__rtcStallResult(name)", names[0])
+    assert all(evidence[k] for k in ("sameJob","sameSocket","verified","native","saved")), evidence
+    assert not evidence["samePeer"] and not evidence["sameChannel"], evidence
+    assert evidence["disconnects"] == pinned["disconnects"], evidence
+    assert evidence["resumedBytes"] == offset and evidence["resumeCount"] == 1, evidence
+    assert evidence["stallRecoveries"] == 1 and evidence["lastStallOrigin"] == "receiver", evidence
+    requests = a.evaluate("window.__rtcEndBatch()")
+    assert requests == [[1,0],[1,offset],[2,0],[3,0],[4,0],[5,0],[6,0]], requests
+    records = b.evaluate("names => names.map(name => receiveJobOutcome(state.jobs.find(j=>j.name===name)))", names)
+    assert [r["connectionRestarts"] for r in records] == [1,0,0,0,0,0], records
+    assert all(r["phase"] == "verified" and r["saveReady"] for r in records), records
+    print("DRAIN_REPLACEMENT_BATCH", json.dumps({"requests": requests, "downloadsByteAndSha256Verified": 6,
+          "drainRequests": 3, "acks": 0, **evidence}), flush=True)
+    return "passed"
+
+
 def midpath_recovery_attempt(a, b):
     endpoints = [(a, b), (b, a)]
     initial = [page.evaluate("() => window.__rtcCurrentMidPath()") for page, _ in endpoints]
@@ -906,7 +963,7 @@ def app_attempt(browser, *, midpath=None):
                 route, boundary=midpath in (midpath_boundary_attempt, midpath_bidirectional_attempt)))
             page = context.new_page()
             page.on("pageerror", lambda err: errors.append(str(err)))
-            page.goto(BASE + "/?qa=1")
+            page.goto(BASE + ("/" if midpath is unanswered_drain_attempt else "/?qa=1"))
             page.wait_for_function("typeof window.__rtcEvidence === 'function'")
             pages.append(page)
         a, b = pages
@@ -976,6 +1033,7 @@ def app_attempt(browser, *, midpath=None):
         heartbeat_fault_attempt(a, b)
         signal_close_attempt(a, b)
         receive_stall_attempt(a, b)
+        unanswered_drain_attempt(a, b)
         ordinary_buffer_benchmark(a, b)
         assert not errors, errors
         print("PASS: actual app signalling, verified native RTC, streamed OPFS commit and normal download", json.dumps(result))
@@ -988,6 +1046,12 @@ def app_attempt(browser, *, midpath=None):
 with sync_playwright() as p:
     binary = os.getenv("CHROMIUM_BINARY")
     browser = p.chromium.launch(headless=True, **({"executable_path": binary} if binary else {}))
+    if os.getenv("SAMEWAVE_ORDINARY_DRAIN_REPLACEMENT_ONLY"):
+        result = app_attempt(browser, midpath=unanswered_drain_attempt)
+        print("ORDINARY_DRAIN_REPLACEMENT_RTC_RESULT", result, flush=True)
+        browser.close()
+        assert result == "passed", "six-file ordinary drain acceptance requires a strictly verified native channel"
+        raise SystemExit(0)
     if os.getenv("SAMEWAVE_ORDINARY_SEGMENTED_RESUME_ONLY"):
         result = app_attempt(browser, midpath=signal_close_attempt)
         print("ORDINARY_SEGMENTED_RESUME_RTC_RESULT", result, flush=True)
