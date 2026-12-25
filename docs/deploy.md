@@ -10,21 +10,23 @@
 
 GitHub Pages serves static assets only and cannot execute `server.py`; it is **not** a complete hosting option for this app.
 
-## Current hosted services (2026-12-24)
+## Current hosted services (2026-12-25)
 
 The repository default branch is the legacy release source, not a universal deployment target. Existing services are free single-instance deployments; all have `/health` configured. After the repository rename to `Pixman022/samewave`, all three services automatically report the new source repository URL with their prior Live revisions, branches, auto-deploy settings and public URLs unchanged.
 
 | Service | URL | Verified Live revision | Auto-deploy |
 | --- | --- | --- | --- |
-| Official public | https://samewave-fxde.onrender.com/ | `af23f93d73e5971bf9c500f59a4b8ad71128e9bf` | Off (pinned tested commit; configured branch `release/samewave-free-entry`) |
+| Official public | https://samewave-fxde.onrender.com/ | `a86b32dd5e586e92210d39506f0e1a4f9dbaa338` | Off (tested revision; branch `release/samewave-free-entry` points to the same commit) |
 | Independent QA | https://samewave-recovery-test.onrender.com/ | `f65ff78566896e5926d9182c9f299d81121a5f75` | Off (pinned tested commit; configured branch `qa/receive-recovery-field-preview`) |
 | Legacy | https://lan-room-transfer.onrender.com/ | `3595a57a1ffc1ab8313e4401cff889f70fcbee54` | On (`main`) |
 
-The 2026-12-24 official naming deploy `dep-dcm8ts8ae00c73chqaog` and isolated QA naming deploy `dep-dcm8v3p42hec73do3tc0` were staged separately, became Live, and retained their prior runtime boundaries. Both had an HTTP 200 `/health` and matching public assets at the verified exact commit. The legacy entry remains at its compatible runtime; a documentation-only merge is not a runtime release.
+On 2026-12-25 the official service was updated to the tested revision above (Render deployment `dep-dcmtts4ipgvc73aj7at0`, Live at 03:12:11 UTC). The service configuration remained unchanged; HTTP 200 `/health`, six matching public asset hashes and the absence of error/fatal logs since deployment were verified. The exact previous official revision `fb3c75a0dc2851adbc4232a718c4e2c92ae753db` and deployment `dep-dcmavuflk1mc7382h8f0` are the rollback reference. The [full CI](https://github.com/Pixman022/samewave/actions/runs/51713809753) and [strict ordinary recovery gate](https://github.com/Pixman022/samewave/actions/runs/51713809694) passed; the six verified synthetic downloads were a same-host native-browser test, not a physical LAN or mobile field test.
+
+The independent QA naming deployment `dep-dcm8v3p42hec73do3tc0` and legacy deployment `dep-dci91vc9v7es73bcc9bg` remain unchanged. The 2026-12-24 naming deployments had HTTP 200 `/health` and matching public assets when verified at that date. A documentation-only merge is not a runtime release.
 
 The official entry serves ordinary receive; the QA candidate is experimental and must not be promoted as a public streaming feature. Keep legacy invitations working. Do not switch branches, change auto-deploy or alter another service just to publish a candidate; `main` changes may trigger legacy deployment.
 
-For each authorized rollout, verify the specific service and intended exact tested revision, then use Render's deployment details to confirm the Live commit and `/health` (HTTP 200, signal-only). This confirms release identity and signalling-service availability, not a verified RTC path, pairing reliability or real file saves. If the configured branch does not point to the desired tested revision, use the relevant specific-commit deployment for that service rather than moving or force-pushing branches. CI success alone is not live evidence.
+For each authorized rollout, verify the specific service and intended exact tested revision, then use Render's deployment details to confirm the Live commit and `/health` (HTTP 200, signal-only). This confirms release identity and signalling-service availability, not a verified RTC path, pairing reliability or real file saves. If the configured branch does not point to the desired tested revision, use the relevant specific-commit deployment for that service or an authorized non-force fast-forward of the official release branch after checking its exact previous head. Never move unrelated branches or force-push to publish a candidate. CI success alone is not live evidence.
 
 ## Self-hosting: steps for a separate instance
 
